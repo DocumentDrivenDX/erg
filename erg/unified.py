@@ -14,7 +14,7 @@ FIELDS = {
     "llm": "uid ts tool session project model kind client fresh_in cache_read cache_write out reasoning requester request_id response_id provider duration_ms reported_cost_usd reported_cost_source cache_write_5m cache_write_1h usage_kind",
     "project_context": "uid ts tool session cwd repo",
     "session": "uid ts last_ts tool session project kind parent_session forked_from surface agent_version provenance provider usage_status orchestrator conversation_id external_session summary_in summary_out summary_cache_read summary_cache_write",
-    "source": "uid ts tool files errors installed status linked missing detail",
+    "source": "uid ts tool files errors installed status linked missing skipped detail",
     "edit": "uid ts tool session project model doc added removed",
     "prompt": "uid ts tool session project model chars words est_tokens origin provenance source_uid",
     "commit": "uid ts repo project author added_code removed_code added_doc removed_doc files doc_files agent model",
@@ -78,6 +78,10 @@ def normalize(machine, event):
     )
 
 
+def grok_usage_checked(event):
+    return event.get("tool") == "grok" and event.get("grok_usage_checked") is True
+
+
 def record(db, machine, events):
     """Caller owns the transaction, shared with local projection/checkpoint."""
     changed = 0
@@ -99,6 +103,10 @@ def record(db, machine, events):
                 ):
                     if current.get(field) is None and previous.get(field) is not None:
                         current[field] = previous[field]
+                # A replay of an earlier streamed fragment cannot retract complete usage.
+                prior_out, out = previous.get("out"), current.get("out")
+                if prior_out is not None and (out is None or prior_out > out):
+                    continue
                 row = normalize(machine, dict(current, t="llm"))
             if event["t"] == "prompt":
                 previous = json.loads(old[0])
@@ -117,29 +125,37 @@ def record(db, machine, events):
             if event["t"] == "session":
                 previous = json.loads(old[0])
                 current = json.loads(row[4])
-                for field in (
+                preserved = (
                     "orchestrator",
                     "conversation_id",
                     "external_session",
-                    "summary_in",
-                    "summary_out",
-                    "summary_cache_read",
-                    "summary_cache_write",
-                ):
-                    if not current.get(field) and previous.get(field):
+                    "parent_session",
+                )
+                if not grok_usage_checked(event):
+                    preserved += (
+                        "summary_in",
+                        "summary_out",
+                        "summary_cache_read",
+                        "summary_cache_write",
+                    )
+                for field in preserved:
+                    if current.get(field) in (None, "") and previous.get(field) is not None:
                         current[field] = previous[field]
+                if current.get("project") in (None, "", "(unknown)") and previous.get("project"):
+                    current["project"] = previous["project"]
                 current["ts"] = min(previous["ts"], current["ts"])
                 current["last_ts"] = max(
                     previous.get("last_ts", previous["ts"]), current.get("last_ts", current["ts"])
                 )
-                statuses = (previous.get("usage_status"), current.get("usage_status"))
-                current["usage_status"] = (
-                    "observed"
-                    if "observed" in statuses
-                    else "summary_only"
-                    if "summary_only" in statuses
-                    else "unknown"
-                )
+                if not grok_usage_checked(event):
+                    statuses = (previous.get("usage_status"), current.get("usage_status"))
+                    current["usage_status"] = (
+                        "observed"
+                        if "observed" in statuses
+                        else "summary_only"
+                        if "summary_only" in statuses
+                        else "unknown"
+                    )
                 if (
                     previous.get("provenance") != "omnigent_metadata"
                     and current.get("provenance") == "omnigent_metadata"
@@ -148,9 +164,6 @@ def record(db, machine, events):
                         current[field] = previous.get(field, current.get(field))
                 row = normalize(machine, dict(current, t="session"))
             if old[1] == row[5]:
-                continue
-            # A replay of an earlier streamed fragment cannot retract complete usage.
-            if event["t"] == "llm" and json.loads(old[0]).get("out", 0) > event.get("out", 0):
                 continue
         db.execute("UPDATE journal_clock SET seq=seq+1 WHERE id=1")
         seq = db.execute("SELECT seq FROM journal_clock WHERE id=1").fetchone()[0]

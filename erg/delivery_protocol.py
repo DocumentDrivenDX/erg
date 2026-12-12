@@ -5,7 +5,6 @@ import hashlib
 import json
 import math
 import re
-import uuid
 
 VERSION = 1
 MAX_ITEMS = 500
@@ -174,6 +173,8 @@ def validate_item(item):
 
 
 def batch(enrollment, items, batch_id=None):
+    import uuid
+
     value = dict(
         enrollment, protocol_version=VERSION, batch_id=batch_id or str(uuid.uuid4()), items=items
     )
@@ -183,6 +184,8 @@ def batch(enrollment, items, batch_id=None):
 
 
 def validate_batch(raw, expected_digest):
+    import uuid
+
     if not isinstance(raw, bytes) or len(raw) > MAX_BATCH:
         raise ProtocolError("batch exceeds supported size")
     if digest(raw) != expected_digest:

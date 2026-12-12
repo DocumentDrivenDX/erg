@@ -56,6 +56,7 @@ expiration and removal. Contributor rules follow the same policy.
 ```sh
 erg sources                         # distinguish installed agents from capture history
 erg collect                         # capture one local cycle; enroll for forward bodies
+erg collect --offline               # capture local sessions without networking or subprocesses
 erg serve                           # independent UI at http://127.0.0.1:8787
 erg collect --interval 900           # polling loop; host sampling every 30 seconds
 ```
@@ -105,6 +106,24 @@ The separate account/billing probe can read an existing Codex file-backed login;
 see [privacy](PRIVACY.md). It does not start inference or import Omnigent/Pi
 runtime packages. Native transcript parsing, not provider registration, establishes
 capture coverage.
+
+Pi reads persisted assistant and compaction usage, including local-model routes.
+Grok reads session summaries and legacy prompt timestamps from `~/.grok/sessions`
+(or `GROK_HOME/sessions`). Where Grok saves a usage total, erg shows it as
+`summary_only` after validating the total against its recorded turns. For a
+fork, erg deducts the contiguous leading turns that match the parent's recorded
+turns exactly. Counter mismatches and fork turns dated before the fork invalidate
+the total. When the session or its parent is temporarily unavailable, erg keeps
+any usage already verified. Missing
+cache counters stay unknown, so fresh input stays unknown when the full cache
+breakdown is missing. Antigravity (`agy`) reads the local conversation index in
+`~/.gemini/antigravity-cli` and honors `ANTIGRAVITY_GEMINI_DIR` and
+`ANTIGRAVITY_APP_DATA_DIR`. The index supplies activity times and parent IDs.
+Its earliest recorded timestamp is an activity timestamp, and token counts stay
+unknown. These two readers run in the packaged local collector. The standalone
+single-file collector, including collection over SSH, omits Grok and Antigravity.
+The local readers scan available history on each pass and report how many unsafe
+or oversized inputs they skip.
 
 OpenCode SQLite history has fixture and real isolated-session verification, including
 source pruning. Legacy OpenCode JSON currently supplies usage only. Copilot persisted
