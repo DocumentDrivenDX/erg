@@ -64,6 +64,7 @@ class Handler(BaseHTTPRequestHandler):
         self.deadline = (
             deadline if deadline is not None else time.monotonic() + server.request_timeout
         )
+        self.unread_body = 0
         super().__init__(request, client_address, server)
 
     def setup(self):
@@ -80,13 +81,29 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self, status, payload):
         body = wire.encode(payload)
         self.close_connection = True
-        self.connection.settimeout(self.server.request_timeout)
+        timeout = self.server.request_timeout
+        if self.unread_body:
+            timeout = self.deadline - time.monotonic()
+            if timeout <= 0:
+                raise TimeoutError("hub request deadline exceeded")
+        self.connection.settimeout(timeout)
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
+
+    def _discard_body(self):
+        # Drain only validated, unread bytes so closing cannot reset a completed reply.
+        if not self.unread_body:
+            return
+        buffer = memoryview(bytearray(16 * 1024))
+        while self.unread_body and time.monotonic() < self.deadline:
+            count = self.rfile.readinto(buffer[: self.unread_body])
+            if not count:
+                break
+            self.unread_body -= count
 
     def _header(self, name):
         values = self.headers.get_all(name, [])
@@ -129,6 +146,7 @@ class Handler(BaseHTTPRequestHandler):
                 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}", version)
             ):
                 raise HubError(400, "bad_request")
+        self.unread_body = 0
         raw = self.rfile.read(length)
         if len(raw) != length or time.monotonic() > self.deadline:
             raise HubError(400, "bad_request")
@@ -186,6 +204,7 @@ class Handler(BaseHTTPRequestHandler):
                 if role is None:
                     raise HubError(404, "bad_request")
                 length = self._length(POST_LIMITS[path]) if method == "POST" else None
+                self.unread_body = length or 0
                 grant = self._grant(role)
                 if method == "POST" or path == "/v1/delivery/status":
                     if target.query:
@@ -203,6 +222,7 @@ class Handler(BaseHTTPRequestHandler):
             response = 400, {"error": "bad_request"}
         try:
             self.reply(*response)
+            self._discard_body()
         except OSError:
             self.close_connection = True
 
@@ -251,6 +271,8 @@ class Server(ThreadingHTTPServer):
                     Handler(secure, client_address, self, deadline=deadline)
                 except Exception:
                     self.handle_error(secure, client_address)
+                finally:
+                    self.shutdown_request(secure)
         except OSError:
             self.shutdown_request(request)
         finally:

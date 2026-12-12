@@ -600,3 +600,79 @@ class HubWireTest(unittest.TestCase):
         with self.assertRaises(delivery_client.DeliveryError) as raised:
             self.send_raw(delivery_protocol.encode(envelope))
         self.assertEqual((raised.exception.code, raised.exception.reason), (413, "too_large"))
+
+    def assert_wrong_token_receipts(self, count, minimum_size):
+        self.edit_config(token="invented-wrong-token")
+        self.append(
+            *(
+                dict(
+                    call(f"x:rejected-{index}"),
+                    fresh_in=123456789,
+                    cache_read=234567890,
+                    cache_write=345678901,
+                    out=456789012,
+                    reasoning=567890123,
+                    cache_write_5m=678901234,
+                    cache_write_1h=789012345,
+                    usage_kind="observed",
+                )
+                for index in range(count)
+            )
+        )
+        reasons = []
+        for _ in range(40):
+            with self.assertRaises(delivery_client.DeliveryError) as raised:
+                self.send()
+            reasons.append(raised.exception.reason)
+        observed, delivered, pending = self.positions()
+        self.assertGreaterEqual(len(pending), minimum_size)
+        self.assertEqual(len(delivery_protocol.decode(pending)["items"]), count)
+        self.assertEqual((observed, delivered, self.receipt_count()), (0, 0, 0))
+        self.assertEqual(reasons.count("unauthorized"), 40, reasons)
+
+    def test_wrong_token_returns_all_small_batch_replies(self):
+        with patch.object(
+            self.server, "shutdown_request", wraps=self.server.shutdown_request
+        ) as shutdown:
+            self.assert_wrong_token_receipts(1, 700)
+            with ExitStack() as slots:
+                for _ in range(8):
+                    self.assertTrue(self.server.slots.acquire(timeout=1))
+                    slots.callback(self.server.slots.release)
+        self.assertEqual(shutdown.call_count, 40)
+
+    def test_wrong_token_returns_all_large_batch_replies(self):
+        self.assert_wrong_token_receipts(400, 350 * 1024)
+
+    def test_wrong_token_slow_body_is_discarded_only_until_deadline(self):
+        self.server.request_timeout = 0.7
+        closed = threading.Event()
+        shutdown = self.server.shutdown_request
+
+        def mark_closed(conn):
+            shutdown(conn)
+            closed.set()
+
+        with patch.object(self.server, "shutdown_request", mark_closed), self.connect() as tls:
+            tls.sendall(
+                b"POST /v1/work HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                b"Authorization: Bearer invented-wrong-token\r\nContent-Length: 999\r\n\r\n{"
+            )
+            with tls.makefile("rb") as reply:
+                self.assertIn(b" 401 ", reply.readline())
+                for line in reply:
+                    if line == b"\r\n":
+                        break
+                self.assertEqual(
+                    reply.read(len(b'{"error":"unauthorized"}')), b'{"error":"unauthorized"}'
+                )
+            self.assertFalse(closed.wait(0.05), "the hub closed before discarding the partial body")
+            for _ in range(12):
+                if closed.wait(0.08):
+                    break
+                try:
+                    tls.sendall(b" ")
+                except OSError:
+                    self.assertTrue(closed.wait(0.1), "the hub did not shut down cleanly")
+                    break
+            self.assertTrue(closed.is_set(), "the hub reset the deadline while discarding")
