@@ -163,6 +163,105 @@ a resend at 250 calls/s. The harness samples the timed hub's process I/O
 counters separately so it can provide that rate once a timed run starts.
 Settling and deletion remain part of slice 3.
 
+### Reduced qualification at one million calls
+
+Three 180-second mixed-load trials each started from a fresh copy of the
+same seed: one million calls, 20,000 jobs and their reviews. The seed took
+69.3 seconds, occupied 2.126 GB and wrote 3.702 GB. The trials used the normal
+hub over loopback HTTPS with SQLite WAL and `synchronous=FULL`, eight senders with 500-call
+batches, 50 work submissions per minute, a 5,000-job scorecard every five
+seconds, and an online backup starting after 90 seconds. Each hub was limited
+to half a CPU core and 512 MB of memory with swap disabled. Settling and
+deletion were outside this trial.
+
+The shared host had a Ryzen 7 4800H (8 cores, 16 threads), 66.8 GB of RAM,
+and compressed Btrfs on NVMe SSD. SQLite was 3.54.1. The one-minute load
+average at seed start was 1.61, with 38.2 GB of RAM available. At the start
+of the three mixed trials the one-minute averages were 2.48, 1.39 and 1.68.
+
+Throughput counts calls acknowledged inside the send window. The final
+reconciliation includes acknowledgments received while in-flight requests
+finished. A latency percentile fails when failed requests reach its tail
+threshold. Percentiles of successful requests alone are diagnostic. Hub
+write bytes are the process's Linux `write_bytes` delta divided by calls
+acknowledged in the corresponding interval. They include journal and
+checkpoint writes charged to the hub and are separate from SSD-internal
+writes.
+
+| Measure | Mixed 1 | Mixed 2 | Mixed 3 |
+|---|---:|---:|---:|
+| Acknowledged calls/s, target at least 250 | 194.44 | 113.89 | 72.22 |
+| Batch p99, target under 5 s | Failed | Failed | Failed |
+| Successful-only batch p99, seconds | 30.51 | 29.59 | 29.66 |
+| Scorecard p95, target under 2 s | Failed | Failed | Failed |
+| Scorecard responses received / attempts | 0 / 36 | 0 / 36 | 0 / 36 |
+| Peak memory, cgroup / process RSS, MB | 512 / 110.0 | 512 / 110.8 | 512 / 156.3 |
+| Peak WAL, MB, target under 1,000 | 335.90 | 642.26 | 426.95 |
+| Final new calls in SQLite / acknowledged | 38,000 / 36,500 | 23,500 / 21,500 | 14,500 / 13,500 |
+| Hub bytes written per acknowledged call before backup | 154,090 | 121,220 | 137,823 |
+| Hub bytes written per acknowledged call through request drain, with backup active | 154,288 | 131,118 | 147,719 |
+| Backup check | Incomplete | Incomplete | Incomplete |
+| Requests lost specifically to a database lock | Unmeasured | Unmeasured | Unmeasured |
+
+The workload consumed the half-core quota. Near the end of runs 2 and 3 the
+scope had been CPU-throttled in about 98% of scheduling periods. The memory
+scope reached its cap in all three runs. The sampled scopes for runs 2 and 3
+showed no OOM kill. Stored token totals matched stored call counts, and
+stored delivery positions matched the new calls. Reconciliation against
+client receipts failed in each run, with extra committed calls and one extra
+work pair in run 2. The observer recorded delivery errors without a specific
+cause, so it cannot divide them among admission, timeouts and write locks.
+The backup in each run was interrupted at shutdown before verification.
+The three-million-call trend run was skipped after the one-million-call
+failures. Nine-million-call throughput and mixed load remain unmeasured.
+
+### Routine-rate ingestion
+
+A separate ten-minute trial started from the same one-million-call seed and
+sent 694 calls in 12 uneven bursts of 43–69 calls across the eight sender
+identities. The trial isolated ingestion and did not run work submissions,
+scorecards or backup. The hub acknowledged all 694 calls (1.158 calls/s).
+All 12 batches succeeded. The slowest took 0.224 seconds. The ledger and
+receipt counts agreed, with 1,000,694 calls, 12,008,328 fresh tokens,
+3,002,082 cache-read tokens, zero cache-write tokens and 5,003,470 output
+tokens. Peak memory was 67.8 MB for the scope and 42.3 MB for the process.
+The highest sampled WAL size was 0.412 MB.
+
+The hub wrote 121,835,520 bytes during the sample, or 175,556 bytes per
+acknowledged call. At 100,000 calls/day and the same burst distribution, the
+projection is **17.56 GB of host writes per day** before backups and
+retention work. The projected **live SQLite file at 90 days is 19.50 GB**,
+using measured stored bytes per call and allowing 34 MB for the fixed work
+fixture. This file size excludes WAL and backups. The trial does not locate
+the extra writes among journal activity, page rewrites and filesystem
+behavior. The SQLite trials sampled 14.29 GB of cumulative process writes
+including seeding, used up to 2.72 GB of scratch extents and had at least
+93.29 GB free.
+
+### PostgreSQL comparison attempt
+
+The disposable PostgreSQL 18.6 instance used a private Unix socket, no TCP
+listener, half a core and 512 MB. The comparison imported the synthetic
+one-million-call SQLite seed with corresponding columns, keys and indexes.
+The first import stopped on an identifier that PostgreSQL required to be
+quoted. Its final write counter was unavailable. The retry imported the
+rows and rebuilt the indexes, but the shared write-budget guard shut it
+down during the seed checkpoint before the database size, timed 500-call
+inserts or scorecard query could be measured. Scratch usage on the retry
+peaked at 5.66 GB including the SQLite seed, with at least 91.49 GB free.
+The PostgreSQL counters sum process writes and may overlap when a parent
+reaps a worker. The exact cumulative writes for both attempts are
+unmeasured. The comparison was stopped there and both clusters were
+removed. PostgreSQL bytes per accepted call, database size, insert rate
+and scorecard latency remain unmeasured.
+
+SQLite remains a candidate for routine single-server ingestion. The
+mixed-load results leave the design unqualified for full-rate resends or
+simultaneous scorecards and backup. Attribute failures and verify client
+reconciliation under mixed load before accepting that workload. A direct
+SQL comparison alone would leave the hub's HTTP admission and receipt
+behavior untested.
+
 ## When to revisit
 
 - **Add DuckDB as a read-only companion** over an exported copy when people need ad-hoc
@@ -176,16 +275,17 @@ These thresholds extrapolate from the measurement; they are not tested limits.
 
 ## Consequences
 
-- **Disk needs a retention rule.** A million calls take about 1.04 GB, so 100,000 calls a
-  day is about 38 GB a year for the live ledger alone, and about 343 GB with backups.
-  Delete raw calls after 90 days under the TD-002 settling rules and keep scorecard totals indefinitely. The budget is
-  the live file, seven backups, one more being written, and 1 GB for the write-ahead log:
+- **Disk needs a retention rule.** Delete raw calls after 90 days under the TD-002
+  settling rules and keep scorecard totals indefinitely. The projections below
+  use the current schema's measured 2,162 bytes per call, plus 34 MB for the
+  work-only fixture. The budget is the live file, seven backups, one more
+  being written, and 1 GB for the write-ahead log:
 
   | Calls a day | Live, 90 days | Total budget |
   |---:|---:|---:|
-  | 20,000 | 1.9 GB | 18 GB |
-  | 50,000 | 4.7 GB | 43 GB |
-  | 100,000 | 9.4 GB | 85 GB |
+  | 20,000 | 3.93 GB | 36.34 GB |
+  | 50,000 | 9.76 GB | 88.88 GB |
+  | 100,000 | 19.50 GB | 176.46 GB |
 
   The slice 1f seed audit measured the current hub schema with 20,000 jobs, reviews,
   and linked sessions. Seed preparation used invented calls on the same real disk.
@@ -208,13 +308,34 @@ These thresholds extrapolate from the measurement; they are not tested limits.
   The call footprint stayed near 2.16 KB from 50,000 to 500,000 calls. That
   projects about 19.5 GB for a nine-million-call ledger and about 39 GB for
   that ledger and one online backup, before WAL and ingestion growth. The
-  older 9.4 GB estimate and 85 GB total in the table above use the earlier
-  1.04 KB per call figure. Applying the same nine-copy budget to the current
-  estimate gives about 176.5 GB including the 1 GB WAL allowance.
+  earlier sizing trial projected 9.4 GB live and 85 GB with backups using
+  1.04 KB per call and a smaller schema.
 
-  This excludes the disk guard's 5 GB and a replaced file kept after a restore. More than
-  half of each call's space is the `observations` copy, which is the first thing to trim if
-  the host trial is tight on disk.
+  This excludes the disk guard's 5 GB and a replaced file kept after a restore.
+  The current schema spends about 1,115 bytes per call in indexes and 1,048
+  bytes per call in tables. Candidate reductions, estimated independently and
+  untested:
+
+  - Store binary digests. Packing four 64-character digest fields and the two
+    primary-key index copies into 32 bytes each saves about 192 bytes per call
+    before page effects, or 1.73 GB at nine million calls. Binary UUIDs save
+    another 20 bytes per stored UUID occurrence where the original wire ID can
+    be reconstructed.
+  - Check whether one session index can serve both lookups. The full hub index
+    and the eligibility-filtered session index have the same key columns.
+    Removing one would recover about 100 bytes per call in this fixture, or
+    0.90 GB at nine million calls. Verify query plans and ensure usage with
+    missing tokens still appears in the appropriate scorecard counts.
+  - A winner row could reference its source row. The existing winner table
+    costs about 274 bytes per call (2.46 GB at nine million) before its indexes.
+    A narrower table would recover part of that space after allowing for the
+    reference, and a lookup would replace some covering reads.
+  - Time-ordered internal keys could reduce random page writes while keeping
+    the stable external keys in a unique lookup. The one-million-call seed
+    wrote about 3.7 KB per call with bulk ordering, deferred indexes and a
+    larger cache, versus 16.7 KB with incremental seeding. That 78% combined
+    reduction gives no isolated estimate for key ordering or steady-state
+    savings.
 - Only the server process writes. The file stays on a local disk, never a network share.
 - PRD FR-28 governs the optional self-hosted destination.
   FR-27 continues to govern the Databricks one.
