@@ -5,7 +5,7 @@ Runs locally or is piped over SSH (`ssh host python3 - collect < collect.py`).
 Emits NDJSON events on stdout; every event has a stable `uid` so the central
 store can upsert idempotently.
 
-  collect.py collect [--days N] [--perf-since TS] [--no-git] [--roots A,B] [--emails a@b,c@d]
+  collect.py collect [--days N] [--perf-since TS] [--no-git] [--offline] [--roots A,B] [--emails a@b,c@d]
   collect.py sample  [--loop SECONDS]          # append one perf sample (or loop forever)
   collect.py sampler-install                   # write launchd/systemd unit for the sampler
 """
@@ -15,7 +15,6 @@ import hashlib
 import json
 import math
 import os
-import platform
 import re
 import shutil
 import socket
@@ -23,7 +22,6 @@ import sqlite3
 import subprocess
 import sys
 import time
-import uuid
 from contextlib import contextmanager
 from urllib.parse import urlsplit
 
@@ -55,11 +53,12 @@ def parse_ts(s):
 
         if isinstance(s, (int, float)):
             return int(s / 1000 if s > 1e11 else s)
-        d = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        iso = re.sub(r"(?<=\d)\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), s)
+        d = datetime.fromisoformat(iso.replace("Z", "+00:00"))
         return int(
             d.replace(tzinfo=timezone.utc).timestamp() if d.tzinfo is None else d.timestamp()
         )
-    except (ValueError, TypeError, AttributeError):
+    except (ValueError, TypeError, AttributeError, OverflowError):
         return None
 
 
@@ -108,9 +107,7 @@ def machine_name():
         with open(path) as f:
             return f.read().strip()
     except FileNotFoundError:
-        import uuid
-
-        name = socket.gethostname().split(".")[0] + "-" + uuid.uuid4().hex[:12]
+        name = socket.gethostname().split(".")[0] + "-" + os.urandom(6).hex()
         try:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w") as f:
@@ -148,7 +145,7 @@ def source_status(tool, root, files=0, errors=0, **extra):
             files=files,
             errors=errors,
             status="partial"
-            if errors or extra.get("missing")
+            if errors or extra.get("missing") or extra.get("skipped")
             else "available"
             if files
             else "no_history",
@@ -325,7 +322,9 @@ def pi_usage_kind(message):
     usage = message.get("usage") or {}
     if message.get("usageProvenance") == "synthetic_history" or message.get("timestamp") == 0:
         return "synthetic_history"
-    if any((usage.get(k) or 0) > 0 for k in ("input", "output", "cacheRead", "cacheWrite")):
+    if usage.get("output") is not None and any(
+        (usage.get(k) or 0) > 0 for k in ("input", "output", "cacheRead", "cacheWrite", "reasoning")
+    ):
         return "observed"
     return "unknown"
 
@@ -342,9 +341,12 @@ def reported_cost(usage):
     )
 
 
-def collect_pi(cutoff):
+def collect_pi(cutoff, offline=False):
     files = errors = 0
     for path in log_paths(pi_roots(), cutoff):
+        if offline and path.endswith(".zst"):
+            errors += 1
+            continue
         files += 1
         meta = None
         provider, model = "", "unknown"
@@ -360,6 +362,8 @@ def collect_pi(cutoff):
                     ts = parse_ts(d.get("timestamp"))
                     if not ts:
                         continue
+                    if meta:
+                        meta["last_ts"] = max(meta.get("last_ts", meta["ts"]), ts)
                     if d.get("type") == "session":
                         sid = str(d.get("id") or "")
                         if sid:
@@ -369,32 +373,14 @@ def collect_pi(cutoff):
                                 ts,
                                 d.get("cwd"),
                                 surface="cli",
-                                agent_version=str(d.get("version") or ""),
                                 parent_session=d.get("parentSession") or "",
                             )
                     elif d.get("type") == "model_change":
                         provider, model = d.get("provider") or "", d.get("modelId") or "unknown"
-                    elif d.get("type") == "erg_route" and meta:
-                        # Package runtime enriches lifecycle snapshots. Standalone
-                        # SSH collection still supports metadata without dependencies.
-                        try:
-                            from erg import routes
-
-                            for route in routes.native(
-                                "pi", d, d, ts, dict(session=meta["session"])
-                            ):
-                                emit(route)
-                        except ImportError:
-                            pass
-                    elif d.get("type") == "message" and meta:
-                        meta["last_ts"] = max(meta.get("last_ts", meta["ts"]), ts)
+                    elif meta and d.get("type") in ("erg_route", "message", "compaction"):
                         m = d.get("message") or {}
-                        if m.get("role") == "assistant":
-                            usage = m.get("usage")
-                            if not isinstance(usage, dict) or not any(
-                                k in usage for k in ("input", "output", "cacheRead", "cacheWrite")
-                            ):
-                                continue
+                        compaction = d.get("type") == "compaction"
+                        if d.get("type") == "erg_route" or m.get("role") == "assistant":
                             try:
                                 from erg import routes
 
@@ -404,6 +390,11 @@ def collect_pi(cutoff):
                                     emit(route)
                             except ImportError:
                                 pass
+                        if compaction or m.get("role") == "assistant":
+                            m = d if compaction else m
+                            usage = m.get("usage")
+                            if not isinstance(usage, dict):
+                                continue
                             uid = "pi:" + meta["session"] + ":" + str(d.get("id") or "line:%d" % n)
                             rec = dict(
                                 t="llm",
@@ -412,14 +403,14 @@ def collect_pi(cutoff):
                                 tool="pi",
                                 session=meta["session"],
                                 project=meta["project"],
-                                model=m.get("model") or model,
-                                provider=m.get("provider") or provider,
-                                kind="main",
+                                model=m.get("model") or ("unknown" if compaction else model),
+                                provider=m.get("provider") or ("" if compaction else provider),
+                                kind="compaction" if compaction else "main",
                                 client="pi",
                                 fresh_in=usage.get("input") or 0,
                                 cache_read=usage.get("cacheRead") or 0,
                                 cache_write=usage.get("cacheWrite") or 0,
-                                out=usage.get("output") or 0,
+                                out=usage.get("output"),
                                 reasoning=usage.get("reasoning") or 0,
                                 response_id=m.get("responseId") or "",
                                 request_id=m.get("requestId") or "",
@@ -429,7 +420,8 @@ def collect_pi(cutoff):
                                 if isinstance(usage.get("cost"), dict)
                                 else None,
                             )
-                            if uid not in calls or rec["out"] >= calls[uid]["out"]:
+                            old_out = calls.get(uid, {}).get("out")
+                            if old_out is None or rec["out"] is not None and rec["out"] >= old_out:
                                 calls[uid] = rec
                         elif m.get("role") == "user":
                             if (
@@ -499,17 +491,18 @@ def collect_pi(cutoff):
 
 def omni_id(value):
     if isinstance(value, bytes) and len(value) == 16:
-        return str(uuid.UUID(bytes=value))
+        h = value.hex()
+        return "-".join((h[:8], h[8:12], h[12:16], h[16:20], h[20:]))
     return str(value or "")
 
 
-def omni_json(value):
+def omni_json(value, offline=False):
     """Decode Omnigent's metadata framing, without loading its runtime or credentials."""
     if not value:
         return {}
     if isinstance(value, bytes):
         if value[:2] == b"\x00\x01":
-            if not shutil.which("zstd"):
+            if offline or not shutil.which("zstd"):
                 raise ValueError("zstd required for compressed metadata")
             value = subprocess.run(
                 ["zstd", "-qdc", "--memory=8MB"],
@@ -527,7 +520,7 @@ def omni_json(value):
     return result if isinstance(result, dict) else {}
 
 
-def collect_omnigent(cutoff, native_sessions, state=None):
+def collect_omnigent(cutoff, native_sessions, state=None, offline=False):
     """Read metadata only; mirrored message bodies and cumulative usage aren't calls.
 
     A linked native session is enriched in place. Unresolved conversations are
@@ -618,12 +611,15 @@ def collect_omnigent(cutoff, native_sessions, state=None):
                         from erg import routes
 
                         route_rows = routes.omnigent_snapshot(
-                            tool, external, first, omni_json(inference_blob)
+                            tool, external, first, omni_json(inference_blob, offline)
                         )
                     except ImportError:
                         valid = False
+                    except (ValueError, OSError, subprocess.SubprocessError):
+                        errors += 1
+                        valid = False
                 try:
-                    usage = omni_json(usage_blob)
+                    usage = omni_json(usage_blob, offline)
                     summary = {
                         "summary_" + name: int(usage[src])
                         for name, src in [
@@ -810,14 +806,17 @@ def codex_edit_events(payload, session, project, ts, model):
     ]
 
 
-def collect_claude(cutoff):
+def collect_claude(cutoff, offline=False):
     roots = claude_roots()
     llm = {}
     usage_parts = {}
     cwds = set()
     sessions = {}
-    file_count = 0
+    file_count = skipped = 0
     for path in log_paths(roots, cutoff):
+        if offline and path.endswith(".zst"):
+            skipped += 1
+            continue
         fn = os.path.basename(path)
         try:
             fh = transcript(path)
@@ -955,6 +954,7 @@ def collect_claude(cutoff):
         "claude",
         "",
         file_count,
+        skipped,
         detail="Native project trees and Omnigent observer paths; mirrored message IDs count once.",
     )
     for r in llm.values():
@@ -1003,13 +1003,13 @@ CODEX_KEYS = (
 )
 
 
-def collect_codex(cutoff):
+def collect_codex(cutoff, offline=False):
     roots = native_roots("codex")
     cwds = set()
     file_count = errors = 0
     for path in log_paths(roots, cutoff):
         fn = os.path.basename(path)
-        if fn.endswith(".zst") and not shutil.which("zstd"):
+        if fn.endswith(".zst") and (offline or not shutil.which("zstd")):
             errors += 1
             continue
         fh = transcript(path)
@@ -1877,7 +1877,7 @@ def darwin_cpu_ticks():
 def raw_counters():
     """Cumulative counters + instantaneous gauges for this OS."""
     c = {"ts": time.time(), "load1": os.getloadavg()[0] if hasattr(os, "getloadavg") else None}
-    sysname = platform.system()
+    sysname = os.uname().sysname
     if sysname == "Darwin":
         try:
             c["cpu_raw"] = darwin_cpu_ticks()
@@ -2003,7 +2003,7 @@ def sampler_install():
         import shutil
 
         shutil.copy(__file__, script)
-    if platform.system() == "Darwin":
+    if os.uname().sysname == "Darwin":
         plist = os.path.join(HOME, "Library", "LaunchAgents", "dev.ddx.erg.sampler.plist")
         open(plist, "w").write(
             """<?xml version="1.0" encoding="UTF-8"?>
@@ -2029,13 +2029,6 @@ def sampler_install():
 
 
 # ------------------------------------------------------------------------ main
-
-
-def arg(name, default=None, flag=False):
-    a = sys.argv
-    if name in a:
-        return True if flag else a[a.index(name) + 1]
-    return False if flag else default
 
 
 def retained_source_rows(db):
@@ -2088,8 +2081,16 @@ def collect_retained(database=None):
         db.close()
 
 
-def main():
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "collect"
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+
+    def arg(name, default=None, flag=False):
+        if name in args:
+            return True if flag else args[args.index(name) + 1]
+        return False if flag else default
+
+    cmd = args[0] if args else "collect"
+    offline = "--offline" in args
     if cmd == "sample":
         loop = arg("--loop")
         while True:
@@ -2101,10 +2102,10 @@ def main():
     if cmd == "sampler-install":
         return sampler_install()
     if cmd == "native-usage":
-        emit(dict(t="hello", machine=machine_name(), os=platform.system(), ncpu=os.cpu_count()))
+        emit(dict(t="hello", machine=machine_name(), os=os.uname().sysname, ncpu=os.cpu_count()))
         since = float(arg("--since", time.time() - 60))
-        collect_claude(since)
-        collect_codex(since)
+        collect_claude(since, offline=offline)
+        collect_codex(since, offline=offline)
         return
     days = float(arg("--days", 400))
     now = time.time()
@@ -2112,7 +2113,7 @@ def main():
         {
             "t": "hello",
             "machine": machine_name(),
-            "os": platform.system(),
+            "os": os.uname().sysname,
             "ncpu": os.cpu_count(),
             "version": VERSION,
             "now": int(now),
@@ -2121,14 +2122,9 @@ def main():
     cutoff = now - days * 86400
     cwds = set()
 
-    class Tap:  # capture cwd events for repo discovery while forwarding everything else
-        pass
-
     import io
 
     real = sys.stdout
-    _buf = io.StringIO()
-    # stream through, but intercept cwd records
     native_sessions = {}
 
     class Filter(io.TextIOBase):
@@ -2150,14 +2146,14 @@ def main():
         if retained:
             cwds.update(collect_retained(arg("--retained-database")))
         else:
-            collect_claude(cutoff)
-            collect_codex(cutoff)
+            collect_claude(cutoff, offline=offline)
+            collect_codex(cutoff, offline=offline)
         # Keep legacy adapters whose complete projection parity is not established.
         collect_copilot(cutoff)
         collect_opencode(cutoff)
         if not retained:
-            collect_pi(cutoff)
-            collect_omnigent(cutoff, native_sessions)
+            collect_pi(cutoff, offline=offline)
+            collect_omnigent(cutoff, native_sessions, offline=offline)
     finally:
         sys.stdout = real
     psince = int(float(arg("--perf-since", 0)))
@@ -2165,7 +2161,7 @@ def main():
     if not arg("--no-metrics", flag=True):
         collect_endpoint_csv(psince)
         collect_istat(psince)
-    if not arg("--no-git", flag=True):
+    if not offline and "--no-git" not in args:
         roots = [r for r in (arg("--roots", "~/Projects") or "").split(",") if r]
         emails = [e for e in (arg("--emails", "") or "").split(",") if e]
         collect_git(find_repos(cwds, roots), int(days), emails)

@@ -1,12 +1,13 @@
 """erg CLI: sync (local + ssh hosts), serve, sampler."""
 
 import argparse
+import io
 import json
 import os
 import subprocess
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 
 from . import store
 
@@ -53,14 +54,14 @@ def run_collect(host, args):
     )
 
 
-def sync_one(db, host, full=False, retained=False):
-    if retained and host is not None:
-        raise ValueError("retained enrichment is local-only")
+def sync_one(db, host, full=False, retained=False, offline=False):
+    if (retained or offline) and host is not None:
+        raise ValueError("retained and offline collection are local-only")
     name = host["name"] if host else None
     known = store.last_sync(db, name) if name else None
-    if not name:  # local machine name comes from hello; peek at DB by hostname
-        from . import collect
+    from . import collect, session_sources
 
+    if not name:  # local machine name comes from hello; peek at DB by hostname
         name = collect.machine_name()
         known = store.last_sync(db, name)
     days = 400 if full or not known else max(2, int((time.time() - known) / 86400) + 2)
@@ -78,18 +79,33 @@ def sync_one(db, host, full=False, retained=False):
             raise RuntimeError("retained enrichment requires a persistent local ledger")
         args += ["--retained", "--retained-database", path]
     t0 = time.time()
-    r = run_collect(host, args)
-    if r.returncode != 0:
-        print("  %s: FAILED (%s)" % (name, r.stderr.strip()[-300:]), file=sys.stderr)
-        raise RuntimeError("collection failed for " + name)
-    m, counts = store.ingest(db, r.stdout.splitlines(), machine=host["name"] if host else None)
+    if offline:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            collect.main(["collect", "--offline"] + args)
+        lines = output.getvalue().splitlines()
+    else:
+        r = run_collect(host, args)
+        if r.returncode != 0:
+            print("  %s: FAILED (%s)" % (name, r.stderr.strip()[-300:]), file=sys.stderr)
+            raise RuntimeError("collection failed for " + str(name))
+        lines = r.stdout.splitlines()
+    if host is None:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            skipped = {"grok": session_sources.collect_grok(), "agy": session_sources.collect_agy()}
+        lines.extend(output.getvalue().splitlines())
+        for tool, count in skipped.items():
+            if count:
+                print("  %s skipped %d unsafe or oversized inputs" % (tool, count))
+    m, counts = store.ingest(db, lines, machine=host["name"] if host else None)
     print(
         "  %-14s %5.1fs  %s"
         % (m, time.time() - t0, " ".join("%s=%d" % kv for kv in sorted(counts.items())))
     )
 
 
-def capture_once(db, full=False):
+def capture_once(db, full=False, offline=False):
     """One local cycle; the caller owns the collector lock."""
     from . import account_probe, history, metric_rollups, titles, work
 
@@ -100,18 +116,27 @@ def capture_once(db, full=False):
     ):
         raise RuntimeError("this ledger is not enrolled for retained capture")
     # Bodies and their durable projection queue precede optional enrichment.
-    captured = history.scan(db) if retained else dict(enabled=False, events=0, errors=0)
-    metadata = None
+    captured = dict(enabled=False, events=0, errors=0)
     if retained:
+        captured = (
+            history.scan(db, include_compressed=False, project_work=False)
+            if offline
+            else history.scan(db)
+        )
+    metadata = None
+    if retained and not offline:
         from . import routes, service
 
         routes.profiles()
         routes.backfill_once(db)
         metadata = service.fast_capture(db, 0, include_pi=False)
-    sync_one(db, None, full, retained=retained)
-    context = work.scan(db, full=full)
+    if offline:
+        sync_one(db, None, full, retained=retained, offline=True)
+    else:
+        sync_one(db, None, full, retained=retained)
+    context = dict(skipped="offline") if offline else work.scan(db, full=full)
     title_result = titles.refresh(db)
-    accounts = account_probe.poll(db)
+    accounts = 0 if offline else account_probe.poll(db)
     try:
         rollups = metric_rollups.run(db)
     except Exception as error:
@@ -124,6 +149,70 @@ def capture_once(db, full=False):
         account_profiles=accounts,
         metric_rollups=rollups,
     )
+
+
+def run_collection(a, ap):
+    if a.offline and a.push:
+        ap.error("--offline cannot be combined with --push")
+    if a.interval < 0:
+        ap.error("interval cannot be negative")
+    if a.push and not all([a.profile, a.warehouse, a.namespace]):
+        ap.error("--push requires --profile, --warehouse and --namespace")
+    import threading
+
+    from . import collect
+
+    with collect.collector_lock():
+        stop = threading.Event()
+
+        def sample_loop():
+            while not stop.is_set():
+                collect.take_sample()
+                stop.wait(30)
+
+        sampler = threading.Thread(target=sample_loop, daemon=True)
+        if not a.offline or sys.platform.startswith("linux"):
+            if a.interval:
+                sampler.start()
+            else:
+                collect.take_sample()
+        try:
+            while True:
+                with closing(store.connect()) as db:
+                    result = (
+                        capture_once(db, a.full, offline=True)
+                        if a.offline
+                        else capture_once(db, a.full)
+                    )
+                    print("capture", json.dumps(result, allow_nan=False))
+                    captured = result["history"]
+                    if (
+                        captured.get("errors")
+                        or captured.get("source_error_count")
+                        or captured.get("projection", {}).get("errors")
+                    ):
+                        raise RuntimeError(
+                            "forward content capture needs attention; see capture result"
+                        )
+                    if a.push:
+                        from . import databricks
+
+                        print(
+                            "exported",
+                            databricks.sync(
+                                db, databricks.Client(a.profile, a.warehouse), a.namespace
+                            ),
+                            "observations",
+                        )
+                if not a.interval:
+                    break
+                stop.wait(a.interval)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop.set()
+            if sampler.is_alive():
+                sampler.join(20)
 
 
 def main(argv=None):
@@ -149,6 +238,9 @@ def main(argv=None):
     )
     co.add_argument("--interval", type=int, default=0)
     co.add_argument("--full", action="store_true")
+    co.add_argument(
+        "--offline", action="store_true", help="collect without network or subprocesses"
+    )
     co.add_argument("--push", action="store_true", help="export after each collection")
     co.add_argument("--profile")
     co.add_argument("--warehouse")
@@ -503,7 +595,7 @@ def main(argv=None):
     elif a.cmd == "sources":
         import shutil
 
-        from . import collect
+        from . import collect, session_sources
 
         roots = {
             "claude": collect.claude_roots(),
@@ -520,6 +612,14 @@ def main(argv=None):
                 "%-10s installed=%s history_files=%d roots=%d"
                 % (tool, bool(shutil.which(tool)), n, sum(os.path.exists(p) for p in paths))
             )
+        grok = session_sources.grok_root()
+        additional = {
+            "grok": sum(1 for _ in grok.glob("*/*/summary.json"))
+            + sum(1 for _ in grok.glob("*/prompt_history.jsonl")),
+            "agy": sum(path.is_file() for path in session_sources.agy_indexes()),
+        }
+        for tool, files in additional.items():
+            print("%-10s installed=%s history_files=%d" % (tool, bool(shutil.which(tool)), files))
         print(
             "%-10s installed=%s metadata_db=%s"
             % (
@@ -529,60 +629,7 @@ def main(argv=None):
             )
         )
     elif a.cmd == "collect":
-        if a.interval < 0:
-            ap.error("interval cannot be negative")
-        if a.push and not all([a.profile, a.warehouse, a.namespace]):
-            ap.error("--push requires --profile, --warehouse and --namespace")
-        import threading
-
-        from . import collect
-
-        with collect.collector_lock():
-            stop = threading.Event()
-
-            def sample_loop():
-                while not stop.is_set():
-                    collect.take_sample()
-                    stop.wait(30)
-
-            sampler = threading.Thread(target=sample_loop, daemon=True)
-            if a.interval:
-                sampler.start()
-            else:
-                collect.take_sample()
-            try:
-                while True:
-                    with closing(store.connect()) as db:
-                        result = capture_once(db, a.full)
-                        print("capture", json.dumps(result, allow_nan=False))
-                        captured = result["history"]
-                        if (
-                            captured.get("errors")
-                            or captured.get("source_error_count")
-                            or captured.get("projection", {}).get("errors")
-                        ):
-                            raise RuntimeError(
-                                "forward content capture needs attention; see capture result"
-                            )
-                        if a.push:
-                            from . import databricks
-
-                            print(
-                                "exported",
-                                databricks.sync(
-                                    db, databricks.Client(a.profile, a.warehouse), a.namespace
-                                ),
-                                "observations",
-                            )
-                    if not a.interval:
-                        break
-                    stop.wait(a.interval)
-            except KeyboardInterrupt:
-                pass
-            finally:
-                stop.set()
-                if sampler.is_alive():
-                    sampler.join(20)
+        run_collection(a, ap)
     elif a.cmd == "add-host":
         hosts = [h for h in load_hosts() if h["name"] != a.name]
         hosts.append(

@@ -379,7 +379,7 @@ def ingest(db, lines, machine=None, transaction=True):
                             else "%s=excluded.%s" % (c, c)
                             for c in cols[1:]
                         )
-                        + " WHERE excluded.out>=llm.out"
+                        + " WHERE llm.out IS NULL OR excluded.out>=llm.out"
                     )
                 elif t == "prompt":
                     sql += " ON CONFLICT(machine,uid) DO UPDATE SET " + ",".join(
@@ -399,6 +399,8 @@ def ingest(db, lines, machine=None, transaction=True):
                         for c in cols[1:]
                     )
                 elif t == "session":
+                    # Bind the reader signal without persisting it in the ledger.
+                    checked = "?%d" % (len(cols) + 2)
                     assignments = []
                     for c in cols[1:]:
                         value = (
@@ -406,25 +408,37 @@ def ingest(db, lines, machine=None, transaction=True):
                             if c == "ts"
                             else "MAX(sessions.last_ts,excluded.last_ts)"
                             if c == "last_ts"
-                            else "CASE WHEN sessions.usage_status='observed' OR excluded.usage_status='observed' THEN 'observed' WHEN sessions.usage_status='summary_only' OR excluded.usage_status='summary_only' THEN 'summary_only' ELSE 'unknown' END"
+                            else f"CASE WHEN {checked} THEN excluded.usage_status WHEN sessions.usage_status='observed' OR excluded.usage_status='observed' THEN 'observed' WHEN sessions.usage_status='summary_only' OR excluded.usage_status='summary_only' THEN 'summary_only' ELSE 'unknown' END"
                             if c == "usage_status"
+                            else "CASE WHEN excluded.project IS NULL OR excluded.project IN ('','(unknown)') THEN sessions.project WHEN sessions.provenance<>'omnigent_metadata' AND excluded.provenance='omnigent_metadata' THEN sessions.project ELSE excluded.project END"
+                            if c == "project"
                             else "CASE WHEN sessions.provenance<>'omnigent_metadata' AND excluded.provenance='omnigent_metadata' THEN sessions."
                             + c
                             + " ELSE excluded."
                             + c
                             + " END"
+                            if c in ("surface", "provenance", "provider", "agent_version")
+                            else f"CASE WHEN {checked} THEN excluded."
+                            + c
+                            + " ELSE COALESCE(NULLIF(excluded."
+                            + c
+                            + ",''),sessions."
+                            + c
+                            + ") END"
                             if c
-                            in ("project", "surface", "provenance", "provider", "agent_version")
+                            in (
+                                "summary_in",
+                                "summary_out",
+                                "summary_cache_read",
+                                "summary_cache_write",
+                            )
                             else "COALESCE(NULLIF(excluded." + c + ",''),sessions." + c + ")"
                             if c
                             in (
                                 "orchestrator",
                                 "conversation_id",
                                 "external_session",
-                                "summary_in",
-                                "summary_out",
-                                "summary_cache_read",
-                                "summary_cache_write",
+                                "parent_session",
                             )
                             else "excluded." + c
                         )
@@ -432,7 +446,12 @@ def ingest(db, lines, machine=None, transaction=True):
                     sql += " ON CONFLICT(machine,uid) DO UPDATE SET " + ",".join(assignments)
                 else:
                     sql = sql.replace("INSERT INTO", "INSERT OR REPLACE INTO")
-                values = [(machine,) + tuple(r.get(c) for c in cols) for r in rows]
+                values = [
+                    (machine,)
+                    + tuple(r.get(c) for c in cols)
+                    + ((unified.grok_usage_checked(r),) if t == "session" else ())
+                    for r in rows
+                ]
                 if t == "llm":
                     from . import call_projection
 
