@@ -1,0 +1,230 @@
+"""Loopback HTTPS for the hub. Token provisioning belongs to the access layer."""
+
+import hashlib
+import ipaddress
+import re
+import socket
+import ssl
+import threading
+from contextlib import closing
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import cast
+from urllib.parse import parse_qs, urlsplit
+
+from . import delivery_protocol as wire
+from . import hub_scorecard, hub_store, store
+from .hub_fields import HubError
+
+ROLES = {
+    ("POST", "/v1/batches"): "send",
+    ("GET", "/v1/delivery/status"): "send",
+    ("POST", "/v1/work"): "dispatcher",
+    ("GET", "/v1/scorecard"): "dispatcher",
+}
+POST_LIMITS = {"/v1/batches": wire.MAX_BATCH, "/v1/work": 1024 * 1024}
+TOKEN = r"[A-Za-z0-9._~+/\-]{1,512}=*"
+
+
+@dataclass(frozen=True)
+class Grant:
+    role: str
+    enrollment: str = ""
+    machine: str = ""
+    generation: int = 0
+
+
+def _token_hash(token):
+    return hashlib.sha256(token.encode("ascii")).digest()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: "Server"
+
+    def log_message(self, format, *args):
+        pass
+
+    def send_error(self, code, message=None, explain=None):
+        self.reply(400, {"error": "bad_request"})
+
+    def reply(self, status, payload):
+        body = wire.encode(payload)
+        self.close_connection = True
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _header(self, name):
+        values = self.headers.get_all(name, [])
+        return values[0] if len(values) == 1 else ""
+
+    def _length(self, limit):
+        if self.headers.get_all("Transfer-Encoding") or "Content-Length" not in self.headers:
+            raise HubError(411, "length_required")
+        text = self._header("Content-Length")
+        coding = self._header("Content-Encoding")
+        if (
+            not re.fullmatch(r"[0-9]+", text)
+            or self._header("Content-Type").lower() != "application/json"
+            or ("Content-Encoding" in self.headers and coding.lower() != "identity")
+        ):
+            raise HubError(400, "bad_request")
+        digits = text.lstrip("0") or "0"
+        if len(digits) > len(str(limit)) or int(digits) > limit:
+            raise HubError(413, "too_large")
+        return int(digits)
+
+    def _grant(self, role):
+        auth = self._header("Authorization")
+        match = re.fullmatch(r"Bearer (" + TOKEN + ")", auth)
+        grant = self.server.grants.get(_token_hash(match[1])) if match else None
+        if grant is None:
+            raise HubError(401, "unauthorized")
+        if grant.role != role:
+            raise HubError(403, "forbidden")
+        return grant
+
+    def _post(self, path, length, grant):
+        if path == "/v1/batches":
+            digest = self._header("X-Erg-Batch-SHA256")
+            sent_at = self._header("X-Erg-Sent-At")
+            version = self._header("X-Erg-Version")
+            if not (
+                wire.HEX.fullmatch(digest)
+                and re.fullmatch(r"-?[0-9]{1,19}", sent_at)
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}", version)
+            ):
+                raise HubError(400, "bad_request")
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise HubError(400, "bad_request")
+        with closing(hub_store.connect(self.server.database, initialize=False)) as db:
+            if path == "/v1/work":
+                work = wire.decode(raw)
+                if not isinstance(work, dict) or work.keys() != {"records"}:
+                    raise HubError(400, "bad_request")
+                return 200, hub_store.accept_work(db, work["records"])
+            if wire.digest(raw) == digest:
+                envelope = wire.decode(raw)
+                items = envelope.get("items") if isinstance(envelope, dict) else None
+                if isinstance(items, list) and len(items) > wire.MAX_ITEMS:
+                    raise HubError(413, "too_large")
+            try:
+                receipt = hub_store.accept_batch(
+                    db,
+                    raw,
+                    digest,
+                    enrollment=grant.enrollment,
+                    machine=grant.machine,
+                    generation=grant.generation,
+                )
+            except TypeError:
+                # The shared validator expects hashable item kinds.
+                raise HubError(400, "bad_request") from None
+            return 202, receipt
+
+    def _get(self, path, query, grant):
+        with closing(store.open_readonly(str(self.server.database))) as db:
+            if path == "/v1/delivery/status":
+                row = db.execute(
+                    "SELECT delivered_through FROM hub_positions WHERE machine=? AND generation=?",
+                    (grant.machine, grant.generation),
+                ).fetchone()
+                return 200, dict(
+                    destination_generation=str(grant.generation),
+                    delivered_through=row[0] if row else 0,
+                )
+            params = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=2)
+            if params.keys() != {"from", "to"} or any(
+                len(values) != 1 or not re.fullmatch(r"-?[0-9]{1,19}", values[0])
+                for values in params.values()
+            ):
+                raise HubError(400, "bad_request")
+            return 200, hub_scorecard.scorecard(db, int(params["from"][0]), int(params["to"][0]))
+
+    def _dispatch(self, method):
+        try:
+            target = urlsplit(self.path)
+            path = target.path
+            if target.scheme or target.netloc or target.fragment:
+                raise HubError(400, "bad_request")
+            if method == "GET" and path == "/healthz" and not target.query:
+                response = 200, {"status": "ok"}
+            else:
+                role = ROLES.get((method, path))
+                if role is None:
+                    raise HubError(404, "bad_request")
+                length = self._length(POST_LIMITS[path]) if method == "POST" else None
+                grant = self._grant(role)
+                if method == "POST" or path == "/v1/delivery/status":
+                    if target.query:
+                        raise HubError(400, "bad_request")
+                response = (
+                    self._get(path, target.query, grant)
+                    if length is None
+                    else self._post(path, length, grant)
+                )
+        except HubError as error:
+            response = error.status, {"error": error.code}
+        except (TimeoutError, ValueError):
+            response = 400, {"error": "bad_request"}
+        try:
+            self.reply(*response)
+        except OSError:
+            self.close_connection = True
+
+    def do_GET(self):
+        self._dispatch("GET")
+
+    def do_POST(self):
+        self._dispatch("POST")
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address, database, context, grants):
+        ip = ipaddress.ip_address(address[0])
+        if not ip.is_loopback:
+            raise ValueError("hub requires a numeric loopback address")
+        if ip.version == 6:
+            self.address_family = socket.AF_INET6
+        self.database = database
+        self.context = context
+        self.grants = {_token_hash(token): grant for token, grant in grants.items()}
+        self.slots = threading.BoundedSemaphore(8)
+        with closing(hub_store.connect(database)):
+            pass
+        super().__init__(address, Handler)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        request = cast(socket.socket, request)
+        try:
+            request.settimeout(10)
+            with self.context.wrap_socket(request, server_side=True) as secure:
+                super().process_request_thread(secure, client_address)
+        except (ssl.SSLError, OSError):
+            self.shutdown_request(request)
+        finally:
+            self.slots.release()
+
+    def handle_error(self, request, client_address):
+        # BaseServer's default traceback can include request data.
+        pass
+
+
+def make_server(address, database, context, grants):
+    return Server(address, database, context, grants)

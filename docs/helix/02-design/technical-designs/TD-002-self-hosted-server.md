@@ -93,6 +93,23 @@ batch hourly. There is no set-aside list.
 The generation and resync rule is part of the same contract section: see [CONTRACT-006,
 Sender positions and generations](../contracts/CONTRACT-006-central-delivery.md#sender-positions-and-generations).
 
+### Sender configuration
+
+Enrollment writes a private JSON file for `erg hub send --config PATH`. During
+slice 1e tests supply that file directly. The sender requires a regular file
+owned by the current user with no group or other permissions. Its fields are:
+
+| Fields | Meaning |
+|---|---|
+| `origin`, `ca_file`, `token` | HTTPS origin, trust certificate path, and sender bearer token |
+| `enrollment_id`, `installation_id`, `destination_generation` | Assigned wire identities and decimal generation string |
+| `local_machine`, `ledger`, `state` | Local collector identity, source ledger path, and separate sender SQLite state path |
+
+Paths can be relative to the configuration file. The sender reads only observations
+from the source ledger. It attempts at most one batch per invocation and reuses
+pending bytes on later invocations. Configuration and tokens are excluded from
+output. Slice 1e requires numeric loopback endpoints.
+
 ### Offline, clocks and old versions
 
 - **Offline:** the local ledger is the queue. Nothing expires, and collection never waits.
@@ -307,7 +324,7 @@ downward correction to usage. The local ledger's streamed-fragment merge rules a
 before sending, while the existing winner rule still chooses across computers.
 
 TLS handshakes run in worker threads with a timeout, so one stalled client cannot block
-others. `delivery_client.HTTPS` needs an optional trusted-certificate argument. Logs contain
+others. `delivery_client.HTTPS` accepts a TLS context created by the hub sender from its trust certificate. Logs contain
 counts and error codes, never payloads or tokens.
 
 ## 8. Wire reference

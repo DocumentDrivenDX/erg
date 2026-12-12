@@ -86,7 +86,10 @@ Runs entirely on one development computer with invented data. Do the parts in or
 | 1e. Connect | `erg/hub_http.py`, `erg/hub_send.py`, `erg/delivery_client.py`, `erg/cli.py`, `tests/test_hub_end_to_end.py` | Over real loopback HTTPS, one fixture ledger sends, work is posted, and the scorecard returns the expected row; the wire tests below pass | No |
 | 1f. Mixed load | `scripts/measure-hub-load.py`, result recorded in ADR-004 | Every limit in ADR-004 holds, or the ADR reopens. Its settling and deletion step is added in slice 3 and the test run again | Script: yes. Judging it: no |
 
-Part 1e creates its token and certificate in the test. No install or enrollment yet.
+Part 1e creates its token and certificate in the test and runs only on numeric loopback
+addresses. It reports `resync_required` and preserves pending bytes when the
+server rejects a stale generation or position. Slice 2 adds the resync endpoint
+and automatic recovery. Installation and enrollment follow in later slices.
 
 **Named store tests (1d)**
 

@@ -215,7 +215,29 @@ def run_collection(a, ap):
                 sampler.join(20)
 
 
+def _hub_cli(argv):
+    import sqlite3
+
+    from . import delivery_client, hub_send
+
+    parser = argparse.ArgumentParser(prog="erg hub")
+    actions = parser.add_subparsers(dest="action", required=True)
+    sender = actions.add_parser("send")
+    sender.add_argument("--config", required=True)
+    args = parser.parse_args(argv)
+    try:
+        result = hub_send.send(args.config)
+    except delivery_client.DeliveryError as error:
+        parser.error(error.reason or "hub delivery failed")
+    except (ValueError, OSError, sqlite3.Error):
+        parser.error("hub configuration or local state is invalid")
+    print(json.dumps(result))
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "hub":
+        return _hub_cli(argv[1:])
     ap = argparse.ArgumentParser(prog="erg")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("sync", help="scrape this machine + configured hosts into the DB")
