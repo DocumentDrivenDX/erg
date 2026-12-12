@@ -115,6 +115,31 @@ These thresholds extrapolate from the measurement; they are not tested limits.
   | 50,000 | 4.7 GB | 43 GB |
   | 100,000 | 9.4 GB | 85 GB |
 
+  The slice 1f seed audit measured the current hub schema with 20,000 jobs, reviews,
+  and linked sessions. Seed preparation used invented calls on the same real disk.
+
+  | Seeded calls | SQLite file | Increment per call after subtracting the work-only seed |
+  |---:|---:|---:|
+  | 0 | 34.42 MB | — |
+  | 50,000 | 142.40 MB | 2,159.66 bytes |
+  | 500,000 | 1,115.58 MB | 2,162.32 bytes |
+
+  The 500,000 calls added 1,081.16 MB, including 557.27 MB of indexes and
+  523.89 MB of tables. The largest call table allocations were observations
+  (228.13 MB above the work-only seed), canonical winner rows (136.88 MB),
+  raw calls (85.55 MB), and hub revisions (73.33 MB). Observation JSON
+  accounted for 113.50 MB. Jobs and reviews and their own indexes accounted
+  for 12.82 MB of the unchanged work-only seed. SQLite reported no freelist
+  pages. Unused space within allocated pages grew by 89.94 MB and is already
+  included in the page totals.
+
+  The call footprint stayed near 2.16 KB from 50,000 to 500,000 calls. That
+  projects about 19.5 GB for a nine-million-call ledger and about 39 GB for
+  that ledger and one online backup, before WAL and ingestion growth. The
+  older 9.4 GB estimate and 85 GB total in the table above use the earlier
+  1.04 KB per call figure. Applying the same nine-copy budget to the current
+  estimate gives about 176.5 GB including the 1 GB WAL allowance.
+
   This excludes the disk guard's 5 GB and a replaced file kept after a restore. More than
   half of each call's space is the `observations` copy, which is the first thing to trim if
   the host trial is tight on disk.
