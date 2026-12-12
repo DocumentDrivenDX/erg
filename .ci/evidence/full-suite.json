@@ -1,0 +1,12 @@
+{
+  "suite": "erg-heavy",
+  "tool_versions": [
+    "uv 0.13.3 (x86_64-unknown-linux-gnu)",
+    "Python 3.12.16",
+    "v22.24.0",
+    "Linux x86_64"
+  ],
+  "content_hash": "9afb90fe65bb76aad516c530d0de5804ea0d635f76175c0a303d0396d7429232",
+  "timestamp": "2026-12-12T05:31:12Z",
+  "command": "make setup && make quality && python -B scripts/run-tests.py && make ldp-test"
+}
