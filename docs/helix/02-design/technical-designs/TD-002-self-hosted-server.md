@@ -72,24 +72,13 @@ reports that computer's existing erg `machine-id`, which the hub binds to the to
 
 ### Record identity
 
-A record has one identity everywhere: the existing `event_id` from `unified.normalize`,
-which covers schema version, machine, kind and source ID. The sender, batch, hub, a resync
-and a rejoined computer all use it unchanged as `record_id`. Fields are removed **before**
-hashing: the sender reduces the observation, calls `unified.normalize` again, and sends the
-new `content_hash`. The hub repeats that step and refuses a mismatch. The original hash
-would neither match nor be safe to send, since it is a fingerprint of withheld fields.
-
-Two computers holding the same conversation produce two records but one call. The existing
-winner rule counts it once by agent and call ID.
+This rule moved to the contract: see [CONTRACT-006, Self-hosted profile: Record
+identity](../contracts/CONTRACT-006-central-delivery.md#record-identity).
 
 ### Batches and retry
 
-The sender keeps two positions that never stand in for each other:
-
-| Position | Meaning | Gaps |
-|---|---|---|
-| `observed_through` | Last local observation looked at, including skipped ones | Normal |
-| `delivered_through` | Last `delivery_seq` acknowledged in this generation | Never |
+The sender's two positions and the generation rule are contract rules now: see
+[CONTRACT-006, Self-hosted profile: Sender positions and generations](../contracts/CONTRACT-006-central-delivery.md#sender-positions-and-generations).
 
 1. `erg hub send` reads observations after `observed_through`, skips and counts those that
    are not eligible, reduces the rest, and numbers them from `delivered_through + 1`.
@@ -103,12 +92,8 @@ stops with a message. Because both sides use one field list and the hub is upgra
 a 422 means the hub is too old, not that one record is odd. The sender retries the same
 batch hourly. There is no set-aside list.
 
-**Resync** is the one recovery path. The hub issues a new, higher generation number; the
-sender drops its pending batch, resets both positions and resends what it holds since
-joining. A change to the field list also triggers it, because reduced content then differs
-at the same revision. The hub keeps, per record, the highest pair of generation and
-revision, so an older copy never replaces a newer one. If a second resync is demanded
-within 24 hours, the sender stops and reports it.
+The generation and resync rule is part of the same contract section: see [CONTRACT-006,
+Sender positions and generations](../contracts/CONTRACT-006-central-delivery.md#sender-positions-and-generations).
 
 ### Offline, clocks and old versions
 
@@ -122,12 +107,9 @@ within 24 hours, the sender stops and reports it.
 ## 3. What is sent
 
 Usage figures only. One field list is used by the sender and checked again by the hub; an
-extra field or record type fails the batch and nothing from it is stored or logged.
-
-| Record | Fields |
-|---|---|
-| Call (`llm`) | `uid ts tool session model kind fresh_in cache_read cache_write out reasoning cache_write_5m cache_write_1h usage_kind` |
-| Session | `uid ts last_ts tool session kind parent_session usage_status` |
+extra field or record type fails the batch and nothing from it is stored or logged. The
+field list itself is a contract rule now: see [CONTRACT-006, Self-hosted profile: Fields
+and shapes](../contracts/CONTRACT-006-central-delivery.md#fields-and-shapes).
 
 Never sent: prompts, replies, tool input or output, titles, project names, folder paths,
 repository addresses, branches, commits, file names, account or email details, reported
@@ -140,12 +122,8 @@ Codex and Copilot readers start with a file or folder name as the session ID and
 when the log has no ID of its own (`erg/collect.py`, `collect_codex` and
 `collect_copilot`); Claude does the same for a log without `sessionId`. A separator check
 misses these. The rule is instead an exact shape per agent. Anything else is skipped whole
-and counted by reason, never repaired or hashed.
-
-| Agent | Session ID must fully match |
-|---|---|
-| `claude` | a lower-case UUID, or a subagent ID `[0-9a-f]{16,40}` |
-| `codex` | a lower-case UUID |
+and counted by reason, never repaired or hashed. The shapes themselves are contract rules
+now: see [CONTRACT-006, Self-hosted profile: Fields and shapes](../contracts/CONTRACT-006-central-delivery.md#fields-and-shapes).
 
 - `uid` can embed the same fallback. After its first `:`, the rest must be
   `[A-Za-z0-9_-]{1,128}`, or the record's own session ID followed by `:` and
@@ -162,7 +140,9 @@ earlier retained usage, and changes nothing about what fields are sent.
 
 ## 4. Jobs, reviews and the scorecard
 
-Dispatcher posts up to 500 records at a time to `/v1/work`; all are stored or none.
+Dispatcher posts records to `/v1/work`, within the limits given in [CONTRACT-006, Wire
+reference](../contracts/CONTRACT-006-central-delivery.md#wire-reference); all are stored
+or none.
 
 ```json
 {"records":[
@@ -175,30 +155,8 @@ Dispatcher posts up to 500 records at a time to `/v1/work`; all are stored or no
 
 ### Rules
 
-1. **Time** is whole UTC seconds. Every range is half-open: it includes its start and
-   excludes its end. `from` must be before `to`.
-2. **A job** is identified by `job_id`. `agent`, `model` and `started_at` never change; a
-   revision that changes one gets 409. `outcome` is `open`, `finished`, `failed` or
-   `cancelled`. An open job has `finished_at: null`; any other has a time not before its
-   start.
-3. **A review round** is identified by `job_id` and `round`, counted from 1. A round has
-   one verdict, `pass` or `changes`. If several people review a round, Dispatcher combines
-   them before posting. A correction is a higher revision of the same round. A round may
-   arrive before its job or before an earlier round.
-4. **Revisions:** higher replaces, identical content is ignored, lower is ignored, and the
-   same revision with different content gets 409.
-5. **Period:** a job belongs to the one period containing its `started_at`, even if it
-   finishes in the next. All its usage, time and reviews count there, so adjoining periods
-   never count a job twice. A past row can still change while jobs are open or under review.
-6. **Linking** uses agent and session ID only. A session belongs to the jobs that list it
-   or, failing that, to those of its nearest listed ancestor through `parent_session`. If
-   several different parents are recorded, it is unlinked. One candidate job gets all the
-   session's calls. With several, a call goes to the only job whose
-   `[started_at, finished_at)` contains it; an open job has no end. No match or more than
-   one makes the call ambiguous and no job gets it.
-7. **Unknown is never zero.** Token columns are null when a row has no calls. The
-   `cost_*` columns are null if any call is unpriced or any job has no usage; the
-   `known_cost_*` columns still show the priced part, and are null when nothing is priced.
+The work, review and scorecard rules are contract rules now: see [CONTRACT-006,
+Self-hosted profile: Work, review and scorecard rules](../contracts/CONTRACT-006-central-delivery.md#work-review-and-scorecard-rules).
 
 ### Result
 
@@ -214,7 +172,7 @@ when a subagent used another model. `erg hub scorecard --days 30` prints the sam
 | `calls`, `fresh_in`, `cache_read`, `cache_write`, `out` | Linked usage, never added together |
 | `seconds` | Total of `finished_at - started_at` for finished jobs |
 | `known_cost_low_usd`, `known_cost_high_usd`, `unpriced_calls` | Priced part; calls with no price |
-| `cost_low_usd`, `cost_high_usd` | Complete cost, or null under rule 7 |
+| `cost_low_usd`, `cost_high_usd` | Complete cost, or null under [the work rules](../contracts/CONTRACT-006-central-delivery.md#work-review-and-scorecard-rules), rule 7 |
 | `jobs_without_usage` | Jobs with no linked call, including open and cancelled jobs |
 
 `ambiguous_calls` counts calls in sessions touched by a job in the period, so it must not be
@@ -225,7 +183,7 @@ for money; write no second winner or price rule. `rates.py` currently uses the n
 for each model, whatever the call's date, so old periods can be repriced until settled.
 
 [The golden fixture](TD-002-scorecard-fixture.md) fixes the input and expected numbers for
-every rule above, and is built before any code.
+every work rule, and is built before any code.
 
 **Dependency:** Dispatcher must know the agent's own session ID for each job. Without it,
 jobs, reviews and time still work, while tokens and cost stay unknown.
@@ -332,79 +290,11 @@ counts and error codes, never payloads or tokens.
 
 ## 8. Wire reference
 
-Slice 1a copies this section into CONTRACT-006 as "Self-hosted profile". Where the two
-differ for this profile, this section wins; the Databricks rules do not change.
-
-| Route | Role | Success |
-|---|---|---|
-| `POST /v1/batches` | send | 202 with the CONTRACT-006 receipt |
-| `GET /v1/delivery/status` | send | 200 with this computer's generation and `delivered_through` |
-| `POST /v1/resync`, body `{}` | send | 200 with `{"destination_generation":"7"}` |
-| `POST /v1/work` | dispatcher | 200 with `{"stored":1,"unchanged":0,"older":0}` |
-| `GET /v1/scorecard?from=&to=` | dispatcher | 200, section 4 |
-| `GET /healthz` | none | 200 with `{"status":"ok"}`, nothing else |
-
-**Request framing.** Every POST needs exactly one decimal `Content-Length` and
-`Content-Type: application/json`. Any `Transfer-Encoding`, including `chunked`, and any
-`Content-Encoding` other than `identity` is refused and the connection closed. Batches are
-at most 2 MiB and 500 items; work requests are at most 1 MiB and 500 records.
-
-**Headers.** `Authorization: Bearer TOKEN` on every route but `/healthz`. Batches also need
-`X-Erg-Batch-SHA256`, `X-Erg-Sent-At` (UTC seconds) and `X-Erg-Version`.
-
-**Batch.** The CONTRACT-006 v1 envelope with these limits:
-
-- `enrollment_id` is the hub's name for the computer, `installation_id` its `machine-id`,
-  and `destination_generation` a decimal string. All three must match the token.
-- `delivery_seq` starts at 1 in each generation and rises by one with no gap inside or
-  between batches. `record_revision` is the local observation's sequence number.
-- Every item carries `payload_json`. Split records (`chunk_*` fields) are refused; a usage
-  record is far below the size that needs them.
-- `record_kind` is `usage_evidence`. The payload has exactly `record_id`,
-  `record_revision`, `record_kind` and `body`. The body has exactly `schema_version` (1),
-  `machine`, `kind` (`llm` or `session`), `ts`, `payload` (the section 3 fields) and
-  `content_hash`. `record_id` is the `event_id`.
-- In the receipt, `materialized_through` and `projected_through` equal the last
-  `delivery_seq` in the batch, because one commit does all three.
-
-**Errors** have the body `{"error":"CODE"}` and nothing from the request. A failure at any
-step stores nothing. A batch is checked in this order:
-
-1. Framing and size, before the body is read.
-2. Token, then role, also before the body is read.
-3. Digest, JSON and envelope, then protocol version, then envelope identity.
-4. Generation is current.
-5. A batch ID already accepted in this generation: the same digest returns the original
-   receipt and stops here; a different digest is a conflict.
-6. `delivery_seq` follows the last one accepted.
-7. Each record: kind, fields and ID shape; machine; recomputed `record_id` and hash; then
-   revision conflict.
-8. Free disk, then the write itself.
-
-| Status and code | When | Sender does |
-|---|---|---|
-| 411 `length_required` | `Transfer-Encoding` present, or no `Content-Length` | Stop |
-| 413 `too_large` | Over a size limit | Stop |
-| 400 `bad_request` | Other framing, digest, JSON or envelope error; record ID or hash mismatch; bad query; bad work record | Stop |
-| 401 `unauthorized` | Missing, unknown or revoked token | Stop |
-| 403 `forbidden` | Wrong role, or another computer's identity in envelope or body | Stop |
-| 400 `upgrade_required` | Batch protocol not supported | Stop |
-| 409 `resync_required` | Generation is not current, or `delivery_seq` does not follow | Resync |
-| 422 `unsupported_record` | Record kind, field or ID shape not in section 3, or split record | Keep batch, retry hourly |
-| 409 `conflict` | Same batch ID, or same generation and revision, with different content | Stop |
-| 503 `unavailable` | Busy, disk low or disk full | Back off, at most 5 minutes |
-
-Work requests use steps 1 to 3 without the batch parts, then the section 4 rules. They
-return only 400, 401, 403, 409 `conflict`, 411, 413 and 503.
-
-**Work record limits.** `job_id` matches `[A-Za-z0-9_.:-]{1,128}`, `agent`
-`[a-z0-9_-]{1,64}`, and `model` the section 3 pattern. `revision` and `round` are whole
-numbers from 1. A job lists at most 64 different sessions, each passing its agent's shape.
-Unknown or missing fields are refused.
-
-**Exception to CONTRACT-006.** Its rule that one bad record must not block others does not
-apply here. A 422 stops that computer until the hub is upgraded or the sender resyncs under
-a changed field list; the local ledger keeps everything and status shows the reason.
+Slice 1a moved this section into the contract as [CONTRACT-006, Self-hosted profile
+(proposed)](../contracts/CONTRACT-006-central-delivery.md#self-hosted-profile-proposed).
+Where the Databricks rules and this profile differ, the profile wins; the Databricks rules
+do not change. The routes, framing, headers, batch limits, error order, status codes and
+work record limits are defined there.
 
 Slices, tests and status are in the
 [implementation plan](../../04-build/implementation-plan.md#self-hosted-server).
