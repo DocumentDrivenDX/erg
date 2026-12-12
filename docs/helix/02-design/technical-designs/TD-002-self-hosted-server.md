@@ -187,6 +187,7 @@ when a subagent used another model. `erg hub scorecard --days 30` prints the sam
 | `first_reviewed`, `passed_first` | Jobs with a round-1 verdict; those where it was `pass` |
 | `rework_jobs`, `rework_rounds` | Jobs with any `changes` verdict; number of those verdicts |
 | `calls`, `fresh_in`, `cache_read`, `cache_write`, `out` | Linked usage, never added together |
+| `unknown_token_calls` | Linked calls with missing or null main token fields |
 | `seconds` | Total of `finished_at - started_at` for finished jobs |
 | `known_cost_low_usd`, `known_cost_high_usd`, `unpriced_calls` | Priced part; calls with no price |
 | `cost_low_usd`, `cost_high_usd` | Complete cost, or null under [the work rules](../contracts/CONTRACT-006-central-delivery.md#work-review-and-scorecard-rules), rule 7 |

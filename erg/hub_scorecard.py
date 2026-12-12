@@ -57,6 +57,7 @@ def _row(agent, model):
         seconds=0,
         jobs_without_usage=0,
         calls=0,
+        unknown_token_calls=0,
         **dict.fromkeys(TOKENS, 0),
     )
 
@@ -77,7 +78,7 @@ def _record_job(row, job, reviews):
 def _finish_row(row, valuation):
     valuation = rates.finish(valuation)
     row["unpriced_calls"] = valuation["unpriced_calls"]
-    if not row["calls"]:
+    if not row["calls"] or row["unknown_token_calls"]:
         row.update(dict.fromkeys(TOKENS))
     for side in ("low", "high"):
         known = (
@@ -104,9 +105,13 @@ def _attribute(db, linked, jobs, selected, rows, valuations):
                 with_usage.add(winner)
                 row = rows[key]
                 row["calls"] += 1
-                for field in TOKENS:
-                    row[field] += call[field] or 0
-                rates.add(valuations[key], rates.value(call, card))
+                if any(call[field] is None for field in TOKENS):
+                    row["unknown_token_calls"] += 1
+                    rates.add(valuations[key], None)
+                else:
+                    for field in TOKENS:
+                        row[field] += call[field]
+                    rates.add(valuations[key], rates.value(call, card))
     for job_id in selected.keys() - with_usage:
         rows[selected[job_id]]["jobs_without_usage"] += 1
     return ambiguous

@@ -113,3 +113,27 @@ class HubScorecardTest(unittest.TestCase):
         accept(self.db, batch([dict(event, parent_session=other_parent)], machine="B"), machine="B")
         hub_store.accept_work(self.db, [job()])
         self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"][0]["calls"], 0)
+
+    def test_missing_and_null_tokens_make_a_row_incomplete(self):
+        priced = dict(call(), model="gpt-5.5", fresh_in=1000)
+        missing = dict(priced, uid="x:resp_2")
+        del missing["fresh_in"]
+        null = dict(priced, uid="x:resp_3", out=None)
+        with patch.dict(os.environ, ERG_PRICE_LEDGER=""):
+            accept(self.db, batch([missing, null]))
+            hub_store.accept_work(self.db, [job()])
+            (row,) = hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"]
+            self.assertEqual(
+                (row["calls"], row["unknown_token_calls"], row["unpriced_calls"]), (2, 2, 2)
+            )
+            self.assertTrue(
+                all(
+                    row[key] is None
+                    for key in ("fresh_in", "out", "known_cost_low_usd", "cost_high_usd")
+                )
+            )
+            accept(self.db, batch([priced], first=3, revision=3))
+            (row,) = hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"]
+            self.assertIsNone(row["fresh_in"])
+            self.assertIsNone(row["cost_high_usd"])
+            self.assertGreater(row["known_cost_low_usd"], 0)

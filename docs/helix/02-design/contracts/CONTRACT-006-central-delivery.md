@@ -346,7 +346,9 @@ winner rule counts it once by agent and call ID.
    session's calls. With several, a call goes to the only job whose
    `[started_at, finished_at)` contains it; an open job has no end. No match or more than
    one makes the call ambiguous and no job gets it.
-7. **Unknown is never zero.** Token columns are null when a row has no calls. The
+7. **Unknown is never zero.** Missing or null main token fields keep the call but add it to
+   `unknown_token_calls` and `unpriced_calls`. Token totals are null when any call has
+   unknown tokens or when the row has no calls. The
    `cost_*` columns are null if any call is unpriced or any job has no usage; the
    `known_cost_*` columns still show the priced part, and are null when nothing is priced.
 

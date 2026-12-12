@@ -46,6 +46,7 @@ ROW_KEYS = {
     "cache_write",
     "out",
     "unpriced_calls",
+    "unknown_token_calls",
     "known_cost_low_usd",
     "known_cost_high_usd",
     "cost_low_usd",

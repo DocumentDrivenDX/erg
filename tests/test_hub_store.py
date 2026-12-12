@@ -37,6 +37,8 @@ def call(uid="x:resp_1", out=10):
         model="fixture-unpriced",
         kind="main",
         fresh_in=2,
+        cache_read=0,
+        cache_write=0,
         out=out,
     )
 
