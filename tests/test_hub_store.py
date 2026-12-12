@@ -365,3 +365,14 @@ class HubStoreTest(unittest.TestCase):
             with self.assertRaisesRegex(hub_fields.HubError, "unavailable"):
                 hub_store.accept_work(self.db, [job("new-job")])
         self.assertEqual(self.db.execute("SELECT count(*) FROM hub_jobs").fetchone()[0], 1)
+
+    def test_connection_opens_and_reads_during_write(self):
+        def read():
+            with closing(hub_store.connect(self.path, initialize=False)) as db:
+                return db.execute("SELECT count(*) FROM hub_jobs").fetchone()[0]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            with hub_store._write(self.db):
+                self.db.execute("INSERT INTO hub_jobs VALUES('fixture',1,'{}')")
+                self.assertEqual(pool.submit(read).result(timeout=3), 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM hub_jobs").fetchone()[0], 1)

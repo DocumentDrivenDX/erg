@@ -5,7 +5,7 @@ import re
 import shutil
 import sqlite3
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from . import call_projection, delivery_protocol, hub_fields, rates, session_usage, store
@@ -45,7 +45,7 @@ REVIEW_FIELDS = set("type job_id round revision verdict reviewed_at".split())
 
 def connect(path, initialize=True):
     """Open a thread-owned connection. Initialize once before serving requests."""
-    with _WRITER:
+    with _WRITER if initialize else nullcontext():
         db = store.connect(str(Path(path).resolve()), initialize=initialize)
         try:
             db.execute("PRAGMA synchronous=FULL")
