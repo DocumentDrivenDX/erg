@@ -295,7 +295,7 @@ def _work_record(record):
     )
 
 
-def _put_work(db, record):
+def _stage_work(db, record, pending):
     job_id, revision = record["job_id"], record["revision"]
     if record["type"] == "job":
         key = (job_id,)
@@ -305,19 +305,22 @@ def _put_work(db, record):
         key = (job_id, record["round"])
         select = "SELECT revision,record FROM hub_reviews WHERE job_id=? AND round=?"
         insert = "INSERT OR REPLACE INTO hub_reviews VALUES(?,?,?,?)"
-    previous = db.execute(select, key).fetchone()
-    if previous:
-        if previous[0] > revision:
+    if key in pending:
+        old = pending[key][1]
+    else:
+        previous = db.execute(select, key).fetchone()
+        old = json.loads(previous[1]) if previous else None
+    if old is not None:
+        if old["revision"] > revision:
             return "older"
-        old = json.loads(previous[1])
         if record == old:
             return "unchanged"
-        if previous[0] == revision or (
+        if old["revision"] == revision or (
             record["type"] == "job"
             and any(record[field] != old[field] for field in ("agent", "model", "started_at"))
         ):
             raise HubError(409, "conflict")
-    db.execute(insert, (*key, revision, json.dumps(record)))
+    pending[key] = insert, record
     return "stored"
 
 
@@ -330,7 +333,11 @@ def accept_work(db, records):
     records = [_work_record(record) for record in records]
     counts = dict(stored=0, unchanged=0, older=0)
     with _write(db):
-        _check_disk(db)
+        pending = {}
         for record in records:
-            counts[_put_work(db, record)] += 1
+            counts[_stage_work(db, record, pending)] += 1
+        if pending:
+            _check_disk(db)
+            for key, (insert, record) in pending.items():
+                db.execute(insert, (*key, record["revision"], json.dumps(record)))
     return counts

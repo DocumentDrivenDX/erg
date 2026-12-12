@@ -353,3 +353,15 @@ class HubStoreTest(unittest.TestCase):
         self.assertEqual((row["calls"], row["out"]), (1, 3))
         revision = self.db.execute("SELECT generation,revision FROM hub_revisions").fetchone()
         self.assertEqual(revision, (2, 1))
+
+    def test_work_conflict_and_replay_precede_disk_guard(self):
+        hub_store.accept_work(self.db, [job()])
+        with patch.object(hub_store.shutil, "disk_usage") as usage:
+            usage.return_value.free = 0
+            self.assertEqual(hub_store.accept_work(self.db, [job()])["unchanged"], 1)
+            with self.assertRaisesRegex(hub_fields.HubError, "conflict"):
+                hub_store.accept_work(self.db, [job("new-job"), job(outcome="failed")])
+            usage.assert_not_called()
+            with self.assertRaisesRegex(hub_fields.HubError, "unavailable"):
+                hub_store.accept_work(self.db, [job("new-job")])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM hub_jobs").fetchone()[0], 1)
