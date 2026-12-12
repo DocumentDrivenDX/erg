@@ -124,10 +124,27 @@ class HubScorecardTest(unittest.TestCase):
 
     def test_missing_and_null_tokens_make_a_row_incomplete(self):
         priced = dict(call(), model="gpt-5.5", fresh_in=1000)
-        missing = dict(priced, uid="x:resp_2")
+        missing = dict(priced, uid="x:resp_2", usage_kind="unknown")
         del missing["fresh_in"]
         null = dict(priced, uid="x:resp_3", out=None)
-        with patch.dict(os.environ, ERG_PRICE_LEDGER=""):
+        price_path = self.path.with_name("unknown-test-prices.json")
+        price_path.write_text(
+            json.dumps(
+                dict(
+                    entries=[
+                        dict(
+                            model="gpt-5.5",
+                            as_of="2026-01-01",
+                            source="fixture",
+                            input=1,
+                            cache_read=0,
+                            output=1,
+                        )
+                    ]
+                )
+            )
+        )
+        with patch.dict(os.environ, ERG_PRICE_LEDGER=str(price_path)):
             accept(self.db, batch([missing, null]))
             hub_store.accept_work(self.db, [job()])
             (row,) = hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"]

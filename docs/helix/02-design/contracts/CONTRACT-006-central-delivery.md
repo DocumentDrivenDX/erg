@@ -336,7 +336,7 @@ A name can contain ASCII letters, digits, dots, dashes and a colon used for one
 optional provider prefix from `anthropic`, `openai`, `google`, `openrouter`,
 `deepseek`, `xai`, and `qwen`. Recognized prefixes are removed. Everything
 else is represented by `other`, which is unpriced. Usage receivers accept only
-these canonical names. Scorecards count `other_model_calls` and `other_model_jobs`.
+these canonical names and treat an absent model as `other`. Scorecards count `other_model_calls` and `other_model_jobs`.
 
 ### Work, review and scorecard rules
 

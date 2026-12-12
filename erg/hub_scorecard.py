@@ -109,7 +109,8 @@ def _valuation(db, call, card):
 def _attributed_copies(db, direct, linked, selected):
     seen = set()
     fields = ",".join(session_usage.CALL_COLS)
-    eligible = report_sqlite.eligible()
+    missing_tokens = " OR ".join(f"{field} IS NULL" for field in TOKENS)
+    eligible = f"({report_sqlite.eligible()} OR {missing_tokens})"
     for key, jobs in sorted(linked.items()):
         if not any(job in selected for job in jobs):
             continue

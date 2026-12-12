@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS hub_revisions(
 CREATE TABLE IF NOT EXISTS hub_review_prices(
  machine TEXT NOT NULL, uid TEXT NOT NULL, valuation TEXT NOT NULL, PRIMARY KEY(machine,uid)
 );
+CREATE INDEX IF NOT EXISTS hub_calls_by_session ON llm(tool,session,uid);
 CREATE INDEX IF NOT EXISTS hub_review_calls ON llm(machine,uid) WHERE model='codex-auto-review';
 CREATE TABLE IF NOT EXISTS hub_jobs(
  job_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, record TEXT NOT NULL
