@@ -31,156 +31,76 @@ Use **SQLite**, one file, written by one erg process. Do not add DuckDB or Click
 
 Status: proposed. Until the owner accepts it, the decision above and the merged code stand.
 
-1. **Keep SQLite.** On the same layout PostgreSQL wrote less to disk but was no faster
-   beyond run-to-run noise, used more memory and added parts to run.
-2. **Stop using the local ledger's tables on the server.** Keep one narrow row per call and
-   usage totals per session, updated in the same commit.
-   [TD-002 section 9](../technical-designs/TD-002-self-hosted-server.md#9-proposed-storage-layout)
-   has the layout.
-3. **Handle one batch at a time**, and keep free connections for scorecards and work.
-4. **Keep the wire contract.** It is not the cause.
-5. **Change the targets**, as below.
+1. Keep SQLite. Do not build a second database backend.
+2. Stop using the local ledger's tables on the server. Keep one narrow row per call and
+   totals per session, as in
+   [TD-002 section 9](../technical-designs/TD-002-self-hosted-server.md#9-proposed-storage-layout).
+3. Handle one batch at a time, and keep connections free for scorecards and work.
+4. Keep the wire contract.
+5. Design for 100 calls a second, and pass the [release gate](#release-gate) before real data.
 
 ### What was wrong
 
-Four separate faults, found by profiling the merged code at one million calls:
+Profiling the merged code at one million calls found four faults:
 
-- **Too many random index pages.** A call is stored four times, and seven indexes on long
-  random keys make 94–95% of the journal bytes. PostgreSQL does pay for this layout too: the
-  same tables and indexes cost it 28–34 KB of journal per call, against 4–6 KB for the new one.
-- **The scorecard has no index for one of its queries.** For each linked call,
-  `_attributed_copies` searches by agent and call ID, but the only such index is partial and
-  the query's `OR` rules it out. SQLite reads every call of that agent: 0.09 s per call, 96 s
-  for 20 jobs with 1,000 calls. The 5,000-job scorecard would take hours with no load at all.
-  An index on `(tool, uid)` cuts it to 15.6 CPU seconds, still far over the limit.
-- **Connections run out.** Eight senders hold all eight places, so the server closes every
-  other connection without a reply. This hits scorecards and work alike.
-- **Default SQLite settings.** Each request opens a connection with a 2 MB cache, spills to
-  temporary files and checkpoints after almost every batch. Better settings cut logical
-  writes by about 60% and CPU by a quarter, but leave over 100 KB per call.
+- **Too many random index pages.** A call is stored four times. Seven indexes on long random
+  keys make 94–95% of the journal bytes: 75 KB per call in 500-call batches, 118 KB in
+  50-call batches. The `llm` and `call_winner_rows` tables and their indexes take about half
+  the CPU, and commit and checkpoint a third. Dropping any one index saves at most 8%.
+- **One scorecard query has no index.** For each linked call, `_attributed_copies` reads every
+  call of that agent: 96 s for 20 jobs with 1,000 calls. A 5,000-job scorecard would take
+  hours with no load. An index on `(tool, uid)` cuts it to 15.6 CPU seconds.
+- **Connections run out.** Eight senders hold all eight places, and everything else is closed
+  without a reply.
+- **Default SQLite settings.** Every request opens a connection with a 2 MB cache and
+  checkpoints almost every batch. Better settings still leave over 100 KB written per call.
 
-Share of the cost in the merged code, one sender, no CPU limit:
+### Evidence so far
 
-| Step | CPU, 500-call batch | CPU, 50-call batch |
-|---|---:|---:|
-| Parse, check and hash the batch | 11% | 8% |
-| `llm` table, its indexes and triggers | 35% | 25% |
-| `call_winner_rows` and its indexes | 13% | 14% |
-| `observations` and its indexes | 4% | 3% |
-| `hub_revisions`, lookup and write | 5% | 3% |
-| Commit, checkpoint, receipt and position | 29% | 33% |
-| Open and close the connection | 1% | 11% |
-| Total per call | 1,223 µs | 1,750 µs |
+A throwaway version ran with one million invented calls and 20,000 jobs over loopback HTTPS.
+The server and its database had half a core and 512 MB. Eight computers sent 500-call batches.
 
-Rounded; the few percent missing are small steps. HTTP, TLS and threads are outside this
-table. They cost roughly 100 µs per call in a server that checked batches and stored nothing.
-
-| Journal bytes per call | 500-call batch | 50-call batch |
-|---|---:|---:|
-| `llm_eligible_winner` | 19,345 | 28,023 |
-| `call_winner_order` | 16,760 | 23,642 |
-| `call_winner_rows` primary key | 8,072 | 8,425 |
-| `llm_eligible_session` | 7,448 | 18,883 |
-| `hub_calls_by_session` | 7,446 | 18,870 |
-| `hub_revisions` primary key | 6,306 | 6,221 |
-| `observations` primary key | 6,224 | 6,565 |
-| All tables and the other indexes | about 3,300 | about 7,200 |
-
-The checkpoint then writes most of these pages again. Dropping any one index saved at most
-8% of CPU, so trimming indexes does not rescue the layout.
-
-### Measurements
-
-One million invented calls, 20,000 jobs, real HTTPS on loopback, half a core and 512 MB for
-the server **and** its database, eight senders with 500-call batches, 50 job-and-review pairs
-a minute and a 5,000-job scorecard every five seconds. Compressed Btrfs on NVMe. Commits were
-durable on both. Full-speed trials lasted 60 seconds and ran three times; 250-a-second trials
-ran once. No backup ran during them.
-
-| | Merged code | New layout, SQLite | New layout, PostgreSQL 18.7 |
+| On a real disk | Merged code | New layout, SQLite | New layout, PostgreSQL 18.7 |
 |---|---:|---:|---:|
-| Calls/s, eight senders at full speed | 72–194 (earlier) | 1,308–1,692 | 1,483–1,667 |
+| Calls/s at full speed, three 60-second runs | 72–194 (earlier) | 1,308–1,692 | 1,483–1,667 |
 | Batch p99 at full speed | failed | 3.6 s; failed; 9.3 s | 8.0 s; 3.0 s; 7.2 s |
 | Scorecard p95 at full speed | none answered | 0.93–0.98 s | 1.16–1.36 s |
-| Batch p99 at 250 calls/s | not reached | 0.93 s | 1.08 s |
-| Scorecard p95 at 250 calls/s | not reached | 0.53 s | 0.77 s |
-| Work p95 at 250 calls/s | not reached | 0.29 s | 0.16 s |
-| Server CPU per call, full speed | 1.1–1.8 ms (in memory) | 0.28–0.31 ms | 0.28–0.31 ms |
+| Batch p99 at 250 calls/s, one 60-second run | not run | 0.93 s | 1.08 s |
+| Scorecard p95 at 250 calls/s, one 60-second run | not run | 0.53 s | 0.77 s |
 | Disk bytes per call, 500-call batches | 235 KB | 15–18 KB | 2.5–3.2 KB |
 | Disk bytes per call, 50-call batches | 281 KB | 16–28 KB | 13 KB |
 | Stored bytes per call | 2,540 | 110 | 211 |
-| Peak memory, cgroup | 512 MB (earlier) | 275–286 MB | 384–405 MB |
 
-- **"Disk bytes"** are the block device's own counter, so they include a little from other
-  programs. Merged-code figures are from one sender. PostgreSQL's low figure for 500-call
-  batches leans on late checkpoints; its 50-call figure includes the checkpoint.
-- **The SQLite trial at 250 calls/s checkpointed every second** in a second thread, not at
-  64 MB as TD-002 proposes. It wrote 39 KB per call to disk, and PostgreSQL 21 KB.
-- **Stored bytes** count call rows and their indexes after a bulk build. Call IDs were hashed,
-  as real ones are, which is why the merged figure is above the 2,162 recorded below.
-- **The stalls at full speed came with both databases.** In SQLite run 2, four batches
-  failed. The shared disk is part of it. Moving SQLite's checkpoint to a second thread did not
-  clearly help: 1,063 calls/s and 5.7 s. Nothing failed at 250 calls/s.
-- **Every scorecard returned matched** the expected totals. Stored calls matched their totals
-  in every new-layout run.
-- **Commit grouping did not help.** In memory, up to eight batches per commit gave
-  1,350 calls/s, against 1,625 without grouping and 1,950 handling one batch at a time.
-- **Nine million calls**, in memory: 1,725 calls/s at full speed; at 250 a second, batch p99
-  0.57 s and scorecard p95 0.65 s. The file was 1.03 GB.
-- **DuckDB was not tried.** The bottleneck was small indexed writes, which is not its strength.
+What this does **not** show:
 
-**The Linux `write_bytes` counter can mislead here.** On kernel 7.3 with Btrfs, 1,000 random
-4 KB writes to a cached file were counted as 78 KB each, while the device wrote 4.5 KB. Other
-file states counted correctly. The per-process figures elsewhere in this ADR may be too high.
-The device figure above confirms that the merged code's write cost is real all the same.
+- **Nine million calls on disk.** That size ran only in memory, for 20 and 25 seconds.
+- **The proposed settings at a steady rate.** The SQLite trial at 250 calls/s checkpointed
+  every second in a second thread. The proposal checkpoints at 64 MB in the writer.
+- **That the two databases are equally fast.** Three short runs on a shared computer overlap,
+  which proves neither a difference nor equality. SQLite is chosen because it is fast enough
+  and has fewer parts to install, back up and upgrade, and PostgreSQL would need a driver that
+  ADR-003 does not allow.
+- **That grouped commits are useless on disk.** They did not help in one short trial in memory,
+  and 100 calls/s does not need them. They are left out.
+- **Quiet conditions.** Other programs ran, including a leftover scan of ours on one core.
+- **The full rules.** The trial matched the merged scorecard on 603 sequences, apart from
+  differences of $0.000001 from rounding. Review prices, settling, deletion, price changes,
+  backup under load, crashes and restore were not tried. It used shorter keys than proposed.
 
-### The results are the same
+Disk bytes come from the device counter and include some from other programs. The per-process
+`write_bytes` figures elsewhere in this ADR may be too high: on this kernel and file system,
+one test counted 78 KB for each 4 KB page written.
 
-A throwaway version of the new layout was compared with the merged store and scorecard on the
-golden fixture and on random sequences: repeats, corrections, resyncs, copies on several
-computers, conflicting parents, shared sessions and unknown tokens. Receipts, refusals and
-scorecards matched in all 603 sequences on SQLite and 203 on PostgreSQL. The one difference:
-some dollar amounts differed by 0.000001, because totals are added before rounding.
-`codex-auto-review` prices and the settling rule were not part of it.
+### Target and size
 
-### Running each one on a small home server
+The real load averages under one call a second. The only heavy case is a full resend, so the
+target is **100 calls a second**. At that rate, resending nine million calls takes about
+25 hours. The 250 calls/s results are information only.
 
-| | SQLite | PostgreSQL |
-|---|---|---|
-| Parts | One process, one file | Server of about ten processes, a role, a socket, a data folder, plus ours |
-| Install | Nothing | A system package, or 50 MB of programs, and a Python driver. A driver breaks ADR-003's dependency-free runtime |
-| Memory | 120–150 MB for the hub, with a 64 MB cache | 60–75 MB for the hub plus about 150 MB for the database |
-| Backup, 1M calls | Built-in copy and full check: 3.1 s, 127 MB | `pg_dump`: 4.2 s, 45 MB |
-| Restore | Replace one file | `pg_restore` into a new database: 2.4 s, with roles and settings to recreate |
-| Upgrade | Comes with Python | Minor updates need a restart; a major version needs `pg_upgrade` or dump and restore |
-| Delete one day, 86,399 calls | 0.5 s | 0.1 s |
-
-PostgreSQL's dump and restore were timed in memory, SQLite's backup on disk.
-
-### Reasonable targets
-
-Ten computers and 100,000 calls a day average 1.2 calls a second. Even if the day's work falls
-in two hours, that is 14. Only a full resend needs more: nine million calls at 100 a second
-take 25 hours, which is fine for a rare repair.
-
-| Must hold | Old | Proposed |
-|---|---|---|
-| Calls accepted | 250/s | 100/s sustained, with everything else below |
-| Slowest 1% of batches | 5 s | 5 s at 100/s; at full speed, slow down but lose nothing |
-| Slowest 5% of scorecards | 2 s | 2 s |
-| CPU and memory | Half a core, 512 MB | Same; at 250 calls/s the limit was hit in about a fifth of periods |
-| Disk writes | none | Under 50 KB per call in 50-call batches |
-
-At 100,000 calls a day the new layout writes roughly 2–3 GB a day, against 28 GB now. Ninety
-days take about 1.1 GB, and the live file, eight backup copies and 1 GB of journal about
-11 GB, against 176 GB in the table below. The write figure is measured at one million calls
-and will grow somewhat with the file.
-
-### When PostgreSQL would be right
-
-If several programs or computers must write at once, if people need direct SQL access over the
-network, or if the host already runs a maintained PostgreSQL. The new layout uses no
-SQLite-only feature, so moving later means changing the store module and not the design.
+Full keys and digests add roughly 60 bytes to the 110 measured, so expect about 170 bytes a
+call: 1.5 GB for nine million calls, and about 15 GB with eight backup copies and the journal.
+Deleted calls leave a key of about 50 bytes for good. That is 0.5 GB a year at 30,000 calls a
+day and 1.8 GB at 100,000, before backups. These sizes are estimates; the gate measures them.
 
 ## Comparison
 
@@ -221,102 +141,46 @@ only for agents' own sessions. For `local` and `gateway` records, and for any to
 calls, it goes through the full deduplicated call list, so cost grows with what is kept. The
 hub avoids this by not accepting those two record types; erg's existing dashboard does not.
 
-The tests so far wrote, read and backed up mostly one at a time. The mixed-load test below
-is what could still overturn this choice.
+These tests wrote, read and backed up mostly one at a time. The release gate below is what
+could still overturn this choice.
 
-## Mixed-load test
+## Release gate
 
-Run before any real data, on a real disk with invented rows, inside the planned limits of
-512 MB of memory and half a core. Start with 9 million calls, 20,000 jobs and their reviews.
-For 30 minutes, at the same time:
+One gate, passed before real data. It replaces the earlier mixed-load test and its 250 calls/s
+limit. It needs a real disk, the settings in TD-002 section 9, half a core, 512 MB and a seed
+of nine million calls and 20,000 jobs.
 
-- eight senders post full 500-call batches as fast as they are accepted;
-- Dispatcher posts 50 jobs and reviews a minute;
-- a 30-day scorecard covering 5,000 jobs is requested every 5 seconds;
-- one backup and one round of settling and deletion run.
+**Load, 30 minutes.** Ten computers offer 100 calls a second between them: eight in 500-call
+batches, as in a resend, and two in 50-call batches. A 5,000-job scorecard is asked for every
+ten seconds, and ten jobs with reviews arrive a minute. One backup and one daily closing, with
+at least 30,000 calls to delete, run during it.
 
 | Must hold | Limit |
 |---|---|
-| Calls accepted | At least 250 a second, so 9 million can be resent within 10 hours |
+| Calls accepted | All that are offered, 100 a second |
 | Slowest 1% of batches | Under 5 seconds |
-| Slowest 5% of scorecards | Under 2 seconds |
-| Memory; write-ahead log | Under 512 MB; under 1 GB |
-| Totals afterwards | Exact; backup passes its check; no request lost to a locked database |
+| Slowest 5% of scorecards and of work requests | Under 2 seconds |
+| Memory; journal | Under 512 MB; under 1 GB |
+| Answers | Every scorecard and work request is answered; a batch may get 503 and be resent |
+| Totals | Exact afterwards, and the backup passes its check |
 
-If a limit fails and one round of fixes does not cure it, this ADR reopens and DuckDB runs
-the same test. The numbers are chosen for this design, not taken from measurements.
+Record disk writes and stored bytes per call. Repeat the run once if a figure is within 20%
+of its limit. If a limit fails, fix and rerun. If it fails again, this ADR reopens.
 
-### Seed construction and write amplification
+**Stops and restore.** These need no load, and use a small ledger:
 
-The first full-size seed was stopped before the measured HTTP workload began.
-The process had completed at least 3.5 million calls and written 101.42 GB by
-`/proc/<pid>/io`, while the SQLite file occupied 8.20 GB. The operator observed
-35% full I/O stall on the shared machine. The temporary ledger was removed.
+- Kill the server just before a commit, after the commit but before the reply, during a
+  checkpoint, during a closing and during a backup. After a restart and a resend, totals match
+  a server that was never killed.
+- Restore a backup, resync every computer and have Dispatcher resend. Include corrections,
+  new jobs and jobs settled after the backup. Results match a server that was never restored.
 
-An idle-I/O replay of the original incremental seed used the same schema and
-fixture distribution. The work-only setup wrote 42.97 MB, excluded below.
+## Earlier runs of the merged code
 
-| Seeded calls | Total write bytes from calls | Write bytes per call in the interval |
-|---:|---:|---:|
-| 500,000 | 5.63 GB | 11,268 |
-| 1,000,000 | 16.67 GB | 22,070 |
-| 2,000,000 | 44.81 GB | 28,138 |
-
-Stored bytes per call stayed near 2.16 KB as writes per call increased. The
-incremental loader repeatedly updated indexes with SHA-256 keys beyond its
-256 MiB SQLite page cache on copy-on-write storage. The observations and
-SQLite page audit support that explanation, but this run did not isolate
-cache misses from filesystem write amplification. These counters describe
-fixture preparation. The large-ledger hub counters in the timed runs measure
-the operational write cost separately.
-
-The revised disposable seed used idle-class I/O, a 3 GiB page cache, key-ordered
-inserts within 50,000-call transactions, and built secondary indexes after the
-rows. A 50,000-call comparison matched the hub-made SQLite schema and table
-contents, excluding the wall-clock machine sync timestamps. It matched 50,000
-raw calls, winners, and revisions, 50,112 observations, 100 receipts, one
-position, and 112 jobs and reviews. At one million calls the revised seed took
-81.05 seconds, wrote 3.70 GB, and occupied 2.13 GB. The linear projections of
-12.16 minutes and 33.34 GB written for nine million calls were below the
-45-minute and 100 GB seed guardrails. These changes apply only to disposable seed
-construction. The measured hub opens the regular schema with its normal
-durability and indexes.
-
-### Full-size qualification status
-
-This work used an AMD Ryzen 7 4800H with 8 physical cores and 16 hardware
-threads, 62.2 GiB of RAM, SQLite 3.54.1, and compressed Btrfs on encrypted
-NVMe. Other host workloads remained active during seed preparation. The
-500,000-call audit sampled a 1/5/15-minute system load of 4.35/3.46/2.76 and
-about 34.5 GB of available RAM. The full-size bulk attempt began with
-96.65 GB free. The approved scratch limits were 48 GB peak and at least
-40 GB free. The timed server scope would have used half a core and 512 MB.
-
-The nine-million-call bulk seed did not finish. A sample approximately
-39 minutes after launch showed a 10.30 GB SQLite file, 54.76 GB written by
-the seed process, and 85.01 GB free. The process exited with status 1 by
-45 minutes 31 seconds after launch without a completed template. The
-parent discarded the child's final diagnostic in this attempt, so the exact
-failure and last write counter are unavailable. Subsequent invocations
-preserve that diagnostic. The projected 12.16-minute seed was insufficient
-to qualify full-size preparation. Both aborted scratch databases were removed.
-
-| ADR-004 criterion | Run 1 | Run 2 | Run 3 |
-|---|---|---|---|
-| At least 250 accepted calls/s | Unmeasured | Unmeasured | Unmeasured |
-| Batch p99 under 5 seconds | Unmeasured | Unmeasured | Unmeasured |
-| Scorecard p95 under 2 seconds | Unmeasured | Unmeasured | Unmeasured |
-| Memory under 512 MB | Unmeasured | Unmeasured | Unmeasured |
-| WAL under 1 GB | Unmeasured | Unmeasured | Unmeasured |
-| Exact totals, backup check, no database-lock loss | Unmeasured | Unmeasured | Unmeasured |
-| Hub write bytes per accepted call before backup | Unmeasured | Unmeasured | Unmeasured |
-
-The 250 calls/s requirement at nine million calls remains unverified. The
-28.14 KB per call in the last incremental-seed interval was a preparation
-cost. It cannot be used as a measured write rate for a 100,000-call day or
-a resend at 250 calls/s. The harness samples the timed hub's process I/O
-counters separately so it can provide that rate once a timed run starts.
-Settling and deletion remain part of slice 3.
+Preparing nine million calls in the merged layout failed twice, after 101 GB and 55 GB of
+counted writes. The loader wrote 11 KB per call at first and 28 KB by two million calls. An
+early PostgreSQL attempt reached its write limit before anything was measured. The runs below
+stand as the record that the merged layout does not fit.
 
 ### Reduced qualification at one million calls
 
@@ -393,104 +257,23 @@ behavior. The SQLite trials sampled 14.29 GB of cumulative process writes
 including seeding, used up to 2.72 GB of scratch extents and had at least
 93.29 GB free.
 
-### PostgreSQL comparison attempt
-
-The disposable PostgreSQL 18.6 instance used a private Unix socket, no TCP
-listener, half a core and 512 MB. The comparison imported the synthetic
-one-million-call SQLite seed with corresponding columns, keys and indexes.
-The first import stopped on an identifier that PostgreSQL required to be
-quoted. Its final write counter was unavailable. The retry imported the
-rows and rebuilt the indexes, but the shared write-budget guard shut it
-down during the seed checkpoint before the database size, timed 500-call
-inserts or scorecard query could be measured. Scratch usage on the retry
-peaked at 5.66 GB including the SQLite seed, with at least 91.49 GB free.
-The PostgreSQL counters sum process writes and may overlap when a parent
-reaps a worker. The exact cumulative writes for both attempts are
-unmeasured. The comparison was stopped there and both clusters were
-removed. PostgreSQL bytes per accepted call, database size, insert rate
-and scorecard latency remain unmeasured.
-
-SQLite remains a candidate for routine single-server ingestion. The
-mixed-load results leave the design unqualified for full-rate resends or
-simultaneous scorecards and backup. Attribute failures and verify client
-reconciliation under mixed load before accepting that workload. A direct
-SQL comparison alone would leave the hub's HTTP admission and receipt
-behavior untested.
-
 ## When to revisit
 
 - **Add DuckDB as a read-only companion** over an exported copy when people need ad-hoc
   totals across more than about 10 million calls and 30-second scans are too slow. The
   scorecard is unaffected.
 - **Consider ClickHouse** at several million calls a day, hundreds of millions retained,
-  or many simultaneous readers. The 90-day rule
-  keeps this design far below that.
+  or many simultaneous readers. Deletion keeps this design far below that.
 
 These thresholds extrapolate from the measurement; they are not tested limits.
 
 ## Consequences
 
-- **Disk needs a retention rule.** Delete raw calls after 90 days under the TD-002
-  settling rules and keep scorecard totals indefinitely. The projections below
-  use the current schema's measured 2,162 bytes per call, plus 34 MB for the
-  work-only fixture. The budget is the live file, seven backups, one more
-  being written, and 1 GB for the write-ahead log:
-
-  | Calls a day | Live, 90 days | Total budget |
-  |---:|---:|---:|
-  | 20,000 | 3.93 GB | 36.34 GB |
-  | 50,000 | 9.76 GB | 88.88 GB |
-  | 100,000 | 19.50 GB | 176.46 GB |
-
-  The slice 1f seed audit measured the current hub schema with 20,000 jobs, reviews,
-  and linked sessions. Seed preparation used invented calls on the same real disk.
-
-  | Seeded calls | SQLite file | Increment per call after subtracting the work-only seed |
-  |---:|---:|---:|
-  | 0 | 34.42 MB | — |
-  | 50,000 | 142.40 MB | 2,159.66 bytes |
-  | 500,000 | 1,115.58 MB | 2,162.32 bytes |
-
-  The 500,000 calls added 1,081.16 MB, including 557.27 MB of indexes and
-  523.89 MB of tables. The largest call table allocations were observations
-  (228.13 MB above the work-only seed), canonical winner rows (136.88 MB),
-  raw calls (85.55 MB), and hub revisions (73.33 MB). Observation JSON
-  accounted for 113.50 MB. Jobs and reviews and their own indexes accounted
-  for 12.82 MB of the unchanged work-only seed. SQLite reported no freelist
-  pages. Unused space within allocated pages grew by 89.94 MB and is already
-  included in the page totals.
-
-  The call footprint stayed near 2.16 KB from 50,000 to 500,000 calls. That
-  projects about 19.5 GB for a nine-million-call ledger and about 39 GB for
-  that ledger and one online backup, before WAL and ingestion growth. The
-  earlier sizing trial projected 9.4 GB live and 85 GB with backups using
-  1.04 KB per call and a smaller schema.
-
-  This excludes the disk guard's 5 GB and a replaced file kept after a restore.
-  The current schema spends about 1,115 bytes per call in indexes and 1,048
-  bytes per call in tables. Candidate reductions, estimated independently and
-  untested:
-
-  - Store binary digests. Packing four 64-character digest fields and the two
-    primary-key index copies into 32 bytes each saves about 192 bytes per call
-    before page effects, or 1.73 GB at nine million calls. Binary UUIDs save
-    another 20 bytes per stored UUID occurrence where the original wire ID can
-    be reconstructed.
-  - Check whether one session index can serve both lookups. The full hub index
-    and the eligibility-filtered session index have the same key columns.
-    Removing one would recover about 100 bytes per call in this fixture, or
-    0.90 GB at nine million calls. Verify query plans and ensure usage with
-    missing tokens still appears in the appropriate scorecard counts.
-  - A winner row could reference its source row. The existing winner table
-    costs about 274 bytes per call (2.46 GB at nine million) before its indexes.
-    A narrower table would recover part of that space after allowing for the
-    reference, and a lookup would replace some covering reads.
-  - Time-ordered internal keys could reduce random page writes while keeping
-    the stable external keys in a unique lookup. The one-million-call seed
-    wrote about 3.7 KB per call with bulk ordering, deferred indexes and a
-    larger cache, versus 16.7 KB with incremental seeding. That 78% combined
-    reduction gives no isolated estimate for key ordering or steady-state
-    savings.
+- **Disk needs a retention rule.** Raw calls are kept for at least 90 days, and longer while a
+  job can still claim them. TD-002 section 9 says when they go. Scorecard totals stay
+  indefinitely.
+- The merged layout would need 19.5 GB for nine million calls, at 2,162 bytes each, and 176 GB
+  with backups.
 - Only the server process writes. The file stays on a local disk, never a network share.
 - PRD FR-28 governs the optional self-hosted destination.
   FR-27 continues to govern the Databricks one.

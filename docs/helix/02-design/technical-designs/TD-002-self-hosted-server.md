@@ -206,14 +206,8 @@ when a subagent used another model. `erg hub scorecard --days 30` prints the sam
 added across periods. Dollars are list-price estimates rounded to six places, not bills.
 
 Read eligible copies using `session_usage.CALL_COLS` and apply the CONTRACT-006
-listed-session preference before the existing winner order. Use `rates` to value
-calls and aggregate prices. The rate card uses the newest price for each model,
-so standard calls can be repriced until settled. A review call saves its first
-valuation based on its own parent session, together with its model basis, per
-machine and call revision in the same write transaction. A fallback estimate from
-other parent sessions is provisional. Later usage from the call's own parent can
-supply the durable valuation. A corrected call revision recomputes its basis.
-Settling and deletion must keep the basis as long as its review call is retained.
+listed-session preference before the existing winner order. Use `rates` to value calls.
+[Section 9](#prices-and-reviews) says how prices, review calls and rounding work.
 
 [The golden fixture](TD-002-scorecard-fixture.md) fixes the input and expected numbers for
 every work rule, and is built before any code.
@@ -223,22 +217,8 @@ jobs, reviews and time still work, while tokens and cost stay unknown.
 
 ### Keeping totals when calls are deleted
 
-ADR-004 sets raw call retention at 90 days and keeps scorecard totals indefinitely.
-
-1. A job is settled once it is not open and finished more than 90 days ago. The daily task
-   saves its call count, tokens, known cost and unpriced count. When the last job on a
-   session settles, that session's ambiguous count is saved once and stays fixed. From then
-   on the scorecard reads those saved values. Its sessions and finish time can no longer
-   change (409); reviews still can.
-2. A call is deleted when it is more than 90 days old and no unsettled job can claim its
-   session. Its copies, revision entry and observation go in the same transaction.
-3. A call that already meets rule 2 on arrival is acknowledged and counted, but not stored,
-   so a resync cannot bring deleted calls back. Usage that arrives after a job is settled
-   does not change it.
-
-Jobs, reviews and session links are small and kept. A job left open keeps its calls, so
-status lists jobs open for more than 90 days. SQLite reuses the freed space, so the file
-levels off without being rebuilt.
+See [Closing in section 9](#closing-settling-and-deleting-together). A job left open keeps its
+calls.
 
 ## 5. Who can read it
 
@@ -342,81 +322,154 @@ Slices, tests and status are in the
 ## 9. Proposed storage layout
 
 Status: proposed with [ADR-004's change](../adr/ADR-004-self-hosted-store.md#proposed-change-2026-12-12-keep-sqlite-replace-the-layout).
-If accepted, it replaces these statements above: section 1's reuse of `store.ingest`,
-`unified.record` and the winner queue on the hub; section 4's reads through `session_usage`;
-section 7's "`hub.db` is a normal erg ledger"; and the eight-request limit in section 6.
-The wire contract, work rules and sender do not change.
+If accepted, it replaces section 1's reuse of `store.ingest` and the winner queue, section 4's
+reads through `session_usage`, section 6's limit of eight requests, and section 7's "normal erg
+ledger" and per-request writing. The wire contract, work rules and sender do not change.
 
-### What the server must keep
+### Identities
 
-| To do this | It needs |
+| Thing | Identity |
 |---|---|
-| Ignore repeats, accept corrections | Per call and computer: a key, the generation, the revision and a short content hash |
-| Count a call once across computers | Every computer's copy of the call, found by the same key |
-| Give exact scorecards | Session, time, model and token counts per copy; parents per session; jobs and reviews |
-| Answer quickly while receiving | Totals per session |
-| Delete after 90 days | Calls stored in day order |
+| Call | Agent and call ID. Its key is the full SHA-256 of the two |
+| Copy of a call | Call key and computer |
+| Session | Agent and session ID |
+| Job; review | `job_id`; `job_id` and round |
+| Batch | Computer, generation and batch ID, with its full digest |
 
-It does not need the observation JSON, the 64-character record ID (the key replaces it), a
-winner table, or the receipt text, which can be rebuilt.
+- A copy's **version** is its generation, then its revision. A higher version replaces the
+  copy, and a lower one is ignored. The same version with the same full 32-byte content hash is
+  a repeat. With a different hash, the whole batch is refused and nothing from it is stored.
+- The agent code and model name are stored exactly as received. Aliases are resolved only when
+  looking up a price.
 
 ### Tables
 
-| Table | Row | Keys and indexes |
-|---|---|---|
-| `calls` | One per call and computer: time, revision, generation, 8-byte hash, seven token counts, flags, and small numbers for computer, session and model | `id` is the event day followed by a counter, so new rows go at the end and old days are one range. Unique `(key, source)`; index on `session`. `key` is the first 16 bytes of SHA-256 of the call ID |
-| `usage` | Totals per session, model and price shape | That triple |
-| `shared` | Calls seen in more than one session | `key` |
-| `sessions`, `session_copies` | Session ID in binary and its agreed parent; each computer's evidence | Session ID; parent; `(session, source)` |
-| `jobs`, `job_sessions`, `reviews` | Columns instead of JSON | Job ID; start time; session |
-| `review_prices` | First valuation of a `codex-auto-review` call, as now | Call |
-| `sources`, `models` | Computer with generation and position; model names | ID |
-| `receipts` | Batch ID, digest, first and last sequence | `(source, generation, batch)` |
+| Table | Holds |
+|---|---|
+| `calls` | One row per copy: key, computer, version, content hash, session, time, model, kind, usage status and seven token counts. Plain row number; unique index on key and computer; index on session |
+| `session_totals` | Calls and tokens per session, model and price group. Always equal to what `calls` would give, so it can be rebuilt |
+| `sessions`, `session_copies` | Session identity; each computer's version and parent |
+| `review_prices` | The saved price of a review call |
+| `closed_calls` | Only the keys of deleted calls |
+| `closed_jobs`, `closed_ambiguous` | Saved figures, see below |
+| `hub_jobs`, `hub_reviews` | As merged, with their JSON records |
+| `computers`, `receipts` | Position per computer; digest and first and last sequence per batch |
 
-The **price shape** is the price tier plus whether cache reads, cache writes and unknown
-tokens are present. Prices are linear inside one shape, so totals can be priced exactly and
-repriced later. If a new price card moves a tier boundary, rebuild that model's totals from
-`calls`. This is impossible for calls already deleted, so settled jobs keep their saved price.
+A call seen in several sessions, a review call, and any session that several jobs can claim are
+left out of the totals shortcut and worked out call by call.
 
 ### Writing
 
-1. Receive, check and parse one batch at a time. Others wait with their body unread, inside
-   the existing deadline. Allow 16 connections, so scorecards and work always find a place.
-   When none is free, reply 503 as CONTRACT-006 says instead of closing the connection.
-2. One writer keeps its connection open, with a 64 MB cache, temporary data in memory,
-   `synchronous=FULL` and a checkpoint at 64 MB.
-3. Look up existing copies by key. Refuse conflicts before writing anything.
-4. Write the calls. For each, subtract the old winner from its session's total and add the
-   new one. A call whose eligible copies are in different sessions leaves the totals and goes
-   into `shared`.
-5. Write position and receipt, then commit. Calls, totals and receipt stand or fall together.
+1. After the token check, at most eight batches may wait, with their bodies unread. One more
+   gets 503. One batch at a time is read, checked and committed.
+2. The server holds 16 connections, so eight stay free for scorecards and work. Further
+   connections wait in the system's queue. None is closed without a reply by the server's own
+   choice. Every connection still has the ten-second deadline, and a batch whose turn does not
+   come in time gets 503.
+3. Check the whole batch first: receipt, position, versions and conflicts. Then write calls,
+   totals, position and receipt in one commit with `synchronous=FULL`.
+4. The writer keeps one connection, with a 64 MB cache, and checkpoints at 64 MB.
 
-### Reading
+**Retry after a timeout.** The sender resends the same bytes under the same batch ID. If the
+first attempt committed, its receipt is there and is returned unchanged. If not, nothing of it
+is there. A retry cannot overlap the first attempt, because batches run one at a time. Work
+requests are safe to repeat through their revisions.
 
-Follow the selected jobs to their sessions and subagents. A session with one candidate job
-adds its totals. A session with several jobs, and every shared call, is worked out call by
-call under the existing rules. This took 0.08 CPU seconds for 5,000 jobs and 250,000 calls.
+### Prices and reviews
 
-### Deleting
+- Prices are exact decimals and tokens are whole numbers. Costs are added without rounding and
+  rounded once, per scorecard row, to six places, with halves going to the even digit.
+- A **price group** is the price tier by prompt size, plus which token kinds are present or
+  unknown. Within a group the price is linear, so a total can be priced like its calls.
+- The price card is read when the server starts. If a tier boundary moved, the server logs it
+  and rebuilds `session_totals` before it answers anything. Nothing is regrouped while running.
+- A **review call** (`codex-auto-review`) costs the lowest to the highest price among the models
+  its own parent session used on that computer. This is saved, unrounded, with the models it
+  came from, in the commit where it first becomes possible. It then stays fixed, unless the
+  review call itself is corrected. Until then the scorecard shows a provisional range from all
+  parent models seen. Closing keeps the names in that list.
 
-The settling rules in section 4 stay. Settling a job saves its figures. Then delete calls by
-day range, except those an unsettled job can still claim. Session totals may stay, as they
-are small. Late corrections to a deleted call are acknowledged and not stored, as now.
+### Closing: settling and deleting together
 
-### What stays from pull request 21, and the work
+Ninety days is the least a call is kept. It stays longer while anything can still claim it.
 
-| Part | Result |
-|---|---|
-| `hub_fields.py`, `hub_send.py`, `delivery_protocol.py`, the contract, the golden fixture | Unchanged |
-| `hub_store.py` | Batch checks and work validation stay. The schema, usage writing and work storage are rewritten |
-| `hub_scorecard.py` | Job counting, ownership rule and output stay. Session walking and call reading are rewritten |
-| `hub_http.py` | Small change: one batch at a time, one writer, 16 connections, 503 when full |
-| Tests | Of 63 store, scorecard and end-to-end tests, 18 name the old tables and need editing. Add the random comparison as a test |
-| `scripts/measure-hub-load.py` | Keep the load part; its seed must be rewritten |
+A **group** is a set of jobs and sessions joined by job links, by parent sessions or by calls
+they share. The daily task closes a group when every job in it is finished, failed or cancelled and
+ended more than 90 days ago, and every call in it is more than 90 days old. A session that
+no job claims is closed the same way. One commit per group then:
 
-This is one medium slice, about 500 to 700 changed lines of source: an estimated three to
-five working days including tests and a repeated load test. There is no real data to migrate.
-Do it before slice 2, because settling, backup and restore would otherwise be built on tables
-that are about to go.
+1. saves the figures of its unsettled jobs;
+2. moves the call keys to `closed_calls`;
+3. deletes the calls, totals and review prices.
+
+**The rule after that: a closed call never counts again.** Any record with a key in
+`closed_calls`, from any computer, with any date, session or version, is acknowledged and
+changes nothing. This needs no age check. A very old call that was never seen before is simply
+stored, and closed by a later daily task.
+
+**What is saved.** Per job: calls, the four token sums, `unknown_token_calls`,
+`other_model_calls`, priced and unpriced calls, and the exact low and high known cost at the
+card then in force. `closed_ambiguous` keeps, for each set of competing jobs, how many calls no
+job got, so each is still counted once in a period. Job, time and review columns come from the
+job and review records, which stay. Reviews can still change. A settled job's other fields
+cannot; trying gets 409.
+
+**A settled job and an open job sharing a session.**
+
+- If the open job was known, they are one group. Neither is settled until both can be.
+- If a job is linked to a closed session later, the settled job keeps its saved figures. The
+  new job gets only calls that arrive later and fall to it under the usual time rule.
+- A late call that falls to a settled job is not added to it. `erg hub status` counts these.
+
+So a computer that stays offline for over 90 days can bring usage too late for settled jobs.
+Status lists groups held open for more than 90 days, and the job or call that holds each.
+
+### Restore
+
+A restored backup may lack closings, corrections and jobs made since. Restoring turns closing
+off. Every computer resyncs, and Dispatcher resends jobs and reviews changed since the backup.
+The owner turns closing on again when all have caught up, so that no group closes with calls
+missing. Jobs settled after the backup are then settled again from the resent calls. Their usage
+is the same. Their cost is too, unless the price card changed in between. Calls that only a
+retired computer held, and that are newer than the backup, are lost.
+
+### Proof that results are the same
+
+First the merged scorecard gets the exact pricing above, in its own commit. Then one test feeds
+both versions the same random records and requires **identical** output, with no tolerance. The
+merged version never deletes anything, so it is the reference for closing too. The test covers:
+
+- repeats, corrections, copies on several computers, shared sessions, changed parents, resync;
+- missing and null values, unknown and unpriced models, review calls with and without a parent;
+- price changes, including a moved tier boundary. Closed jobs are compared at the card in force
+  when they closed;
+- closing, then for closed calls: repeats, changed dates, moved sessions and new job links. The
+  saved figures must not change.
+
+The golden fixture must also pass, including its check 5.
+
+### Work
+
+`hub_fields.py`, `hub_send.py`, `delivery_protocol.py`, the contract and the fixture stay.
+`hub_store.py` and `hub_scorecard.py` keep their checks, job storage, ownership rules and output.
+Left out: changing how jobs are stored, a second database, grouped commits and day-based row
+numbers. Day-based numbers return only if plain deletion fails the gate.
+
+| Work | Days |
+|---|---:|
+| Exact pricing in the merged scorecard | 1 |
+| New tables, writing and scorecard | 3 |
+| Admission, 503 and one batch at a time | 1 |
+| Closing | 2 |
+| Comparison test | 2 |
+| Release gate: seed, load script, run and repeat | 2 |
+| **Recovery proof: kill tests, restore and resync** | **3** |
+| Review and fixes | 2 |
+| **Total** | **16** |
+
+Expect 13 to 20 working days. The earlier three to five covered only the tables and scorecard.
+The recovery proof needs the resync route from slice 2 and the backup and restore commands from
+slice 3. Building those is planned there and is not in this estimate. There is no real data to
+migrate.
 
 Until then, an index on `llm(tool, uid)` makes the merged scorecard usable for small tests.
