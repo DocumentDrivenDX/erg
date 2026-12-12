@@ -113,6 +113,8 @@ Part 1e creates its token and certificate in the test. No install or enrollment 
 
 ### Later slices
 
+The hub keeps raw calls until slice 3 implements and verifies the 90-day deletion rule.
+
 | Slice | Files | Acceptance tests | Small model? |
 |---|---|---|---|
 | 2. Join, revoke, resync | `erg/hub_access.py`, `hub_http.py`, `hub_send.py`, `cli.py`, `tests/test_hub_access.py` | Revoked token fails on the next request; active duplicate `machine-id` refused; a computer rolled back to an old copy resyncs with equal totals; a second resync within 24 hours stops; wrong certificate refused; role table enforced | No |

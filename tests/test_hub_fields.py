@@ -121,3 +121,35 @@ class HubFieldsTest(unittest.TestCase):
         del payload["model"]
         record["body"]["content_hash"] = unified.normalize(MACHINE, dict(payload, t="llm"))[5]
         self.assertEqual(hub_fields.validate_record(record, MACHINE)["model"], "other")
+
+    def test_receiver_rejects_private_fields_even_with_valid_hashes(self):
+        row = observation(dict(t="llm", uid="x:resp_1", ts=42, tool="codex", session=SESSION))
+        for field, value, reason in (
+            ("uid", "x:invented-person-project", "uid"),
+            ("uid", "c:00000000-0000-4000-8000-000000000012", "uid"),
+            ("model", "person@example.invalid", "field_value"),
+            ("model", "openai:gpt-5.5", "field_value"),
+        ):
+            with self.subTest(field=field, value=value):
+                record = hub_fields.reduce_observation(row, MACHINE)
+                body = record["body"]
+                body["payload"][field] = value
+                normalized = unified.normalize(MACHINE, dict(body["payload"], t="llm"))
+                record["record_id"], body["content_hash"] = normalized[0], normalized[5]
+                with self.assertRaises(hub_fields.HubError) as caught:
+                    hub_fields.validate_record(record, MACHINE)
+                self.assertEqual((caught.exception.status, caught.exception.reason), (422, reason))
+
+    def test_sender_and_receiver_reject_matching_nonrandom_computer_ids(self):
+        row = observation(dict(t="llm", uid="x:resp_1", ts=42, tool="codex", session=SESSION))
+        for machine in ("invented-hostname", "00000000-0000-1000-8000-000000000011"):
+            with self.subTest(machine=machine):
+                with self.assertRaisesRegex(hub_fields.HubError, "bad_request"):
+                    hub_fields.reduce_observation(row, machine)
+                record = hub_fields.reduce_observation(row, MACHINE)
+                body = record["body"]
+                body["machine"] = machine
+                normalized = unified.normalize(machine, dict(body["payload"], t="llm"))
+                record["record_id"], body["content_hash"] = normalized[0], normalized[5]
+                with self.assertRaisesRegex(hub_fields.HubError, "forbidden"):
+                    hub_fields.validate_record(record, machine)

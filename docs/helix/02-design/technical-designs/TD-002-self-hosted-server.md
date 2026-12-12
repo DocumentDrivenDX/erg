@@ -188,13 +188,15 @@ when a subagent used another model. `erg hub scorecard --days 30` prints the sam
 `ambiguous_calls` counts calls in sessions touched by a job in the period, so it must not be
 added across periods. Dollars are list-price estimates rounded to six places, not bills.
 
-Use `session_usage.calls` for rows and `rates.load()`, `empty`, `value`, `add` and `finish`
-for money; write no second winner or price rule. `rates.py` currently uses the newest price
-for each model, whatever the call's date, so standard calls can be repriced until settled. A review call priced using parent
-models saves its first available valuation and model basis per machine and call
-revision in the same write transaction. Later usage can price unresolved review
-calls. A corrected call revision recomputes its basis. Settling and deletion must
-keep the basis as long as its review call is retained.
+Read eligible copies using `session_usage.CALL_COLS` and apply the CONTRACT-006
+listed-session preference before the existing winner order. Use `rates` to value
+calls and aggregate prices. The rate card uses the newest price for each model,
+so standard calls can be repriced until settled. A review call saves its first
+valuation based on its own parent session, together with its model basis, per
+machine and call revision in the same write transaction. A fallback estimate from
+other parent sessions is provisional. Later usage from the call's own parent can
+supply the durable valuation. A corrected call revision recomputes its basis.
+Settling and deletion must keep the basis as long as its review call is retained.
 
 [The golden fixture](TD-002-scorecard-fixture.md) fixes the input and expected numbers for
 every work rule, and is built before any code.

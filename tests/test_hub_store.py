@@ -450,3 +450,39 @@ class HubStoreTest(unittest.TestCase):
         with patch.object(store, "connect", side_effect=weak_connection):
             with closing(hub_store.connect(self.path, initialize=False)) as db:
                 self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0], 2)
+
+    def test_job_agent_must_be_supported(self):
+        with self.assertRaisesRegex(hub_fields.HubError, "bad_request"):
+            hub_store.accept_work(self.db, [job(), job("another", agent="invented-person-project")])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM hub_jobs").fetchone()[0], 0)
+
+    def test_batch_rejects_matching_nonrandom_enrollment_and_computer_ids(self):
+        valid = delivery_protocol.decode(batch([call()]))
+        remote = wire_machine(MACHINE)
+        for field in ("enrollment_id", "installation_id"):
+            for generation in ("1", "2"):
+                with self.subTest(field=field, generation=generation):
+                    envelope = dict(valid, destination_generation=generation)
+                    envelope[field] = "invented-computer-name"
+                    raw = delivery_protocol.encode(envelope)
+                    with self.assertRaisesRegex(hub_fields.HubError, "forbidden"):
+                        hub_store.accept_batch(
+                            self.db,
+                            raw,
+                            delivery_protocol.digest(raw),
+                            enrollment=envelope["enrollment_id"],
+                            machine=envelope["installation_id"],
+                            generation=1,
+                        )
+            self.assert_counts(self.db, 0)
+        enrollment = wire_machine("independent-enrollment")
+        raw = delivery_protocol.encode(dict(valid, enrollment_id=enrollment))
+        receipt = hub_store.accept_batch(
+            self.db,
+            raw,
+            delivery_protocol.digest(raw),
+            enrollment=enrollment,
+            machine=remote,
+            generation=1,
+        )
+        self.assertEqual(receipt["enrollment_id"], enrollment)

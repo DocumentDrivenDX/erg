@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS hub_reviews(
 CREATE INDEX IF NOT EXISTS hub_session_identity ON sessions(tool,session,parent_session);
 CREATE INDEX IF NOT EXISTS hub_session_children ON sessions(tool,parent_session,session);
 """
+JOB_AGENTS = tuple(hub_fields.SESSION_SHAPES)
 JOB_FIELDS = set("type job_id revision agent model started_at finished_at outcome sessions".split())
 REVIEW_FIELDS = set("type job_id round revision verdict reviewed_at".split())
 
@@ -95,10 +96,11 @@ def _decode_batch(raw, digest, enrollment, machine, generation):
     except delivery_protocol.ProtocolError as error:
         code = "upgrade_required" if str(error) == "unsupported protocol version" else "bad_request"
         raise HubError(400, code) from None
-    if not hub_fields.matches(hub_fields.MACHINE_ID, machine) or (
-        value["enrollment_id"],
-        value["installation_id"],
-    ) != (enrollment, machine):
+    if (
+        not hub_fields.matches(hub_fields.MACHINE_ID, enrollment)
+        or not hub_fields.matches(hub_fields.MACHINE_ID, machine)
+        or (value["enrollment_id"], value["installation_id"]) != (enrollment, machine)
+    ):
         raise HubError(403, "forbidden")
     supplied = value["destination_generation"]
     if not re.fullmatch(r"[0-9]+", supplied) or supplied != str(generation):
@@ -164,7 +166,7 @@ def _save_review_prices(db):
         if card is None:
             card = rates.load(db)
         valuation = rates.value(call, card)
-        if valuation is not None:
+        if valuation is not None and valuation.get("comparison_scope") == "own_parent_session":
             db.execute(
                 "INSERT INTO hub_review_prices VALUES(?,?,?)",
                 (call["machine"], call["uid"], json.dumps(valuation)),
@@ -276,7 +278,7 @@ def _work_record(record):
     if (
         record.get("type") != "job"
         or record.keys() != JOB_FIELDS
-        or not hub_fields.matches(r"[a-z0-9_-]{1,64}", record["agent"])
+        or record["agent"] not in JOB_AGENTS
         or not isinstance(start, int)
         or not hub_fields.whole(start, -(2**63))
         or record["outcome"] not in ("open", "finished", "failed", "cancelled")

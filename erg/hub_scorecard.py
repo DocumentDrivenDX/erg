@@ -20,7 +20,7 @@ def _linked_sessions(db, direct):
             "SELECT DISTINCT session FROM sessions WHERE tool=? AND parent_session=?", key
         ):
             child_key = (tool, child)
-            if child_key in direct or child_key in linked:
+            if child_key in linked:
                 continue
             parents = db.execute(
                 "SELECT DISTINCT parent_session FROM sessions WHERE tool=? AND session=? "

@@ -287,3 +287,142 @@ class HubScorecardTest(unittest.TestCase):
         after = hub_scorecard.scorecard(self.db, TS, TS + 1)
         rows = {row["model"]: row for row in after["rows"]}
         self.assertEqual((rows["other"]["calls"], rows["gpt-5.5"]["out"]), (0, 10))
+
+    def test_directly_listed_copy_wins_over_inherited_copy(self):
+        child = "00000000-0000-4000-8000-000000000002"
+        parent = "00000000-0000-4000-8000-000000000003"
+        session = dict(
+            t="session",
+            uid=f"codex:{child}",
+            ts=TS,
+            tool="codex",
+            session=child,
+            parent_session=parent,
+        )
+        accept(self.db, batch([call(out=3), session]))
+        accept(self.db, batch([dict(call(out=99), session=child)], machine="B"), machine="B")
+        hub_store.accept_work(
+            self.db,
+            [
+                job(),
+                job("parent", model="gpt-5.5", sessions=[dict(tool="codex", session=parent)]),
+            ],
+        )
+        result = hub_scorecard.scorecard(self.db, TS, TS + 1)
+        rows = {row["model"]: row for row in result["rows"]}
+        self.assertEqual(
+            (result["ambiguous_calls"], rows["other"]["out"], rows["gpt-5.5"]["calls"]), (0, 3, 0)
+        )
+
+    def test_review_price_waits_for_own_parent_and_refreshes_after_correction(self):
+        child = "00000000-0000-4000-8000-000000000002"
+        unrelated_child = "00000000-0000-4000-8000-000000000003"
+        unrelated_parent = "00000000-0000-4000-8000-000000000004"
+        price_path = self.path.with_name("two-parent-prices.json")
+        price_path.write_text(
+            json.dumps(
+                dict(
+                    reviewer_valuation="observed_parent_model_range.v1",
+                    entries=[
+                        dict(
+                            model=model,
+                            as_of="2026-01-01",
+                            source="fixture",
+                            input=price,
+                            cache_read=0,
+                            output=0,
+                        )
+                        for model, price in (("gpt-5.5", 1), ("gpt-5.4", 10))
+                    ],
+                )
+            )
+        )
+
+        def session(child_id, parent_id):
+            return dict(
+                t="session",
+                uid=f"codex:{child_id}",
+                ts=TS,
+                tool="codex",
+                session=child_id,
+                parent_session=parent_id,
+            )
+
+        def reviewer(uid, child_id):
+            return dict(
+                call(uid), model="codex-auto-review", session=child_id, fresh_in=1_000_000, out=0
+            )
+
+        def saved_prices():
+            return sorted(
+                json.loads(raw)["low_usd"]
+                for (raw,) in self.db.execute("SELECT valuation FROM hub_review_prices")
+            )
+
+        target = reviewer("x:target-review", child)
+        parent_call = dict(call("x:target-parent"), model="gpt-5.5")
+        with patch.dict(os.environ, ERG_PRICE_LEDGER=str(price_path)):
+            accept(
+                self.db,
+                batch(
+                    [
+                        session(unrelated_child, unrelated_parent),
+                        dict(call("x:unrelated-parent"), session=unrelated_parent, model="gpt-5.4"),
+                        reviewer("x:unrelated-review", unrelated_child),
+                        session(child, SESSION),
+                        target,
+                    ]
+                ),
+            )
+            self.assertEqual(saved_prices(), [10.0])
+            accept(self.db, batch([parent_call], first=6, revision=6))
+            self.assertEqual(saved_prices(), [1.0, 10.0])
+            hub_store.accept_work(self.db, [job(sessions=[dict(tool="codex", session=child)])])
+            self.assertEqual(
+                hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"][0]["cost_low_usd"], 1.0
+            )
+            accept(self.db, batch([dict(target, fresh_in=2_000_000)], first=7, revision=7))
+            self.assertEqual(saved_prices(), [2.0, 10.0])
+            self.assertEqual(
+                hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"][0]["cost_low_usd"], 2.0
+            )
+
+            # The same parent observed before its review produces the same saved price.
+            accept(
+                self.db,
+                batch(
+                    [session(child, SESSION), dict(parent_call, uid="x:second-parent")], machine="B"
+                ),
+                machine="B",
+            )
+            accept(
+                self.db,
+                batch([dict(target, uid="x:second-review")], machine="B", first=3, revision=3),
+                machine="B",
+            )
+            self.assertEqual(saved_prices(), [1.0, 2.0, 10.0])
+
+    def test_other_model_remains_unpriced_with_a_custom_rate(self):
+        price_path = self.path.with_name("other-price.json")
+        price_path.write_text(
+            json.dumps(
+                dict(
+                    entries=[
+                        dict(
+                            model="other",
+                            as_of="2026-01-01",
+                            source="fixture",
+                            input=1,
+                            cache_read=0,
+                            output=1,
+                        ),
+                    ]
+                )
+            )
+        )
+        with patch.dict(os.environ, ERG_PRICE_LEDGER=str(price_path)):
+            accept(self.db, batch([call()]))
+            hub_store.accept_work(self.db, [job()])
+            (row,) = hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"]
+        self.assertEqual((row["other_model_calls"], row["unpriced_calls"]), (1, 1))
+        self.assertIsNone(row["cost_low_usd"])

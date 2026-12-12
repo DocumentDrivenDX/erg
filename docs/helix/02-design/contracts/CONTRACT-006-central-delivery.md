@@ -393,8 +393,10 @@ at most 2 MiB and 500 items; work requests are at most 1 MiB and 500 records.
 
 **Batch.** The CONTRACT-006 v1 envelope with these limits:
 
-- `enrollment_id` is the hub's name for the computer, `installation_id` its assigned hub UUIDv4,
-  and `destination_generation` a decimal string. All three must match the token.
+- `enrollment_id` and `installation_id` are assigned random lower-case UUIDv4 values.
+  The installation ID identifies the computer within the hub. Its operator-assigned label
+  stays separate from both IDs.
+  `destination_generation` is a decimal string. All three must match the token.
 - `delivery_seq` starts at 1 in each generation and rises by one with no gap inside or
   between batches. `record_revision` is the local observation's sequence number.
 - Every item carries `payload_json`. Split records (`chunk_*` fields) are refused; a usage
@@ -437,9 +439,9 @@ Work requests use steps 1 to 3 without the batch parts, then the work, review an
 scorecard rules above. They return only 400, 401, 403, 409 `conflict`, 411, 413 and 503.
 
 **Work record limits.** `job_id` must match the opaque form in Record identity. `agent`
-`[a-z0-9_-]{1,64}`, and `model` follows the model-name rule in Fields and shapes. `revision` and
-`round` are whole numbers from 1. A job lists at most 64 different sessions, each passing
-its agent's shape. Unknown or missing fields are refused.
+is either `claude` or `codex`. `model` follows the model-name rule in Fields and shapes.
+`revision` and `round` are whole numbers from 1. A job lists at most 64 different
+sessions, each passing its agent's shape. Unknown or missing fields are refused.
 
 **Exception to CONTRACT-006.** Its rule that one bad record must not block others does not
 apply here. A 422 stops that computer until the hub is upgraded or the sender resyncs under
