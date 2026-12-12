@@ -323,9 +323,10 @@ A newer usage revision replaces the complete reduced observation, including a
 downward correction to usage. The local ledger's streamed-fragment merge rules apply
 before sending, while the existing winner rule still chooses across computers.
 
-TLS handshakes run in worker threads with a timeout, so one stalled client cannot block
-others. `delivery_client.HTTPS` accepts a TLS context created by the hub sender from its trust certificate. Logs contain
-counts and error codes, never payloads or tokens.
+Each worker has a ten-second deadline from the start of its TLS handshake through
+the end of request headers and body. The hub checks the token and role before
+reading a body. `delivery_client.HTTPS` accepts a TLS context created by the hub
+sender from its trust certificate. Request payloads and tokens stay out of logs.
 
 ## 8. Wire reference
 

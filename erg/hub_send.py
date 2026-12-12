@@ -61,7 +61,7 @@ def load_config(path):
         )
         or not re.fullmatch(r"[1-9][0-9]{0,18}", config["destination_generation"])
         or not hub_fields.whole(int(config["destination_generation"]), 1)
-        or not re.fullmatch(r"[A-Za-z0-9._~+/\-]{1,512}=*", config["token"])
+        or not hub_fields.matches(hub_fields.BEARER_TOKEN, config["token"])
     ):
         raise ValueError("invalid hub config")
     origin = delivery_client.endpoint(config["origin"])

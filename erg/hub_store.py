@@ -93,6 +93,8 @@ def _decode_batch(raw, digest, enrollment, machine, generation):
         raise HubError(413, "too_large")
     try:
         value = delivery_protocol.validate_batch(raw, digest)
+    except delivery_protocol.BatchItemLimitError:
+        raise HubError(413, "too_large") from None
     except delivery_protocol.ProtocolError as error:
         code = "upgrade_required" if str(error) == "unsupported protocol version" else "bad_request"
         raise HubError(400, code) from None

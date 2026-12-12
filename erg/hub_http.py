@@ -1,11 +1,13 @@
 """Loopback HTTPS for the hub. Token provisioning belongs to the access layer."""
 
 import hashlib
+import io
 import ipaddress
 import re
 import socket
-import ssl
+import sqlite3
 import threading
+import time
 from contextlib import closing
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,7 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import delivery_protocol as wire
 from . import hub_scorecard, hub_store, store
-from .hub_fields import HubError
+from .hub_fields import BEARER_TOKEN, HubError
 
 ROLES = {
     ("POST", "/v1/batches"): "send",
@@ -23,7 +25,6 @@ ROLES = {
     ("GET", "/v1/scorecard"): "dispatcher",
 }
 POST_LIMITS = {"/v1/batches": wire.MAX_BATCH, "/v1/work": 1024 * 1024}
-TOKEN = r"[A-Za-z0-9._~+/\-]{1,512}=*"
 
 
 @dataclass(frozen=True)
@@ -38,8 +39,37 @@ def _token_hash(token):
     return hashlib.sha256(token.encode("ascii")).digest()
 
 
+class DeadlineReader(io.RawIOBase):
+    """Recalculate the remaining time for each socket read beneath HTTP buffering."""
+
+    def __init__(self, connection, deadline):
+        self.connection = connection
+        self.deadline = deadline
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("hub request deadline exceeded")
+        self.connection.settimeout(remaining)
+        return self.connection.recv_into(buffer)
+
+
 class Handler(BaseHTTPRequestHandler):
     server: "Server"
+
+    def __init__(self, request, client_address, server, *, deadline=None):
+        self.deadline = (
+            deadline if deadline is not None else time.monotonic() + server.request_timeout
+        )
+        super().__init__(request, client_address, server)
+
+    def setup(self):
+        super().setup()
+        self.rfile.close()
+        self.rfile = io.BufferedReader(DeadlineReader(self.connection, self.deadline))
 
     def log_message(self, format, *args):
         pass
@@ -50,6 +80,7 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self, status, payload):
         body = wire.encode(payload)
         self.close_connection = True
+        self.connection.settimeout(self.server.request_timeout)
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -79,7 +110,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _grant(self, role):
         auth = self._header("Authorization")
-        match = re.fullmatch(r"Bearer (" + TOKEN + ")", auth)
+        match = re.fullmatch(r"Bearer (" + BEARER_TOKEN + ")", auth)
         grant = self.server.grants.get(_token_hash(match[1])) if match else None
         if grant is None:
             raise HubError(401, "unauthorized")
@@ -99,7 +130,7 @@ class Handler(BaseHTTPRequestHandler):
             ):
                 raise HubError(400, "bad_request")
         raw = self.rfile.read(length)
-        if len(raw) != length:
+        if len(raw) != length or time.monotonic() > self.deadline:
             raise HubError(400, "bad_request")
         with closing(hub_store.connect(self.server.database, initialize=False)) as db:
             if path == "/v1/work":
@@ -107,11 +138,6 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(work, dict) or work.keys() != {"records"}:
                     raise HubError(400, "bad_request")
                 return 200, hub_store.accept_work(db, work["records"])
-            if wire.digest(raw) == digest:
-                envelope = wire.decode(raw)
-                items = envelope.get("items") if isinstance(envelope, dict) else None
-                if isinstance(items, list) and len(items) > wire.MAX_ITEMS:
-                    raise HubError(413, "too_large")
             try:
                 receipt = hub_store.accept_batch(
                     db,
@@ -147,6 +173,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method):
         try:
+            if time.monotonic() > self.deadline:
+                raise HubError(400, "bad_request")
             target = urlsplit(self.path)
             path = target.path
             if target.scheme or target.netloc or target.fragment:
@@ -169,7 +197,9 @@ class Handler(BaseHTTPRequestHandler):
                 )
         except HubError as error:
             response = error.status, {"error": error.code}
-        except (TimeoutError, ValueError):
+        except sqlite3.Error:
+            response = 503, {"error": "unavailable"}
+        except (TimeoutError, socket.timeout, ValueError):
             response = 400, {"error": "bad_request"}
         try:
             self.reply(*response)
@@ -185,6 +215,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+    request_timeout = 10.0
 
     def __init__(self, address, database, context, grants):
         ip = ipaddress.ip_address(address[0])
@@ -212,11 +243,15 @@ class Server(ThreadingHTTPServer):
 
     def process_request_thread(self, request, client_address):
         request = cast(socket.socket, request)
+        deadline = time.monotonic() + self.request_timeout
         try:
-            request.settimeout(10)
+            request.settimeout(self.request_timeout)
             with self.context.wrap_socket(request, server_side=True) as secure:
-                super().process_request_thread(secure, client_address)
-        except (ssl.SSLError, OSError):
+                try:
+                    Handler(secure, client_address, self, deadline=deadline)
+                except Exception:
+                    self.handle_error(secure, client_address)
+        except OSError:
             self.shutdown_request(request)
         finally:
             self.slots.release()
@@ -224,7 +259,3 @@ class Server(ThreadingHTTPServer):
     def handle_error(self, request, client_address):
         # BaseServer's default traceback can include request data.
         pass
-
-
-def make_server(address, database, context, grants):
-    return Server(address, database, context, grants)
