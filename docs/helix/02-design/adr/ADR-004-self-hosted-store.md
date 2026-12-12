@@ -127,6 +127,42 @@ position, and 112 jobs and reviews. At one million calls the revised seed took
 construction. The measured hub opens the regular schema with its normal
 durability and indexes.
 
+### Full-size qualification status
+
+This work used an AMD Ryzen 7 4800H with 8 physical cores and 16 hardware
+threads, 62.2 GiB of RAM, SQLite 3.54.1, and compressed Btrfs on encrypted
+NVMe. Other host workloads remained active during seed preparation. The
+500,000-call audit sampled a 1/5/15-minute system load of 4.35/3.46/2.76 and
+about 34.5 GB of available RAM. The full-size bulk attempt began with
+96.65 GB free. The approved scratch limits were 48 GB peak and at least
+40 GB free. The timed server scope would have used half a core and 512 MB.
+
+The nine-million-call bulk seed did not finish. A sample approximately
+39 minutes after launch showed a 10.30 GB SQLite file, 54.76 GB written by
+the seed process, and 85.01 GB free. The process exited with status 1 by
+45 minutes 31 seconds after launch without a completed template. The
+parent discarded the child's final diagnostic in this attempt, so the exact
+failure and last write counter are unavailable. Subsequent invocations
+preserve that diagnostic. The projected 12.16-minute seed was insufficient
+to qualify full-size preparation. Both aborted scratch databases were removed.
+
+| ADR-004 criterion | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|
+| At least 250 accepted calls/s | Unmeasured | Unmeasured | Unmeasured |
+| Batch p99 under 5 seconds | Unmeasured | Unmeasured | Unmeasured |
+| Scorecard p95 under 2 seconds | Unmeasured | Unmeasured | Unmeasured |
+| Memory under 512 MB | Unmeasured | Unmeasured | Unmeasured |
+| WAL under 1 GB | Unmeasured | Unmeasured | Unmeasured |
+| Exact totals, backup check, no database-lock loss | Unmeasured | Unmeasured | Unmeasured |
+| Hub write bytes per accepted call before backup | Unmeasured | Unmeasured | Unmeasured |
+
+The 250 calls/s requirement at nine million calls remains unverified. The
+28.14 KB per call in the last incremental-seed interval was a preparation
+cost. It cannot be used as a measured write rate for a 100,000-call day or
+a resend at 250 calls/s. The harness samples the timed hub's process I/O
+counters separately so it can provide that rate once a timed run starts.
+Settling and deletion remain part of slice 3.
+
 ## When to revisit
 
 - **Add DuckDB as a read-only companion** over an exported copy when people need ad-hoc

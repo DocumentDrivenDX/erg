@@ -1112,10 +1112,20 @@ def run_series(scratch, profile, runs, smoke):
         ]
         if smoke:
             command.append("--smoke")
-        completed = subprocess.run(command, capture_output=True, text=True)
+        completed = subprocess.run(command, stdout=subprocess.PIPE, text=True)
         if completed.stdout:
             print(completed.stdout, end="", flush=True)
         if completed.returncode:
+            if not completed.stdout.strip():
+                print(
+                    json.dumps(
+                        dict(
+                            stop="seed process exited without a result",
+                            exit_status=completed.returncode,
+                        )
+                    ),
+                    flush=True,
+                )
             raise SystemExit(completed.returncode)
         template = directory / "template.db"
         (directory / "hub.db").rename(template)
@@ -1182,6 +1192,9 @@ def main():
         print(
             json.dumps(dict(stop="disk safety stop", disk=error.used, free=error.free)), flush=True
         )
+        raise SystemExit(1) from None
+    except SeedStop as error:
+        print(json.dumps(dict(stop=str(error))), flush=True)
         raise SystemExit(1) from None
 
 
