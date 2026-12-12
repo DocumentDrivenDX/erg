@@ -1,0 +1,131 @@
+---
+ddx:
+  id: erg.adr.004
+  status: accepted
+  links: [prd, erg.architecture, erg.central-delivery, erg.adr.003]
+---
+# ADR-004: SQLite as the store for a self-hosted erg server
+
+## Context
+
+The owner wants erg to run a central server on one small, always-on Linux computer
+("the host"), without Databricks. The host also runs another service that must not be
+disturbed. About eight computers send; one person and one bot read; load is tens of
+thousands of model calls a day at most. [TD-002](../technical-designs/TD-002-self-hosted-server.md)
+holds the design. This ADR chooses the store.
+
+## Decision
+
+Accepted on 2026-12-12.
+
+Use **SQLite**, one file, written by one erg process. Do not add DuckDB or ClickHouse.
+
+1. Erg already reports from SQLite. Even `/databricks` first copies Delta items into
+   a private SQLite file, then runs the shared reports there (`erg/cloud_dashboard.py`).
+   Another engine would mean porting working code to gain speed this load does not need.
+2. It adds nothing to install, and ADR-003's dependency-free runtime stands.
+3. Databricks remains a separate, unchanged destination. The two share CONTRACT-006's
+   wire format, not a storage plug-in interface.
+
+## Comparison
+
+| | SQLite | DuckDB | ClickHouse |
+|---|---|---|---|
+| Runs as | Library in Python | 66 MB library in our process | Separate server to run and tune |
+| Memory | 43 MB peak (measured) | 612 MB peak with a 512 MB engine limit (measured) | Vendor guide: at least 8 GB in total; as little as 2 GB with tuning and slow ingest |
+| Disk for 1M calls | 1,042 MB, erg's full schema | 538 MB, two tables and few indexes | Not measured; expected smallest |
+| Write while reading | One writer, many readers, including other processes | Fine within one process; a second process needs its newer client-server protocol | Built for it |
+| Retry without duplicates | Primary key and upsert in one transaction | Same | `ReplacingMergeTree` removes duplicates eventually; reads need `FINAL` |
+| Upgrade | Comes with Python | Pin and test a fast-moving package and its file format | Server upgrades and config |
+| Backup | Built-in online copy: 1 GB in 1.2 s (in memory) | Checkpoint and copy, or export | `BACKUP` plus its own config |
+| Existing SQL | All: schema, triggers, projections, reports | Call-deduplication view ran unchanged; triggers, projections and migrations need porting | Rewrite upserts, triggers and most reports |
+| Delta `MERGE` | `INSERT … ON CONFLICT DO UPDATE`; reducer already in `central/erg_central/canonical.py` | Same shape | No direct match |
+
+### Measurement
+
+A throwaway script wrote invented calls in batches of 500 on a 16-thread Ryzen 7 4800H
+laptop, with SQLite 3.54.1 and DuckDB 2.0.1. SQLite used erg's real `store.ingest`.
+DuckDB used set-based upserts into two equivalent tables, so this is a check of fitness
+and not a like-for-like race. ClickHouse was not run.
+
+| | SQLite | DuckDB |
+|---|---:|---:|
+| 1M calls, memory-backed disk | 5,366 calls/s | 4,675 calls/s |
+| 50,000 calls, real disk | 1,291 calls/s | 3,698 calls/s |
+| Slowest batch while reading, real disk | 756 ms | 434 ms |
+| Deduplicated 30-day total, 1M calls | 3.2 s | 1.1 s |
+| Usage for 1,000 linked sessions (20,046 calls) | 0.39 s | not run |
+| Resending a batch changes totals | no | no |
+
+On the real disk SQLite took a full 50,000-call day in 39 seconds. The scorecard looks up
+linked sessions by index, so it avoids the full scan where DuckDB wins. The host itself has
+not been measured.
+
+**Local and gateway reports still scan everything.** `session_usage.calls` uses the index
+only for agents' own sessions. For `local` and `gateway` records, and for any total over all
+calls, it goes through the full deduplicated call list, so cost grows with what is kept. The
+hub avoids this by not accepting those two record types; erg's existing dashboard does not.
+
+The tests so far wrote, read and backed up mostly one at a time. The mixed-load test below
+is what could still overturn this choice.
+
+## Mixed-load test
+
+Run before any real data, on a real disk with invented rows, inside the planned limits of
+512 MB of memory and half a core. Start with 9 million calls, 20,000 jobs and their reviews.
+For 30 minutes, at the same time:
+
+- eight senders post full 500-call batches as fast as they are accepted;
+- Dispatcher posts 50 jobs and reviews a minute;
+- a 30-day scorecard covering 5,000 jobs is requested every 5 seconds;
+- one backup and one round of settling and deletion run.
+
+| Must hold | Limit |
+|---|---|
+| Calls accepted | At least 250 a second, so 9 million can be resent within 10 hours |
+| Slowest 1% of batches | Under 5 seconds |
+| Slowest 5% of scorecards | Under 2 seconds |
+| Memory; write-ahead log | Under 512 MB; under 1 GB |
+| Totals afterwards | Exact; backup passes its check; no request lost to a locked database |
+
+If a limit fails and one round of fixes does not cure it, this ADR reopens and DuckDB runs
+the same test. The numbers are chosen for this design, not taken from measurements.
+
+## When to revisit
+
+- **Add DuckDB as a read-only companion** over an exported copy when people need ad-hoc
+  totals across more than about 10 million calls and 30-second scans are too slow. The
+  scorecard is unaffected.
+- **Consider ClickHouse** at several million calls a day, hundreds of millions retained,
+  or many simultaneous readers. The 90-day rule
+  keeps this design far below that.
+
+These thresholds extrapolate from the measurement; they are not tested limits.
+
+## Consequences
+
+- **Disk needs a retention rule.** A million calls take about 1.04 GB, so 100,000 calls a
+  day is about 38 GB a year for the live ledger alone, and about 343 GB with backups.
+  Delete raw calls after 90 days under the TD-002 settling rules and keep scorecard totals indefinitely. The budget is
+  the live file, seven backups, one more being written, and 1 GB for the write-ahead log:
+
+  | Calls a day | Live, 90 days | Total budget |
+  |---:|---:|---:|
+  | 20,000 | 1.9 GB | 18 GB |
+  | 50,000 | 4.7 GB | 43 GB |
+  | 100,000 | 9.4 GB | 85 GB |
+
+  This excludes the disk guard's 5 GB and a replaced file kept after a restore. More than
+  half of each call's space is the `observations` copy, which is the first thing to trim if
+  the host trial is tight on disk.
+- Only the server process writes. The file stays on a local disk, never a network share.
+- PRD FR-28 governs the optional self-hosted destination.
+  FR-27 continues to govern the Databricks one.
+
+## Sources
+
+[ClickHouse sizing](https://clickhouse.com/docs/guides/sizing-and-hardware-recommendations),
+[ClickHouse small-memory tips](https://clickhouse.com/docs/operations/tips),
+[ReplacingMergeTree](https://clickhouse.com/docs/guides/replacing-merge-tree),
+[DuckDB concurrency](https://duckdb.org/docs/2.0/connect/concurrency),
+[DuckDB client-server protocol](https://duckdb.org/quack/). Read 2026-12-12.
