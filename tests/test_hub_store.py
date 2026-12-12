@@ -344,3 +344,12 @@ class HubStoreTest(unittest.TestCase):
         self.assertEqual(
             self.db.execute("SELECT machine FROM llm").fetchone()[0], wire_machine(host)
         )
+
+    def test_newer_generation_wins_at_lower_revision(self):
+        accept(self.db, batch([call(out=100)], revision=99))
+        accept(self.db, batch([call(out=3)], generation=2), generation=2)
+        hub_store.accept_work(self.db, [job()])
+        (row,) = hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"]
+        self.assertEqual((row["calls"], row["out"]), (1, 3))
+        revision = self.db.execute("SELECT generation,revision FROM hub_revisions").fetchone()
+        self.assertEqual(revision, (2, 1))
