@@ -241,7 +241,6 @@ def _work_record(record):
         record.get("type") != "job"
         or record.keys() != JOB_FIELDS
         or not hub_fields.matches(r"[a-z0-9_-]{1,64}", record["agent"])
-        or not hub_fields.matches(hub_fields.MODEL, record["model"])
         or not hub_fields.whole(record["started_at"], -(2**63))
         or record["outcome"] not in ("open", "finished", "failed", "cancelled")
     ):
@@ -253,7 +252,11 @@ def _work_record(record):
         valid_end = hub_fields.whole(end, record["started_at"])
     if not valid_end:
         raise HubError(400, "bad_request")
-    return dict(record, sessions=_work_sessions(record["sessions"]))
+    return dict(
+        record,
+        model=hub_fields.reduce_model(record["model"]),
+        sessions=_work_sessions(record["sessions"]),
+    )
 
 
 def _put_work(db, record):

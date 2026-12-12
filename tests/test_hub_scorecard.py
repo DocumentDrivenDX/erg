@@ -7,7 +7,7 @@ from unittest.mock import patch
 from test_hub_fixture import FIXTURE
 from test_hub_store import SESSION, TS, accept, batch, call, job, setup_hub
 
-from erg import hub_scorecard, hub_store
+from erg import hub_fields, hub_scorecard, hub_store
 
 
 class HubScorecardTest(unittest.TestCase):
@@ -16,6 +16,10 @@ class HubScorecardTest(unittest.TestCase):
 
     def setUp_fixture(self):
         fixture = json.loads(FIXTURE.read_text())
+        public = hub_fields.public_models() | {"fixture-a", "fixture-b", "fixture-unpriced"}
+        models = patch.object(hub_fields, "public_models", return_value=public)
+        models.start()
+        self.addCleanup(models.stop)
         ledger = self.path.with_name("prices.json")
         ledger.write_text(json.dumps(fixture["price_card"]))
         env = patch.dict(os.environ, ERG_PRICE_LEDGER=str(ledger))
@@ -137,3 +141,26 @@ class HubScorecardTest(unittest.TestCase):
             self.assertIsNone(row["fresh_in"])
             self.assertIsNone(row["cost_high_usd"])
             self.assertGreater(row["known_cost_low_usd"], 0)
+
+    def test_private_models_are_reduced_before_storage_and_counted(self):
+        models = [
+            "x@example.invalid",
+            "home/fixture/model.gguf",
+            "123456789012",
+            "private-project",
+            "openai:openai:gpt-5.5",
+        ]
+        for index, model in enumerate(models, 1):
+            record = batch([dict(call(uid=f"x:resp_{index}"), model=model)], first=index)
+            self.assertNotIn(model, record.decode())
+            accept(self.db, record)
+        hub_store.accept_work(self.db, [job(model="private-project")])
+        self.assertEqual(self.db.execute("SELECT DISTINCT model FROM llm").fetchall(), [("other",)])
+        self.assertNotIn(
+            "private-project", self.db.execute("SELECT record FROM hub_jobs").fetchone()[0]
+        )
+        (row,) = hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"]
+        self.assertEqual(
+            (row["model"], row["other_model_calls"], row["other_model_jobs"]), ("other", 5, 1)
+        )
+        self.assertEqual(hub_fields.reduce_model("openai:gpt-5.5"), "gpt-5.5")

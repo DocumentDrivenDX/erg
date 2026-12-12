@@ -323,6 +323,14 @@ winner rule counts it once by agent and call ID.
 | `claude` | a lower-case UUID, or a subagent ID `[0-9a-f]{16,40}` |
 | `codex` | a lower-case UUID |
 
+**Model names.** Usage senders and the work store keep only public model names
+and aliases listed in the bundled erg rate catalog, plus `codex-auto-review`.
+A name can contain ASCII letters, digits, dots, dashes and a colon used for one
+optional provider prefix from `anthropic`, `openai`, `google`, `openrouter`,
+`deepseek`, `xai`, and `qwen`. Recognized prefixes are removed. Everything
+else is represented by `other`, which is unpriced. Usage receivers accept only
+these canonical names. Scorecards count `other_model_calls` and `other_model_jobs`.
+
 ### Work, review and scorecard rules
 
 1. **Time** is whole UTC seconds. Every range is half-open: it includes its start and
@@ -417,8 +425,7 @@ Work requests use steps 1 to 3 without the batch parts, then the work, review an
 scorecard rules above. They return only 400, 401, 403, 409 `conflict`, 411, 413 and 503.
 
 **Work record limits.** `job_id` matches `[A-Za-z0-9_.:-]{1,128}`, `agent`
-`[a-z0-9_-]{1,64}`, and `model` the session-ID pattern in
-[TD-002](../technical-designs/TD-002-self-hosted-server.md#session-ids). `revision` and
+`[a-z0-9_-]{1,64}`, and `model` follows the model-name rule in Fields and shapes. `revision` and
 `round` are whole numbers from 1. A job lists at most 64 different sessions, each passing
 its agent's shape. Unknown or missing fields are refused.
 

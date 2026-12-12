@@ -47,6 +47,8 @@ ROW_KEYS = {
     "out",
     "unpriced_calls",
     "unknown_token_calls",
+    "other_model_calls",
+    "other_model_jobs",
     "known_cost_low_usd",
     "known_cost_high_usd",
     "cost_low_usd",

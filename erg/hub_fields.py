@@ -2,6 +2,8 @@
 
 import json
 import re
+from functools import lru_cache
+from pathlib import Path
 
 from . import unified
 
@@ -14,7 +16,34 @@ FIELDS = {
 }
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 SESSION_SHAPES = {"claude": UUID + r"|[0-9a-f]{16,40}", "codex": UUID}
-MODEL = r"[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}"
+MODEL = r"[A-Za-z0-9][A-Za-z0-9.:-]{0,127}"
+MODEL_PROVIDERS = {"anthropic", "openai", "google", "openrouter", "deepseek", "xai", "qwen"}
+
+
+@lru_cache(maxsize=1)
+def public_models():
+    card = json.loads(Path(__file__).with_name("rate_card.json").read_text())
+    return (
+        frozenset(card["aliases"])
+        | {entry["model"] for entry in card["entries"]}
+        | {
+            "codex-auto-review",
+            "other",
+        }
+    )
+
+
+def reduce_model(value):
+    if not matches(MODEL, value):
+        return "other"
+    provider, sep, model = value.partition(":")
+    if not sep:
+        model = provider
+    elif provider not in MODEL_PROVIDERS:
+        return "other"
+    return model if model in public_models() else "other"
+
+
 CALL_PREFIX = {"claude": "c", "codex": "x"}
 TOKENS = frozenset(
     "fresh_in cache_read cache_write out reasoning cache_write_5m cache_write_1h".split()
@@ -67,7 +96,7 @@ def _valid_value(key, value):
     if key == "last_ts":
         return whole(value, 1)
     if key == "model":
-        return matches(MODEL, value)
+        return isinstance(value, str) and value == reduce_model(value)
     if key == "kind":
         return isinstance(value, str) and value in KINDS
     if key in ("usage_kind", "usage_status"):
@@ -108,6 +137,8 @@ def reduce_observation(row):
         payload.get("tool"), payload["parent_session"]
     ):
         payload["parent_session"] = ""
+    if kind == "llm":
+        payload["model"] = reduce_model(payload.get("model"))
     _check_fields(kind, payload)
     record_id, _, _, ts, _, content_hash = unified.normalize(machine, dict(payload, t=kind))
     if record_id != row["event_id"]:

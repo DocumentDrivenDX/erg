@@ -58,12 +58,15 @@ def _row(agent, model):
         jobs_without_usage=0,
         calls=0,
         unknown_token_calls=0,
+        other_model_calls=0,
+        other_model_jobs=0,
         **dict.fromkeys(TOKENS, 0),
     )
 
 
 def _record_job(row, job, reviews):
     row["jobs"] += 1
+    row["other_model_jobs"] += job["model"] == "other"
     if job["outcome"] == "finished":
         row["finished"] += 1
         row["seconds"] += job["finished_at"] - job["started_at"]
@@ -105,13 +108,17 @@ def _attribute(db, linked, jobs, selected, rows, valuations):
                 with_usage.add(winner)
                 row = rows[key]
                 row["calls"] += 1
+                row["other_model_calls"] += call["model"] == "other"
                 if any(call[field] is None for field in TOKENS):
                     row["unknown_token_calls"] += 1
                     rates.add(valuations[key], None)
                 else:
                     for field in TOKENS:
                         row[field] += call[field]
-                    rates.add(valuations[key], rates.value(call, card))
+                    rates.add(
+                        valuations[key],
+                        rates.value(call, card) if call["model"] != "other" else None,
+                    )
     for job_id in selected.keys() - with_usage:
         rows[selected[job_id]]["jobs_without_usage"] += 1
     return ambiguous

@@ -129,7 +129,7 @@ now: see [CONTRACT-006, Self-hosted profile: Fields and shapes](../contracts/CON
   `[A-Za-z0-9_-]{1,128}`, or the record's own session ID followed by `:` and
   `[A-Za-z0-9_.:-]{1,64}`. A session record's `uid` must be exactly `tool:session`.
 - A non-empty `parent_session` that fails its agent's shape is sent as empty.
-- `model` must match `[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}`, which refuses absolute paths.
+- Model values follow the public catalog rule in CONTRACT-006.
 
 A file whose name is itself a UUID still passes. For these agents that UUID is the session
 ID, so it reveals nothing more. Any other agent, plus `local` and `gateway` records, is
@@ -166,9 +166,7 @@ or none.
 The work, review and scorecard rules are contract rules now: see [CONTRACT-006,
 Self-hosted profile: Work, review and scorecard rules](../contracts/CONTRACT-006-central-delivery.md#work-review-and-scorecard-rules).
 
-Work model names use the model-name pattern in section 3. The contract's reference to a
-session-ID pattern for that field is a cross-reference error, as shown by the golden
-fixture. Times in work and scorecard queries may be any signed SQLite integer UTC
+Times in work and scorecard queries may be any signed SQLite integer UTC
 second. Session links are an unordered set. Lower work revisions are ignored before
 checking immutable fields. A missing or empty parent is no parent evidence. Several
 distinct non-empty parents block inheritance, and a directly listed session still uses
@@ -187,6 +185,7 @@ when a subagent used another model. `erg hub scorecard --days 30` prints the sam
 | `first_reviewed`, `passed_first` | Jobs with a round-1 verdict; those where it was `pass` |
 | `rework_jobs`, `rework_rounds` | Jobs with any `changes` verdict; number of those verdicts |
 | `calls`, `fresh_in`, `cache_read`, `cache_write`, `out` | Linked usage, never added together |
+| `other_model_calls`, `other_model_jobs` | Calls and jobs whose model was reduced to `other` |
 | `unknown_token_calls` | Linked calls with missing or null main token fields |
 | `seconds` | Total of `finished_at - started_at` for finished jobs |
 | `known_cost_low_usd`, `known_cost_high_usd`, `unpriced_calls` | Priced part; calls with no price |
