@@ -1,0 +1,319 @@
+import concurrent.futures
+import json
+import select
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+from erg import delivery_protocol, hub_fields, hub_scorecard, hub_store, store, unified
+
+SESSION = "00000000-0000-4000-8000-000000000001"
+TS = 1796083200
+MACHINE = "A"
+TABLES = (
+    "hub_positions",
+    "hub_receipts",
+    "hub_revisions",
+    "observations",
+    "llm",
+    "call_winner_dirty",
+    "call_winner_rows",
+)
+
+
+def call(uid="x:resp_1", out=10):
+    return dict(
+        t="llm",
+        tool="codex",
+        session=SESSION,
+        uid=uid,
+        ts=TS,
+        model="fixture-unpriced",
+        kind="main",
+        fresh_in=2,
+        out=out,
+    )
+
+
+def job(job_id="j1", revision=1, **changes):
+    return dict(
+        dict(
+            type="job",
+            job_id=job_id,
+            revision=revision,
+            agent="codex",
+            model="fixture-unpriced",
+            started_at=TS,
+            finished_at=TS + 10,
+            outcome="finished",
+            sessions=[dict(tool="codex", session=SESSION)],
+        ),
+        **changes,
+    )
+
+
+def review(revision=1, **changes):
+    return dict(
+        dict(
+            type="review",
+            job_id="j1",
+            round=1,
+            revision=revision,
+            verdict="changes",
+            reviewed_at=TS + 11,
+        ),
+        **changes,
+    )
+
+
+def batch(events, *, machine=MACHINE, generation=1, first=1, revision=1, batch_id=None):
+    items = []
+    for offset, event in enumerate(events):
+        values = unified.normalize(machine, event)
+        row = dict(zip(("event_id", "machine", "kind", "ts", "payload", "content_hash"), values))
+        row["seq"] = revision + offset
+        items.extend(
+            delivery_protocol.record_items(hub_fields.reduce_observation(row), first + offset)
+        )
+    return delivery_protocol.batch(
+        dict(
+            enrollment_id=machine, installation_id=machine, destination_generation=str(generation)
+        ),
+        items,
+        batch_id=batch_id,
+    )
+
+
+def accept(db, raw, machine=MACHINE, generation=1):
+    return hub_store.accept_batch(
+        db,
+        raw,
+        delivery_protocol.digest(raw),
+        enrollment=machine,
+        machine=machine,
+        generation=generation,
+    )
+
+
+class FaultConnection(sqlite3.Connection):
+    after_sql = None
+
+    def execute(self, sql, parameters=()):
+        result = super().execute(sql, parameters)
+        if self.after_sql and sql.startswith(self.after_sql):
+            raise RuntimeError("injected write failure")
+        return result
+
+    def executemany(self, sql, parameters):
+        result = super().executemany(sql, parameters)
+        if self.after_sql and sql.startswith(self.after_sql):
+            raise RuntimeError("injected write failure")
+        return result
+
+
+class CrashConnection(sqlite3.Connection):
+    stop_after_commit = False
+
+    def commit(self):
+        if self.stop_after_commit:
+            super().commit()
+        print("at commit boundary", flush=True)
+        sys.stdin.buffer.read(1)
+
+
+def setup_hub(test):
+    scratch = tempfile.TemporaryDirectory()
+    test.addCleanup(scratch.cleanup)
+    test.path = Path(scratch.name) / "hub.db"
+    test.db = hub_store.connect(test.path)
+    test.addCleanup(test.db.close)
+    card = test.path.with_name("empty-prices.json")
+    card.write_text('{"entries":[]}')
+    override = patch.dict("os.environ", ERG_PRICE_LEDGER=str(card))
+    override.start()
+    test.addCleanup(override.stop)
+
+
+class HubStoreTest(unittest.TestCase):
+    def setUp(self):
+        setup_hub(self)
+
+    def assert_counts(self, db, count):
+        for table in TABLES:
+            with self.subTest(table=table):
+                expected = 0 if table == "call_winner_dirty" else count
+                self.assertEqual(
+                    db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], expected
+                )
+
+    def test_writes_happen_one_at_a_time(self):
+        barrier = threading.Barrier(8, timeout=10)
+
+        def send(number):
+            machine = f"fixture-{number}"
+            with closing(hub_store.connect(self.path, initialize=False)) as db:
+                session = f"00000000-0000-4000-8000-{number:012d}"
+                raw = batch(
+                    [dict(call(f"x:resp_{number}", out=number), session=session)], machine=machine
+                )
+                barrier.wait()
+                accept(db, raw, machine=machine)
+                barrier.wait()
+                linked = [dict(tool="codex", session=session)]
+                hub_store.accept_work(
+                    db,
+                    [
+                        job(
+                            f"j{number}",
+                            started_at=TS + number,
+                            finished_at=TS + number + 1,
+                            sessions=linked,
+                        )
+                    ],
+                )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(send, range(8)))
+        self.assert_counts(self.db, 8)
+        (row,) = hub_scorecard.scorecard(self.db, TS, TS + 20)["rows"]
+        self.assertEqual((row["jobs"], row["calls"], row["out"]), (8, 8, 28))
+
+    def test_receipt_and_projection_commit_together(self):
+        raw = batch([call()])
+        with closing(sqlite3.connect(self.path, factory=FaultConnection)) as db:
+            for statement in (
+                "INSERT OR REPLACE INTO hub_revisions",
+                "INSERT INTO llm",
+                "INSERT OR REPLACE INTO observations",
+                "INSERT INTO call_winner_rows",
+                "INSERT OR REPLACE INTO hub_positions",
+                "INSERT INTO hub_receipts",
+            ):
+                with self.subTest(statement=statement):
+                    db.after_sql = statement
+                    with self.assertRaisesRegex(RuntimeError, "injected"):
+                        accept(db, raw)
+                    self.assert_counts(self.db, 0)
+            db.after_sql = None
+            accept(db, raw)
+            self.assert_counts(self.db, 1)
+
+    def test_crash_before_and_after_commit(self):
+        raw = batch([call()])
+        command = [
+            sys.executable,
+            "-c",
+            "import sqlite3, sys; from test_hub_store import accept, CrashConnection; "
+            "db = sqlite3.connect(sys.argv[1], factory=CrashConnection); "
+            "db.stop_after_commit = sys.argv[2] == 'True'; "
+            "accept(db, bytes.fromhex(sys.argv[3]))",
+            str(self.path),
+        ]
+        # Pass only the checkout and test fixture import paths to the child.
+        from os import environ, pathsep
+
+        paths = pathsep.join(
+            (
+                str(Path(__file__).resolve().parent),
+                str(Path(store.__file__).resolve().parent.parent),
+            )
+        )
+        for committed in (False, True):
+            with self.subTest(committed=committed):
+                with subprocess.Popen(
+                    [*command, str(committed), raw.hex()],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=dict(environ, PYTHONPATH=paths),
+                ) as child:
+                    try:
+                        ready, _, _ = select.select([child.stdout], [], [], 10)
+                        self.assertTrue(ready, "child did not reach the commit boundary")
+                        line = child.stdout.readline()
+                        self.assertEqual(line, b"at commit boundary\n", child.poll())
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                        child.communicate(timeout=10)
+                self.assert_counts(self.db, int(committed))
+        original = json.loads(self.db.execute("SELECT receipt FROM hub_receipts").fetchone()[0])
+        hub_store.accept_work(self.db, [job()])
+        before = hub_scorecard.scorecard(self.db, TS, TS + 1)
+        self.assertEqual(before["rows"][0]["out"], 10)
+        self.assertEqual(accept(self.db, raw), original)
+        self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), before)
+        self.assert_counts(self.db, 1)
+
+    def test_full_disk_stores_nothing(self):
+        raw = batch([call(f"x:resp_{i}") for i in range(500)])
+        pages = self.db.execute("PRAGMA page_count").fetchone()[0]
+        self.db.execute(f"PRAGMA max_page_count={pages}")
+        with self.assertRaises(hub_fields.HubError) as caught:
+            accept(self.db, raw)
+        self.assertEqual(caught.exception.status, 503)
+        self.assert_counts(self.db, 0)
+        self.db.execute(f"PRAGMA max_page_count={pages + 1000}")
+        accept(self.db, raw)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM llm").fetchone()[0], 500)
+        self.assertEqual(
+            self.db.execute("SELECT delivered_through FROM hub_positions").fetchone()[0], 500
+        )
+
+    def test_replay_usage_batch(self):
+        raw = batch([call()])
+        receipt = accept(self.db, raw)
+        self.assertEqual(accept(self.db, raw), receipt)
+        other = batch([call(out=40)], batch_id=receipt["batch_id"])
+        with self.assertRaisesRegex(hub_fields.HubError, "conflict"):
+            accept(self.db, other)
+        self.assert_counts(self.db, 1)
+
+    def test_replay_jobs_and_reviews(self):
+        latest = [review(3, verdict="pass"), job(revision=3)]
+        old = [job(), review()]
+        self.assertEqual(hub_store.accept_work(self.db, latest)["stored"], 2)
+        self.assertEqual(hub_store.accept_work(self.db, latest[::-1])["unchanged"], 2)
+        self.assertEqual(hub_store.accept_work(self.db, old)["older"], 2)
+        for different in (job(revision=3, outcome="failed"), review(3)):
+            with self.assertRaisesRegex(hub_fields.HubError, "conflict"):
+                hub_store.accept_work(self.db, [job("rolled-back"), different])
+        self.assertEqual(
+            self.db.execute("SELECT job_id,revision FROM hub_jobs").fetchall(), [("j1", 3)]
+        )
+        self.assertEqual(
+            self.db.execute("SELECT job_id,revision FROM hub_reviews").fetchall(), [("j1", 3)]
+        )
+
+    def test_one_record_identity(self):
+        accept(self.db, batch([call()]))
+        accept(self.db, batch([call()], generation=2), generation=2)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM observations").fetchone()[0], 1)
+        accept(self.db, batch([call()], machine="B"), machine="B")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM observations").fetchone()[0], 2)
+        hub_store.accept_work(self.db, [job()])
+        (row,) = hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"]
+        self.assertEqual((row["calls"], row["out"]), (1, 10))
+
+    def test_older_generation_never_wins(self):
+        accept(self.db, batch([call()], generation=2, revision=9), generation=2)
+        with self.assertRaisesRegex(hub_fields.HubError, "resync_required"):
+            accept(self.db, batch([call(out=99)], revision=12))
+        accept(self.db, batch([call(out=22)], generation=2, first=2, revision=8), generation=2)
+        self.assertEqual(self.db.execute("SELECT out FROM llm").fetchone()[0], 10)
+        self.assertEqual(
+            self.db.execute("SELECT generation,revision FROM hub_revisions").fetchone(), (2, 9)
+        )
+
+    def test_new_revision_can_correct_output_downwards(self):
+        accept(self.db, batch([call(out=100)]))
+        accept(self.db, batch([call(out=3)], first=2, revision=2))
+        self.assertEqual(self.db.execute("SELECT out FROM llm").fetchone()[0], 3)
+        self.assertEqual(self.db.execute("SELECT out FROM call_winner_rows").fetchone()[0], 3)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM observations").fetchone()[0], 1)

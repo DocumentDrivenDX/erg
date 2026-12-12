@@ -1,0 +1,115 @@
+import json
+import os
+import unittest
+from collections import defaultdict
+from unittest.mock import patch
+
+from test_hub_fixture import FIXTURE
+from test_hub_store import SESSION, TS, accept, batch, call, job, setup_hub
+
+from erg import hub_scorecard, hub_store
+
+
+class HubScorecardTest(unittest.TestCase):
+    def setUp(self):
+        setup_hub(self)
+
+    def setUp_fixture(self):
+        fixture = json.loads(FIXTURE.read_text())
+        ledger = self.path.with_name("prices.json")
+        ledger.write_text(json.dumps(fixture["price_card"]))
+        env = patch.dict(os.environ, ERG_PRICE_LEDGER=str(ledger))
+        env.start()
+        self.addCleanup(env.stop)
+        events = defaultdict(list)
+        for machine, tool, session, kind, parent in fixture["sessions"]:
+            events[machine].append(
+                dict(
+                    t="session",
+                    uid=f"{tool}:{session}",
+                    ts=TS,
+                    last_ts=TS,
+                    tool=tool,
+                    session=session,
+                    kind=kind,
+                    parent_session=parent,
+                    usage_status="observed",
+                )
+            )
+        fields = (
+            "tool",
+            "uid",
+            "ts",
+            "session",
+            "model",
+            "fresh_in",
+            "cache_read",
+            "cache_write",
+            "out",
+            "cache_write_5m",
+            "cache_write_1h",
+        )
+        for machine, *values in fixture["calls"]:
+            events[machine].append(dict(zip(fields, values), t="llm", kind="main", reasoning=0))
+        batches = {machine: batch(rows, machine=machine) for machine, rows in events.items()}
+        for machine, raw in batches.items():
+            accept(self.db, raw, machine=machine)
+        return fixture, batches
+
+    def assert_periods(self, fixture):
+        for expected in fixture["expected"]:
+            with self.subTest(start=expected["from"]):
+                self.assertEqual(
+                    hub_scorecard.scorecard(self.db, expected["from"], expected["to"]), expected
+                )
+
+    def test_fixture_exact_results(self):
+        fixture, _ = self.setUp_fixture()
+        hub_store.accept_work(self.db, fixture["work"])
+        self.assert_periods(fixture)
+
+    def test_fixture_replay_is_idempotent(self):
+        fixture, batches = self.setUp_fixture()
+        hub_store.accept_work(self.db, fixture["work"])
+        hub_store.accept_work(self.db, fixture["work"])
+        for machine, raw in batches.items():
+            accept(self.db, raw, machine=machine)
+        self.assert_periods(fixture)
+
+    def test_fixture_reverse_order(self):
+        fixture, _ = self.setUp_fixture()
+        hub_store.accept_work(self.db, fixture["work"][::-1])
+        self.assert_periods(fixture)
+
+    def test_fixture_empty_period(self):
+        fixture, _ = self.setUp_fixture()
+        hub_store.accept_work(self.db, fixture["work"])
+        self.assertEqual(
+            hub_scorecard.scorecard(self.db, 1796256000, 1796342400),
+            {"from": 1796256000, "to": 1796342400, "ambiguous_calls": 0, "rows": []},
+        )
+
+    def test_competing_job_outside_period_still_owns_its_calls(self):
+        accept(self.db, batch([call()]))
+        hub_store.accept_work(
+            self.db, [job("j1"), job("j2", started_at=TS + 10, finished_at=TS + 20)]
+        )
+        result = hub_scorecard.scorecard(self.db, TS + 10, TS + 20)
+        self.assertEqual(result["ambiguous_calls"], 0)
+        self.assertEqual(result["rows"][0]["jobs_without_usage"], 1)
+
+    def test_conflicting_parents_unlink_a_child(self):
+        child = "00000000-0000-4000-8000-000000000002"
+        other_parent = "00000000-0000-4000-8000-000000000003"
+        event = dict(
+            t="session",
+            uid=f"codex:{child}",
+            ts=TS,
+            tool="codex",
+            session=child,
+            parent_session=SESSION,
+        )
+        accept(self.db, batch([event, dict(call(), session=child)]))
+        accept(self.db, batch([dict(event, parent_session=other_parent)], machine="B"), machine="B")
+        hub_store.accept_work(self.db, [job()])
+        self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"][0]["calls"], 0)

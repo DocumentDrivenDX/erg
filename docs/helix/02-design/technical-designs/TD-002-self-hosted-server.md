@@ -166,6 +166,15 @@ or none.
 The work, review and scorecard rules are contract rules now: see [CONTRACT-006,
 Self-hosted profile: Work, review and scorecard rules](../contracts/CONTRACT-006-central-delivery.md#work-review-and-scorecard-rules).
 
+Work model names use the model-name pattern in section 3. The contract's reference to a
+session-ID pattern for that field is a cross-reference error, as shown by the golden
+fixture. Times in work and scorecard queries may be any signed SQLite integer UTC
+second. Session links are an unordered set. Lower work revisions are ignored before
+checking immutable fields. A missing or empty parent is no parent evidence. Several
+distinct non-empty parents block inheritance, and a directly listed session still uses
+its own jobs. A competing job counts for attribution even when it started outside the
+requested period.
+
 ### Result
 
 `GET /v1/scorecard?from=EPOCH&to=EPOCH` returns `from`, `to`, `ambiguous_calls` and `rows`,
@@ -273,23 +282,30 @@ reviews and usage from retired computers would be gone.
 | Module | Responsibility | May import |
 |---|---|---|
 | `erg/hub_fields.py` | Allowlist and reduction, shared by both sides | `unified` |
-| `erg/hub_store.py` | Batches, revisions, jobs; one write transaction at a time | `store`, protocol, fields |
+| `erg/hub_store.py` | Batches, revisions, jobs; one write transaction at a time | `store`, `call_projection`, protocol, fields |
 | `erg/hub_access.py` | `access.db`: tokens, revocations, generations | Standard library |
-| `erg/hub_scorecard.py` | The scorecard query, settling and deletion | `session_usage`, `rates` |
+| `erg/hub_scorecard.py` | The scorecard query, settling and deletion | `session_usage`, `rates`, fields |
 | `erg/hub_http.py` | HTTPS routes and limits | hub store, access and scorecard |
 | `erg/hub_send.py` | Local position, saved batch, retry, resync | fields, protocol, `delivery_client` |
 | `erg/hub_service.py` | Install, upgrade, backup, restore, removal | hub store and access |
 
 These live in `erg/` so the normal wheel installs them. They use only the standard library
 and Python 3.8. Nothing in the existing package imports them except `cli.py`.
-`hub.db` is a normal erg ledger plus `hub_*` tables. After each commit the hub must also
-drain the existing call-winner queue, which otherwise grows without limit.
+`hub.db` is a normal erg ledger plus `hub_*` tables. The hub drains the existing
+call-winner queue before the receipt commits so projection failures roll back with
+the receipt and a retry can safely apply the same bytes.
 
 All writes take one process-wide lock and `BEGIN IMMEDIATE`, so they happen one at a time.
 One transaction holds the revision entries, `store.ingest(..., transaction=False)`, the new
 position and the receipt. A crash or full disk leaves all of them or none. A throwaway
 check on the current code confirmed that both a raised error and SQLite's "disk is full"
 roll back `llm`, `observations` and the winner queue together.
+
+Generations use the decimal spelling issued by the hub. A higher generation can start
+at delivery sequence 1 and its revisions take precedence over all earlier generations.
+A newer usage revision replaces the complete reduced observation, including a
+downward correction to usage. The local ledger's streamed-fragment merge rules apply
+before sending, while the existing winner rule still chooses across computers.
 
 TLS handshakes run in worker threads with a timeout, so one stalled client cannot block
 others. `delivery_client.HTTPS` needs an optional trusted-certificate argument. Logs contain

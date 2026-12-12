@@ -1,0 +1,156 @@
+"""Scorecard over a consistent snapshot of hub work and canonical calls."""
+
+import json
+from collections import defaultdict, deque
+
+from . import hub_fields, rates, session_usage
+from .hub_fields import HubError
+
+TOKENS = ("fresh_in", "cache_read", "cache_write", "out")
+
+
+def _linked_sessions(db, direct, selected):
+    """Walk down from listed sessions, stopping at conflicting parent evidence."""
+    linked = {key: jobs for key, jobs in direct.items() if selected.keys() & set(jobs)}
+    pending = deque(linked)
+    while pending:
+        key = pending.popleft()
+        tool, session = key
+        for (child,) in db.execute(
+            "SELECT DISTINCT session FROM sessions WHERE tool=? AND parent_session=?", key
+        ):
+            child_key = (tool, child)
+            if child_key in direct or child_key in linked:
+                continue
+            parents = db.execute(
+                "SELECT DISTINCT parent_session FROM sessions WHERE tool=? AND session=? "
+                "AND parent_session<>'' LIMIT 2",
+                child_key,
+            ).fetchall()
+            if parents == [(session,)]:
+                linked[child_key] = linked[key]
+                pending.append(child_key)
+    return linked
+
+
+def _owner(candidates, jobs, ts):
+    if len(candidates) == 1:
+        return candidates[0]
+    matches = []
+    for candidate in candidates:
+        job = jobs[candidate]
+        if job["started_at"] <= ts and (job["finished_at"] is None or ts < job["finished_at"]):
+            matches.append(candidate)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _row(agent, model):
+    return dict(
+        agent=agent,
+        model=model,
+        jobs=0,
+        finished=0,
+        first_reviewed=0,
+        passed_first=0,
+        rework_jobs=0,
+        rework_rounds=0,
+        seconds=0,
+        jobs_without_usage=0,
+        calls=0,
+        **dict.fromkeys(TOKENS, 0),
+    )
+
+
+def _record_job(row, job, reviews):
+    row["jobs"] += 1
+    if job["outcome"] == "finished":
+        row["finished"] += 1
+        row["seconds"] += job["finished_at"] - job["started_at"]
+    first = reviews.get(1)
+    row["first_reviewed"] += first is not None
+    row["passed_first"] += first == "pass"
+    rework = sum(verdict == "changes" for verdict in reviews.values())
+    row["rework_rounds"] += rework
+    row["rework_jobs"] += bool(rework)
+
+
+def _finish_row(row, valuation):
+    valuation = rates.finish(valuation)
+    row["unpriced_calls"] = valuation["unpriced_calls"]
+    if not row["calls"]:
+        row.update(dict.fromkeys(TOKENS))
+    for side in ("low", "high"):
+        known = (
+            round(valuation[f"known_value_{side}_usd"], 6) if valuation["priced_calls"] else None
+        )
+        row[f"known_cost_{side}_usd"] = known
+        row[f"cost_{side}_usd"] = (
+            known if not row["jobs_without_usage"] and not row["unpriced_calls"] else None
+        )
+
+
+def _attribute(db, linked, jobs, selected, rows, valuations):
+    card = rates.load(db)
+    with_usage = set()
+    ambiguous = 0
+    for (tool, session), candidates in sorted(linked.items()):
+        for values in session_usage.calls(db, tool, session, ordered=False):
+            call = dict(zip(session_usage.CALL_COLS, values))
+            winner = _owner(candidates, jobs, call["ts"])
+            if winner is None:
+                ambiguous += 1
+            elif winner in selected:
+                key = selected[winner]
+                with_usage.add(winner)
+                row = rows[key]
+                row["calls"] += 1
+                for field in TOKENS:
+                    row[field] += call[field] or 0
+                rates.add(valuations[key], rates.value(call, card))
+    for job_id in selected.keys() - with_usage:
+        rows[selected[job_id]]["jobs_without_usage"] += 1
+    return ambiguous
+
+
+def _report(db, start, end):
+    jobs = {key: json.loads(raw) for key, raw in db.execute("SELECT job_id,record FROM hub_jobs")}
+    selected = {
+        key: (job["agent"], job["model"])
+        for key, job in jobs.items()
+        if start <= job["started_at"] < end
+    }
+    rows = {key: _row(*key) for key in set(selected.values())}
+    valuations = {key: rates.empty() for key in rows}
+    reviews = defaultdict(dict)
+    for job_id, round_number, record in db.execute("SELECT job_id,round,record FROM hub_reviews"):
+        if job_id in selected:
+            reviews[job_id][round_number] = json.loads(record)["verdict"]
+    direct = defaultdict(list)
+    for job_id, job in jobs.items():
+        if job_id in selected:
+            _record_job(rows[selected[job_id]], job, reviews[job_id])
+        for link in job["sessions"]:
+            direct[link["tool"], link["session"]].append(job_id)
+    linked = _linked_sessions(db, direct, selected)
+    ambiguous = _attribute(db, linked, jobs, selected, rows, valuations)
+    for key, row in rows.items():
+        _finish_row(row, valuations[key])
+    return {
+        "from": start,
+        "to": end,
+        "ambiguous_calls": ambiguous,
+        "rows": [rows[key] for key in sorted(rows)],
+    }
+
+
+def scorecard(db, start, end):
+    """Read all four inputs under one SQLite snapshot."""
+    if not hub_fields.whole(start, -(2**63)) or not hub_fields.whole(end, -(2**63)) or start >= end:
+        raise HubError(400, "bad_request")
+    if db.in_transaction:
+        return _report(db, start, end)
+    db.execute("BEGIN")
+    try:
+        return _report(db, start, end)
+    finally:
+        db.rollback()
