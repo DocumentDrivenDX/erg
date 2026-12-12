@@ -8,7 +8,7 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import call_projection, delivery_protocol, hub_fields, store
+from . import call_projection, delivery_protocol, hub_fields, rates, session_usage, store
 from .hub_fields import HubError
 
 _WRITER = threading.Lock()
@@ -25,6 +25,10 @@ CREATE TABLE IF NOT EXISTS hub_revisions(
  record_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, revision INTEGER NOT NULL,
  content_hash TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS hub_review_prices(
+ machine TEXT NOT NULL, uid TEXT NOT NULL, valuation TEXT NOT NULL, PRIMARY KEY(machine,uid)
+);
+CREATE INDEX IF NOT EXISTS hub_review_calls ON llm(machine,uid) WHERE model='codex-auto-review';
 CREATE TABLE IF NOT EXISTS hub_jobs(
  job_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, record TEXT NOT NULL
 );
@@ -145,6 +149,27 @@ def _stage_usage(db, items, machine, generation):
     return pending
 
 
+def _save_review_prices(db):
+    fields = ",".join("l." + field for field in session_usage.CALL_COLS)
+    cursor = db.execute(
+        f"SELECT {fields} FROM llm l WHERE l.model='codex-auto-review' AND NOT EXISTS("
+        "SELECT 1 FROM hub_review_prices p WHERE p.machine=l.machine AND p.uid=l.uid)"
+    )
+    card = None
+    for values in cursor:
+        call = dict(zip(session_usage.CALL_COLS, values))
+        if any(call[field] is None for field in hub_fields.MAIN_TOKENS):
+            continue
+        if card is None:
+            card = rates.load(db)
+        valuation = rates.value(call, card)
+        if valuation is not None:
+            db.execute(
+                "INSERT INTO hub_review_prices VALUES(?,?,?)",
+                (call["machine"], call["uid"], json.dumps(valuation)),
+            )
+
+
 def _apply_usage(db, machine, pending):
     lines = []
     for record_id, (current, event, before) in pending.items():
@@ -157,12 +182,18 @@ def _apply_usage(db, machine, pending):
             table = "llm" if event["t"] == "llm" else "sessions"
             db.execute(f"DELETE FROM {table} WHERE machine=? AND uid=?", (machine, event["uid"]))
             db.execute("DELETE FROM observations WHERE event_id=?", (record_id,))
+            if event["t"] == "llm":
+                db.execute(
+                    "DELETE FROM hub_review_prices WHERE machine=? AND uid=?",
+                    (machine, event["uid"]),
+                )
         lines.append(json.dumps(event))
     if lines:
         store.ingest(db, lines, machine=machine, transaction=False)
         columns = call_projection.columns(db)
         while call_projection.project_batch(db, columns, 256):
             pass
+        _save_review_prices(db)
 
 
 def accept_batch(db, raw, digest, *, enrollment, machine, generation):

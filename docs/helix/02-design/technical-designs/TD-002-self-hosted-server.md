@@ -190,7 +190,11 @@ added across periods. Dollars are list-price estimates rounded to six places, no
 
 Use `session_usage.calls` for rows and `rates.load()`, `empty`, `value`, `add` and `finish`
 for money; write no second winner or price rule. `rates.py` currently uses the newest price
-for each model, whatever the call's date, so old periods can be repriced until settled.
+for each model, whatever the call's date, so standard calls can be repriced until settled. A review call priced using parent
+models saves its first available valuation and model basis per machine and call
+revision in the same write transaction. Later usage can price unresolved review
+calls. A corrected call revision recomputes its basis. Settling and deletion must
+keep the basis as long as its review call is retained.
 
 [The golden fixture](TD-002-scorecard-fixture.md) fixes the input and expected numbers for
 every work rule, and is built before any code.
@@ -275,7 +279,7 @@ reviews and usage from retired computers would be gone.
 | Module | Responsibility | May import |
 |---|---|---|
 | `erg/hub_fields.py` | Allowlist and reduction, shared by both sides | `unified` |
-| `erg/hub_store.py` | Batches, revisions, jobs; one write transaction at a time | `store`, `call_projection`, protocol, fields |
+| `erg/hub_store.py` | Batches, revisions, jobs; one write transaction at a time | `store`, `call_projection`, `rates`, `session_usage`, protocol, fields |
 | `erg/hub_access.py` | `access.db`: tokens, revocations, generations | Standard library |
 | `erg/hub_scorecard.py` | The scorecard query, settling and deletion | `session_usage`, `rates`, fields |
 | `erg/hub_http.py` | HTTPS routes and limits | hub store, access and scorecard |

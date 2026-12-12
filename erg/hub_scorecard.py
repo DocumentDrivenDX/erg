@@ -6,7 +6,7 @@ from collections import defaultdict, deque
 from . import hub_fields, rates, report_sqlite, session_usage
 from .hub_fields import HubError
 
-TOKENS = ("fresh_in", "cache_read", "cache_write", "out")
+TOKENS = hub_fields.MAIN_TOKENS
 
 
 def _linked_sessions(db, direct):
@@ -93,6 +93,19 @@ def _finish_row(row, valuation):
         )
 
 
+def _valuation(db, call, card):
+    if call["model"] == "other":
+        return None
+    if call["model"] == "codex-auto-review":
+        price = db.execute(
+            "SELECT valuation FROM hub_review_prices WHERE machine=? AND uid=?",
+            (call["machine"], call["uid"]),
+        ).fetchone()
+        if price is not None:
+            return json.loads(price[0])
+    return rates.value(call, card)
+
+
 def _attributed_copies(db, direct, linked, selected):
     seen = set()
     fields = ",".join(session_usage.CALL_COLS)
@@ -152,9 +165,7 @@ def _attribute(db, direct, linked, jobs, selected, rows, valuations):
             else:
                 for field in TOKENS:
                     row[field] += call[field]
-                rates.add(
-                    valuations[key], rates.value(call, card) if call["model"] != "other" else None
-                )
+                rates.add(valuations[key], _valuation(db, call, card))
     for job_id in selected.keys() - with_usage:
         rows[selected[job_id]]["jobs_without_usage"] += 1
     return ambiguous

@@ -47,6 +47,7 @@ def reduce_model(value):
 
 
 CALL_PREFIX = {"claude": "c", "codex": "x"}
+MAIN_TOKENS = ("fresh_in", "cache_read", "cache_write", "out")
 TOKENS = frozenset(
     "fresh_in cache_read cache_write out reasoning cache_write_5m cache_write_1h".split()
 )

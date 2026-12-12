@@ -175,3 +175,51 @@ class HubScorecardTest(unittest.TestCase):
         hub_store.accept_work(self.db, [job("j2", sessions=[dict(tool="codex", session=other)])])
         result = hub_scorecard.scorecard(self.db, TS, TS + 1)
         self.assertEqual((result["ambiguous_calls"], result["rows"][0]["calls"]), (1, 0))
+
+    def test_review_price_basis_survives_parent_call_deletion(self):
+        from erg import call_projection
+
+        child = "00000000-0000-4000-8000-000000000002"
+        price_card = dict(
+            reviewer_valuation="observed_parent_model_range.v1",
+            entries=[
+                dict(
+                    model="gpt-5.5",
+                    as_of="2026-01-01",
+                    source="fixture",
+                    input=1,
+                    cache_read=0,
+                    output=1,
+                )
+            ],
+        )
+        price_path = self.path.with_name("review-prices.json")
+        price_path.write_text(json.dumps(price_card))
+        session = dict(
+            t="session",
+            uid=f"codex:{child}",
+            ts=TS,
+            tool="codex",
+            session=child,
+            parent_session=SESSION,
+        )
+        parent_call = dict(call(uid="x:parent"), model="gpt-5.5")
+        review_call = dict(
+            call(), model="codex-auto-review", session=child, fresh_in=1_000_000, out=0
+        )
+        with patch.dict(os.environ, ERG_PRICE_LEDGER=str(price_path)):
+            accept(self.db, batch([session, review_call]))
+            accept(self.db, batch([parent_call], first=3, revision=3))
+            hub_store.accept_work(self.db, [job(sessions=[dict(tool="codex", session=child)])])
+            before = hub_scorecard.scorecard(self.db, TS, TS + 1)
+            self.assertEqual(before["rows"][0]["cost_low_usd"], 1.0)
+            with self.db:
+                self.db.execute("DELETE FROM llm WHERE session=?", (SESSION,))
+            call_projection.run(self.db, budget=1)
+            self.assertEqual(
+                self.db.execute(
+                    "SELECT count(*) FROM call_winner_rows WHERE session=?", (SESSION,)
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), before)
