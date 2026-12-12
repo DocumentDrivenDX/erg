@@ -147,10 +147,10 @@ or none.
 
 ```json
 {"records":[
- {"type":"job","job_id":"j-101","revision":2,"agent":"claude","model":"claude-opus-5-5",
+ {"type":"job","job_id":"00000000-0000-4000-8000-000000000101","revision":2,"agent":"claude","model":"claude-opus-5-5",
   "started_at":1796086800,"finished_at":1796090400,"outcome":"finished",
   "sessions":[{"tool":"claude","session":"00000000-0000-4000-8000-000000000001"}]},
- {"type":"review","job_id":"j-101","round":1,"revision":1,"verdict":"pass",
+ {"type":"review","job_id":"00000000-0000-4000-8000-000000000101","round":1,"revision":1,"verdict":"pass",
   "reviewed_at":1796091000}]}
 ```
 

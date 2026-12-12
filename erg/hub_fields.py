@@ -160,7 +160,8 @@ def reduce_observation(row, machine):
     if unified.normalize(row["machine"], dict(payload, t=kind))[0] != row["event_id"]:
         raise HubError(400, "bad_request")
     if kind == "llm":
-        prefix = CALL_PREFIX.get(payload.get("tool"))
+        tool = payload.get("tool")
+        prefix = CALL_PREFIX.get(tool) if isinstance(tool, str) else None
         if prefix:
             head, _, tail = uid.partition(":")
             payload["uid"] = prefix + ":" + opaque_id(tail if head == prefix else uid)
@@ -211,4 +212,6 @@ def validate_record(record, machine):
         body["content_hash"],
     ):
         raise HubError(400, "bad_request")
+    if kind == "llm":
+        event.setdefault("model", "other")
     return event

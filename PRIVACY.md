@@ -60,6 +60,14 @@ eligible retained content and metadata to the configured destination. Treat it a
 experimental in this candidate. Review destination access, retention and boundaries
 before enabling it; local expiration does not delete remote copies.
 
+### Optional self-hosted destination
+
+The self-hosted usage profile uses a random, persistent enrollment ID in place
+of the local machine ID, which can include a hostname. The operator can choose
+a separate display label. Call and job IDs that are outside the opaque ID forms
+are hashed on the sending side, and only recognized public model names are kept. Hub records contain
+reduced usage fields and exclude conversation bodies.
+
 ## Reporter access
 
 `erg serve` binds to `127.0.0.1` by default. The local dashboard has no authentication
@@ -88,11 +96,3 @@ Uninstalling does not delete state or managed runtime copies. After stopping job
 you can separately remove the selected ledger/state/config directories and their
 backups if you no longer need the data. Preserve other applications' credentials
 and native histories. No removal command is run automatically.
-
-### Optional self-hosted destination
-
-The self-hosted usage profile uses a random, persistent enrollment ID in place
-of the local machine ID, which can include a hostname. The operator can choose
-a separate display label. Call and job IDs that are outside the opaque ID forms
-are hashed, and only recognized public model names are kept. Hub records contain
-reduced usage fields and exclude conversation bodies.

@@ -113,3 +113,11 @@ class HubFieldsTest(unittest.TestCase):
         self.assertNotEqual(first, second)
         self.assertRegex(first, hub_fields.MACHINE_ID)
         self.assertRegex(second, hub_fields.MACHINE_ID)
+
+    def test_receiver_uses_other_when_a_call_model_is_absent(self):
+        row = observation(dict(t="llm", uid="x:resp_1", ts=42, tool="codex", session=SESSION))
+        record = hub_fields.reduce_observation(row, MACHINE)
+        payload = record["body"]["payload"]
+        del payload["model"]
+        record["body"]["content_hash"] = unified.normalize(MACHINE, dict(payload, t="llm"))[5]
+        self.assertEqual(hub_fields.validate_record(record, MACHINE)["model"], "other")

@@ -81,7 +81,7 @@ Runs entirely on one development computer with invented data. Do the parts in or
 
 | Part | Files | Done when | Small model? |
 |---|---|---|---|
-| 1c. Fields | `erg/hub_fields.py`, `tests/test_hub_fields.py` | Only listed fields survive; planted path, project, title and email text is absent; hash is recomputed and record ID unchanged; session IDs taken from Codex and Copilot file or folder names are skipped, including names with no separator | Yes |
+| 1c. Fields | `erg/hub_fields.py`, `tests/test_hub_fields.py` | Only listed fields survive; planted path, project, title and email text is absent; hash and hub record ID are recomputed from the reduced payload and opaque identities; session IDs taken from Codex and Copilot file or folder names are skipped, including names with no separator | Yes |
 | 1d. Store and scorecard | `erg/hub_store.py`, `erg/hub_scorecard.py`, `tests/test_hub_store.py`, `tests/test_hub_scorecard.py` | Fixture checks 1 to 4 pass; the store tests below pass | Scorecard: yes. Store: no |
 | 1e. Connect | `erg/hub_http.py`, `erg/hub_send.py`, `erg/delivery_client.py`, `erg/cli.py`, `tests/test_hub_end_to_end.py` | Over real loopback HTTPS, one fixture ledger sends, work is posted, and the scorecard returns the expected row; the wire tests below pass | No |
 | 1f. Mixed load | `scripts/measure-hub-load.py`, result recorded in ADR-004 | Every limit in ADR-004 holds, or the ADR reopens. Its settling and deletion step is added in slice 3 and the test run again | Script: yes. Judging it: no |
