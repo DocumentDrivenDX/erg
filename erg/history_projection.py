@@ -32,6 +32,42 @@ def text(value):
     return ""
 
 
+def codex_header(db, e, p, state):
+    tool, sid, ts = e["tool"], e["session"], e["ts"]
+    source = p.get("source")
+    spawn = source.get("subagent", {}).get("thread_spawn", {}) if isinstance(source, dict) else {}
+    parent = p.get("parent_thread_id") or spawn.get("parent_thread_id") or ""
+    thread_source = p.get("thread_source") or ("subagent" if isinstance(source, dict) else "user")
+    native_kind = (
+        "review"
+        if "guardian" in str(thread_source)
+        else "subagent"
+        if parent or thread_source != "user"
+        else "main"
+    )
+    old = db.execute(
+        "SELECT kind FROM sessions WHERE machine=? AND uid=?",
+        (e["machine"], tool + ":" + sid),
+    ).fetchone()
+    if e["capture_version"] < 2 and not p.get("thread_source") and old:
+        native_kind = old[0] or native_kind
+    state.update(parent_session=parent, kind=native_kind, started=ts)
+    git = p.get("git") or {}
+    state.update(
+        repo=work.repository(git.get("repository_url")),
+        branch=git.get("branch") or "",
+        head_sha=git.get("commit_hash") or "",
+    )
+    if p.get("cli_version"):
+        state["agent_version"] = p["cli_version"]
+    if p.get("forked_from_id"):
+        state["forked_from"] = p["forked_from_id"]
+    if p.get("originator"):
+        state["surface"] = p["originator"]
+    if p.get("model_provider"):
+        state["provider"] = p["model_provider"]
+
+
 def plan(db, e, d, state):
     tool, sid, ts = e["tool"], e["session"], e["ts"]
     kind = d.get("type") or e["kind"]
@@ -51,49 +87,9 @@ def plan(db, e, d, state):
             turns[p["turn_id"]] = p["model"]
             while len(turns) > 128:
                 turns.pop(next(iter(turns)))
-        if tool == "codex" and kind == "session_meta":
-            source = p.get("source")
-            spawn = (
-                source.get("subagent", {}).get("thread_spawn", {})
-                if isinstance(source, dict)
-                else {}
-            )
-            parent = p.get("parent_thread_id") or spawn.get("parent_thread_id") or ""
-            thread_source = p.get("thread_source") or (
-                "subagent" if isinstance(source, dict) else "user"
-            )
-            native_kind = (
-                "review"
-                if "guardian" in str(thread_source)
-                else "subagent"
-                if parent or thread_source != "user"
-                else "main"
-            )
-            old = db.execute(
-                "SELECT kind FROM sessions WHERE machine=? AND uid=?",
-                (e["machine"], tool + ":" + sid),
-            ).fetchone()
-            if e["capture_version"] < 2 and not p.get("thread_source") and old:
-                native_kind = old[0] or native_kind
-            state.update(parent_session=parent, kind=native_kind, started=ts)
-            git = p.get("git") or {}
-            state.update(
-                repo=work.repository(git.get("repository_url")),
-                branch=git.get("branch") or "",
-                head_sha=git.get("commit_hash") or "",
-            )
     if tool == "codex" and kind == "session_meta":
-        if p.get("cli_version"):
-            state["agent_version"] = p["cli_version"]
-        if p.get("forked_from_id"):
-            state["forked_from"] = p["forked_from_id"]
-        if p.get("originator"):
-            state["surface"] = p["originator"]
-        if p.get("model_provider"):
-            state["provider"] = p["model_provider"]
+        codex_header(db, e, p, state)
     if tool == "pi" and kind == "session":
-        if d.get("version") is not None:
-            state["agent_version"] = str(d["version"])
         if d.get("parentSession"):
             state["parent_session"] = d["parentSession"]
     if tool == "claude" and d.get("version"):
@@ -143,14 +139,17 @@ def plan(db, e, d, state):
             **extra,
         )
 
-    if tool == "pi" and kind == "message":
-        m = d.get("message") or {}
+    if tool == "pi" and kind in ("message", "compaction"):
+        m = d if kind == "compaction" else d.get("message") or {}
         ident = d.get("id")
-        if m.get("role") == "assistant" and isinstance(m.get("usage"), dict):
+        if (kind == "compaction" or m.get("role") == "assistant") and isinstance(
+            m.get("usage"), dict
+        ):
             if ident:
+                out = m["usage"].get("output")
                 call = usage(
                     "pi:" + sid + ":" + str(ident),
-                    m["usage"],
+                    dict(m["usage"], output=0 if out is None else out),
                     dict(
                         fresh_in="input",
                         out="output",
@@ -158,8 +157,11 @@ def plan(db, e, d, state):
                         cache_write="cacheWrite",
                         reasoning="reasoning",
                     ),
-                    model(m.get("model")),
-                    provider=m.get("provider") or state.get("provider", ""),
+                    (m.get("model") or "unknown")
+                    if kind == "compaction"
+                    else model(m.get("model")),
+                    provider=m.get("provider")
+                    or ("" if kind == "compaction" else state.get("provider", "")),
                     response_id=m.get("responseId") or "",
                     request_id=m.get("requestId") or "",
                     reported_cost_usd=collect.reported_cost(m["usage"]),
@@ -168,7 +170,9 @@ def plan(db, e, d, state):
                     else None,
                 )
                 if call:
-                    call["usage_kind"] = collect.pi_usage_kind(m)
+                    call = dict(call, out=out, usage_kind=collect.pi_usage_kind(m))
+                    if kind == "compaction":
+                        call["kind"] = "compaction"
             else:
                 reason = "native_message_id_missing"
         elif (

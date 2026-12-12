@@ -176,6 +176,7 @@ Deferred items tracked in `docs/helix/parking-lot.md`.
 ### Subsystem: Deployment and Reporting Backends
 
 - **FR-23** — The collector runs once under cron or continuously as a service through the same collection pipeline. The reporter runs independently and never schedules collection.
+- **FR-23a** — Local collection offers an explicit mode that reads local evidence without network connections or subprocesses.
 - **FR-24** — A collector persists full enrolled traces locally and delivers them through a versioned write-only ingestion interface to the private Databricks data plane. Central outages do not prevent local collection or reporting; export resumes from durable progress.
 - **FR-25** — The same reporting UI and report semantics work against local SQLite and governed Unity Catalog data. The reporter may run locally in either mode; central UI hosting is optional.
 - **FR-26** — Central reports combine agent-session evidence, gateway usage, work evidence and host metrics without counting observations of the same call or commit as separate work or usage. Capture and export retries do not change totals; late evidence can update reconciliation.

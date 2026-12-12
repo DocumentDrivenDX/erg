@@ -18,6 +18,10 @@ class Capture(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name)
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("XDG_DATA_HOME", None)
 
     def capture(self, fn):
         out = io.StringIO()

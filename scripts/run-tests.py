@@ -99,7 +99,17 @@ def main():
     with tempfile.TemporaryDirectory(prefix="erg-quality-tests-") as temp:
         for name in list(os.environ):
             if name.startswith(
-                ("ERG_", "CODEX_", "CLAUDE_", "OMNIGENT_", "PI_CODING_", "HARNESS_")
+                (
+                    "ERG_",
+                    "CODEX_",
+                    "CLAUDE_",
+                    "OMNIGENT_",
+                    "PI_CODING_",
+                    "HARNESS_",
+                    "GROK_",
+                    "ANTIGRAVITY_",
+                    "XDG_",
+                )
             ):
                 os.environ.pop(name)
         os.environ.update(
