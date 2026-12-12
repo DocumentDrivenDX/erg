@@ -45,15 +45,13 @@ initial release evidence remains historical; OTel is deferred by the operator.
 
 ## Self-hosted server
 
-Status: proposed on 2026-12-12 and revised after review; no code written and the owner has
-not yet accepted it. Governed by
+The owner accepted ADR-004 on 2026-12-12. The self-hosted server is governed by
 [ADR-004](../02-design/adr/ADR-004-self-hosted-store.md) and
 [TD-002](../02-design/technical-designs/TD-002-self-hosted-server.md). It is separate from
 the local release and from the Databricks path, and changes neither. Every slice must pass
 `make quality` without raising a baseline allowance.
 
-**Only 1a and 1b may start now.** Neither contains product code. The rest waits for the
-owner to accept ADR-004 and for 1a and 1b to pass review.
+Parts 1a and 1b supplied the contract and golden fixture used by 1c and 1d.
 
 ### Slice 1: one computer, one scorecard
 

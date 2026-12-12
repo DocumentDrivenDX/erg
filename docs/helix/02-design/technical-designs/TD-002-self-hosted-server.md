@@ -135,6 +135,14 @@ A file whose name is itself a UUID still passes. For these agents that UUID is t
 ID, so it reveals nothing more. Any other agent, plus `local` and `gateway` records, is
 skipped until a later slice adds its row here with a test.
 
+The call UID prefix is the supported collector's fixed prefix, `c` for Claude or
+`x` for Codex. The session-qualified form uses that prefix followed by the exact
+session ID and suffix. UUID shape checks use the lower-case hexadecimal 8-4-4-4-12
+form. Usage times are positive whole seconds. Optional token fields accept a
+nonnegative SQLite integer or null. Optional labels use the collector's fixed values:
+`main`, `subagent`, `review` and `compaction` for kind, and `observed`, `unknown`
+and `summary_only` for usage status. Missing optional fields stay missing on the wire.
+
 Sending starts with usage from the moment of joining. `erg hub join --since DATE` includes
 earlier retained usage, and changes nothing about what fields are sent.
 
@@ -190,8 +198,7 @@ jobs, reviews and time still work, while tokens and cost stay unknown.
 
 ### Keeping totals when calls are deleted
 
-Proposed rule: keep individual calls for 90 days and keep scorecard totals for good. The
-length is the owner's choice; the rule works the same for any length.
+ADR-004 sets raw call retention at 90 days and keeps scorecard totals indefinitely.
 
 1. A job is settled once it is not open and finished more than 90 days ago. The daily task
    saves its call count, tokens, known cost and unpriced count. When the last job on a

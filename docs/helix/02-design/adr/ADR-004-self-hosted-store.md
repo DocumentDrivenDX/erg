@@ -1,7 +1,7 @@
 ---
 ddx:
   id: erg.adr.004
-  status: proposed
+  status: accepted
   links: [prd, erg.architecture, erg.central-delivery, erg.adr.003]
 ---
 # ADR-004: SQLite as the store for a self-hosted erg server
@@ -15,6 +15,8 @@ thousands of model calls a day at most. [TD-002](../technical-designs/TD-002-sel
 holds the design. This ADR chooses the store.
 
 ## Decision
+
+Accepted on 2026-12-12.
 
 Use **SQLite**, one file, written by one erg process. Do not add DuckDB or ClickHouse.
 
@@ -95,7 +97,7 @@ the same test. The numbers are chosen for this design, not taken from measuremen
   totals across more than about 10 million calls and 30-second scans are too slow. The
   scorecard is unaffected.
 - **Consider ClickHouse** at several million calls a day, hundreds of millions retained,
-  or many simultaneous readers. The proposed 90-day rule
+  or many simultaneous readers. The 90-day rule
   keeps this design far below that.
 
 These thresholds extrapolate from the measurement; they are not tested limits.
@@ -104,7 +106,7 @@ These thresholds extrapolate from the measurement; they are not tested limits.
 
 - **Disk needs a retention rule.** A million calls take about 1.04 GB, so 100,000 calls a
   day is about 38 GB a year for the live ledger alone, and about 343 GB with backups.
-  TD-002 proposes keeping calls for 90 days and scorecard totals for good. The budget is
+  Delete raw calls after 90 days under the TD-002 settling rules and keep scorecard totals indefinitely. The budget is
   the live file, seven backups, one more being written, and 1 GB for the write-ahead log:
 
   | Calls a day | Live, 90 days | Total budget |
@@ -117,7 +119,7 @@ These thresholds extrapolate from the measurement; they are not tested limits.
   half of each call's space is the `observations` copy, which is the first thing to trim if
   the host trial is tight on disk.
 - Only the server process writes. The file stays on a local disk, never a network share.
-- If accepted, the PRD needs one requirement for an optional self-hosted destination.
+- PRD FR-28 governs the optional self-hosted destination.
   FR-27 continues to govern the Databricks one.
 
 ## Sources
