@@ -3,15 +3,15 @@
 import json
 from collections import defaultdict, deque
 
-from . import hub_fields, rates, session_usage
+from . import hub_fields, rates, report_sqlite, session_usage
 from .hub_fields import HubError
 
 TOKENS = ("fresh_in", "cache_read", "cache_write", "out")
 
 
-def _linked_sessions(db, direct, selected):
+def _linked_sessions(db, direct):
     """Walk down from listed sessions, stopping at conflicting parent evidence."""
-    linked = {key: jobs for key, jobs in direct.items() if selected.keys() & set(jobs)}
+    linked = dict(direct)
     pending = deque(linked)
     while pending:
         key = pending.popleft()
@@ -93,32 +93,68 @@ def _finish_row(row, valuation):
         )
 
 
-def _attribute(db, linked, jobs, selected, rows, valuations):
+def _attributed_copies(db, direct, linked, selected):
+    seen = set()
+    fields = ",".join(session_usage.CALL_COLS)
+    eligible = report_sqlite.eligible()
+    for key, jobs in sorted(linked.items()):
+        if not any(job in selected for job in jobs):
+            continue
+        for (uid,) in db.execute(
+            "SELECT DISTINCT uid FROM llm WHERE tool=? AND session=? AND " + eligible, key
+        ):
+            identity = (key[0], uid)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            copies = (
+                dict(zip(session_usage.CALL_COLS, values))
+                for values in db.execute(
+                    f"SELECT {fields} FROM llm WHERE tool=? AND uid=? AND {eligible} "
+                    "ORDER BY out DESC,ts DESC,machine",
+                    identity,
+                )
+            )
+            by_session = {}
+            for copy in copies:
+                session = (copy["tool"], copy["session"])
+                if session in linked:
+                    by_session.setdefault(session, copy)
+            preferred = {session: copy for session, copy in by_session.items() if session in direct}
+            candidates = preferred or by_session
+            job_ids = set().union(*(linked[session] for session in candidates))
+            if len(candidates) > 1 and len(job_ids) > 1:
+                if any(job in selected for job in job_ids):
+                    yield None, ()
+                continue
+            session, copy = next(iter(candidates.items()))
+            if any(job in selected for job in linked[session]):
+                yield copy, linked[session]
+
+
+def _attribute(db, direct, linked, jobs, selected, rows, valuations):
     card = rates.load(db)
     with_usage = set()
     ambiguous = 0
-    for (tool, session), candidates in sorted(linked.items()):
-        for values in session_usage.calls(db, tool, session, ordered=False):
-            call = dict(zip(session_usage.CALL_COLS, values))
-            winner = _owner(candidates, jobs, call["ts"])
-            if winner is None:
-                ambiguous += 1
-            elif winner in selected:
-                key = selected[winner]
-                with_usage.add(winner)
-                row = rows[key]
-                row["calls"] += 1
-                row["other_model_calls"] += call["model"] == "other"
-                if any(call[field] is None for field in TOKENS):
-                    row["unknown_token_calls"] += 1
-                    rates.add(valuations[key], None)
-                else:
-                    for field in TOKENS:
-                        row[field] += call[field]
-                    rates.add(
-                        valuations[key],
-                        rates.value(call, card) if call["model"] != "other" else None,
-                    )
+    for call, candidates in _attributed_copies(db, direct, linked, selected):
+        winner = _owner(candidates, jobs, call["ts"]) if call else None
+        if winner is None:
+            ambiguous += 1
+        elif winner in selected and call is not None:
+            key = selected[winner]
+            with_usage.add(winner)
+            row = rows[key]
+            row["calls"] += 1
+            row["other_model_calls"] += call["model"] == "other"
+            if any(call[field] is None for field in TOKENS):
+                row["unknown_token_calls"] += 1
+                rates.add(valuations[key], None)
+            else:
+                for field in TOKENS:
+                    row[field] += call[field]
+                rates.add(
+                    valuations[key], rates.value(call, card) if call["model"] != "other" else None
+                )
     for job_id in selected.keys() - with_usage:
         rows[selected[job_id]]["jobs_without_usage"] += 1
     return ambiguous
@@ -143,8 +179,8 @@ def _report(db, start, end):
             _record_job(rows[selected[job_id]], job, reviews[job_id])
         for link in job["sessions"]:
             direct[link["tool"], link["session"]].append(job_id)
-    linked = _linked_sessions(db, direct, selected)
-    ambiguous = _attribute(db, linked, jobs, selected, rows, valuations)
+    linked = _linked_sessions(db, direct)
+    ambiguous = _attribute(db, direct, linked, jobs, selected, rows, valuations)
     for key, row in rows.items():
         _finish_row(row, valuations[key])
     return {

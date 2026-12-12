@@ -164,3 +164,14 @@ class HubScorecardTest(unittest.TestCase):
             (row["model"], row["other_model_calls"], row["other_model_jobs"]), ("other", 5, 1)
         )
         self.assertEqual(hub_fields.reduce_model("openai:gpt-5.5"), "gpt-5.5")
+
+    def test_listed_copy_wins_and_different_listed_copies_are_ambiguous(self):
+        other = "00000000-0000-4000-8000-000000000002"
+        accept(self.db, batch([call(out=3)], machine="B"), machine="B")
+        accept(self.db, batch([dict(call(out=99), session=other)]))
+        hub_store.accept_work(self.db, [job()])
+        result = hub_scorecard.scorecard(self.db, TS, TS + 1)
+        self.assertEqual((result["rows"][0]["calls"], result["rows"][0]["out"]), (1, 3))
+        hub_store.accept_work(self.db, [job("j2", sessions=[dict(tool="codex", session=other)])])
+        result = hub_scorecard.scorecard(self.db, TS, TS + 1)
+        self.assertEqual((result["ambiguous_calls"], result["rows"][0]["calls"]), (1, 0))

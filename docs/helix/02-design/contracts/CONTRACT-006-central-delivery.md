@@ -312,7 +312,8 @@ work store applies the same transformation before persisting. Reviews use the
 same job ID transformation. Session UIDs remain `tool:session`.
 
 Two computers holding the same conversation produce two records but one call. The existing
-winner rule counts it once by agent and call ID.
+winner rule counts it once by agent and call ID, with the scorecard copy
+preference in rule 6.
 
 ### Fields and shapes
 
@@ -360,7 +361,12 @@ these canonical names. Scorecards count `other_model_calls` and `other_model_job
    several different parents are recorded, it is unlinked. One candidate job gets all the
    session's calls. With several, a call goes to the only job whose
    `[started_at, finished_at)` contains it; an open job has no end. No match or more than
-   one makes the call ambiguous and no job gets it.
+   one makes the call ambiguous and no job gets it. For one call identity seen in
+   different sessions, prefer copies in directly listed sessions. If none is directly
+   listed, consider copies linked through an ancestor. Ignore unlinked copies. If
+   these preferred copies span different sessions and have more than one candidate
+   job, count one ambiguous call in each period touched by those candidates. Otherwise
+   use the existing winner order among the preferred copies.
 7. **Unknown is never zero.** Missing or null main token fields keep the call but add it to
    `unknown_token_calls` and `unpriced_calls`. Token totals are null when any call has
    unknown tokens or when the row has no calls. The
