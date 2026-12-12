@@ -258,12 +258,10 @@ def _work_sessions(sessions):
 def _work_record(record):
     if (
         not isinstance(record, dict)
-        or not isinstance(record.get("job_id"), str)
-        or not 1 <= len(record["job_id"]) <= 512
+        or not hub_fields.matches(hub_fields.OPAQUE_ID, record.get("job_id"))
         or not hub_fields.whole(record.get("revision"), 1)
     ):
         raise HubError(400, "bad_request")
-    record = dict(record, job_id=hub_fields.opaque_id(record["job_id"]))
     if record.get("type") == "review":
         if (
             record.keys() != REVIEW_FIELDS

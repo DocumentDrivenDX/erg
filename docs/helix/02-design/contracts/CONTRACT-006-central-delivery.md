@@ -307,9 +307,8 @@ operator can assign a separate display label.
 Call UIDs use the collector prefix (`c:` or `x:`) and a lower-case UUID or
 `sha256:` followed by 64 lower-case hex digits. The sender hashes any other
 native call ID with SHA-256 before transmission. Job IDs use the same opaque form
-without a collector prefix. Dispatcher can hash other IDs before sending, and the
-work store applies the same transformation before persisting. Reviews use the
-same job ID transformation. Session UIDs remain `tool:session`.
+without a collector prefix. Dispatcher hashes any other job ID before sending and uses the same result
+for the job and all its reviews. The receiver refuses work IDs outside the opaque form. Session UIDs remain `tool:session`.
 
 Two computers holding the same conversation produce two records but one call. The existing
 winner rule counts it once by agent and call ID, with the scorecard copy
@@ -437,8 +436,7 @@ step stores nothing. A batch is checked in this order:
 Work requests use steps 1 to 3 without the batch parts, then the work, review and
 scorecard rules above. They return only 400, 401, 403, 409 `conflict`, 411, 413 and 503.
 
-**Work record limits.** `job_id` is a string of 1–512 characters reduced by the
-record identity rule. `agent`
+**Work record limits.** `job_id` must match the opaque form in Record identity. `agent`
 `[a-z0-9_-]{1,64}`, and `model` follows the model-name rule in Fields and shapes. `revision` and
 `round` are whole numbers from 1. A job lists at most 64 different sessions, each passing
 its agent's shape. Unknown or missing fields are refused.

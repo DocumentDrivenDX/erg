@@ -21,7 +21,8 @@ unless the TD changes first.
 - A `calls` row is `[machine, tool, uid, ts, session, model, fresh_in, cache_read,
   cache_write, out, cache_write_5m, cache_write_1h]`. Load it with `kind` `main` and
   `reasoning` 0.
-- `work` is in arrival order and is valid `/v1/work` input.
+- `work` is in arrival order. Apply the Dispatcher opaque ID transform to
+  `job_id` in each job and review before submitting it.
 - The two periods are 1 and 2 December 2026, UTC.
 
 ```json

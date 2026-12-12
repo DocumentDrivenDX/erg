@@ -58,6 +58,10 @@ class HubScorecardTest(unittest.TestCase):
         batches = {machine: batch(rows, machine=machine) for machine, rows in events.items()}
         for machine, raw in batches.items():
             accept(self.db, raw, machine=machine)
+        fixture["work"] = [
+            dict(record, job_id=hub_fields.opaque_id(record["job_id"]))
+            for record in fixture["work"]
+        ]
         return fixture, batches
 
     def assert_periods(self, fixture):

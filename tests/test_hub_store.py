@@ -48,7 +48,7 @@ def job(job_id="j1", revision=1, **changes):
     return dict(
         dict(
             type="job",
-            job_id=job_id,
+            job_id=hub_fields.opaque_id(job_id),
             revision=revision,
             agent="codex",
             model="fixture-unpriced",
@@ -62,10 +62,12 @@ def job(job_id="j1", revision=1, **changes):
 
 
 def review(revision=1, **changes):
+    if "job_id" in changes:
+        changes["job_id"] = hub_fields.opaque_id(changes["job_id"])
     return dict(
         dict(
             type="review",
-            job_id="j1",
+            job_id=hub_fields.opaque_id("j1"),
             round=1,
             revision=revision,
             verdict="changes",
@@ -339,6 +341,8 @@ class HubStoreTest(unittest.TestCase):
 
     def test_job_and_review_names_are_opaque_before_storage(self):
         name = "person-invented-project"
+        with self.assertRaisesRegex(hub_fields.HubError, "bad_request"):
+            hub_store.accept_work(self.db, [dict(job(), job_id=name)])
         hub_store.accept_work(self.db, [job(name), review(job_id=name)])
         job_id, encoded = self.db.execute("SELECT job_id,record FROM hub_jobs").fetchone()
         self.assertRegex(job_id, r"^sha256:[0-9a-f]{64}$")
