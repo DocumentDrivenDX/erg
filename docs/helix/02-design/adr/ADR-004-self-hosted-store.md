@@ -91,6 +91,42 @@ For 30 minutes, at the same time:
 If a limit fails and one round of fixes does not cure it, this ADR reopens and DuckDB runs
 the same test. The numbers are chosen for this design, not taken from measurements.
 
+### Seed construction and write amplification
+
+The first full-size seed was stopped before the measured HTTP workload began.
+The process had completed at least 3.5 million calls and written 101.42 GB by
+`/proc/<pid>/io`, while the SQLite file occupied 8.20 GB. The operator observed
+35% full I/O stall on the shared machine. The temporary ledger was removed.
+
+An idle-I/O replay of the original incremental seed used the same schema and
+fixture distribution. The work-only setup wrote 42.97 MB, excluded below.
+
+| Seeded calls | Total write bytes from calls | Write bytes per call in the interval |
+|---:|---:|---:|
+| 500,000 | 5.63 GB | 11,268 |
+| 1,000,000 | 16.67 GB | 22,070 |
+| 2,000,000 | 44.81 GB | 28,138 |
+
+Stored bytes per call stayed near 2.16 KB as writes per call increased. The
+incremental loader repeatedly updated indexes with SHA-256 keys beyond its
+256 MiB SQLite page cache on copy-on-write storage. The observations and
+SQLite page audit support that explanation, but this run did not isolate
+cache misses from filesystem write amplification. These counters describe
+fixture preparation. The large-ledger hub counters in the timed runs measure
+the operational write cost separately.
+
+The revised disposable seed used idle-class I/O, a 3 GiB page cache, key-ordered
+inserts within 50,000-call transactions, and built secondary indexes after the
+rows. A 50,000-call comparison matched the hub-made SQLite schema and table
+contents, excluding the wall-clock machine sync timestamps. It matched 50,000
+raw calls, winners, and revisions, 50,112 observations, 100 receipts, one
+position, and 112 jobs and reviews. At one million calls the revised seed took
+81.05 seconds, wrote 3.70 GB, and occupied 2.13 GB. The linear projections of
+12.16 minutes and 33.34 GB written for nine million calls were below the
+45-minute and 100 GB seed guardrails. These changes apply only to disposable seed
+construction. The measured hub opens the regular schema with its normal
+durability and indexes.
+
 ## When to revisit
 
 - **Add DuckDB as a read-only companion** over an exported copy when people need ad-hoc

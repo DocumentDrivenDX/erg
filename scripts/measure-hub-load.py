@@ -7,6 +7,7 @@ import http.client
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -39,10 +40,14 @@ DAY = 86400
 START = 1796083200
 END = START + 30 * DAY
 DISK_LIMIT = 48_000_000_000
-START_FREE = 90_000_000_000
+START_FREE = 80_000_000_000
 DISK_STOP = DISK_LIMIT - 1_000_000_000
 FREE_FLOOR = 40_000_000_000
 MEMORY_LIMIT = 512_000_000
+SEED_WRITE_LIMIT = 100_000_000_000
+SEED_TIME_LIMIT = 45 * 60
+SEED_MACHINE = str(uuid.UUID(int=1, version=4))
+SEED_ENROLLMENT = str(uuid.UUID(int=2, version=4))
 TOKENS = dict(fresh_in=12, cache_read=3, cache_write=0, out=5, reasoning=0)
 MODEL = "gpt-5.5"
 
@@ -154,7 +159,7 @@ def disk_sample(directory, shared=False):
     return used, free
 
 
-def seed_calls(db, directory, profile, machine, inspect=None):
+def seed_calls(db, directory, profile, machine, inspect=None, checkpoints=(50_000, 500_000)):
     columns = [name for name, _ in call_projection.columns(db)]
     sample = call(1, 0)
     source = ("machine", *(name for name in columns if name in sample))
@@ -182,13 +187,34 @@ def seed_calls(db, directory, profile, machine, inspect=None):
                 ((row[0], start + offset, row[5]) for offset, row in enumerate(normalized, 1)),
             )
             db.execute("UPDATE journal_clock SET seq=?", (clock + stop,))
-        if inspect and stop in (50_000, 500_000):
+        if inspect and stop in checkpoints:
             inspect(db, stop)
         if stop % 500_000 == 0:
             print(f"seeded {stop:,} calls", file=sys.stderr, flush=True)
 
 
-def seed(directory, profile, inspect=None):
+def seed_work(db, directory, profile, machine):
+    for start in range(0, profile.jobs, 250):
+        disk_sample(directory)
+        ids = range(start, min(start + 250, profile.jobs))
+        lines = (
+            json.dumps(
+                dict(
+                    t="session",
+                    uid="codex:" + session(index),
+                    ts=START,
+                    tool="codex",
+                    session=session(index),
+                    kind="main",
+                )
+            )
+            for index in ids
+        )
+        store.ingest(db, lines, machine=machine)
+        hub_store.accept_work(db, [r for i in ids for r in work_pair(i, i < profile.selected)])
+
+
+def seed(directory, profile, inspect=None, checkpoints=(50_000, 500_000)):
     machine = hub_fields.new_machine_id()
     os.environ["SQLITE_TMPDIR"] = str(directory)
     with closing(hub_store.connect(directory / "hub.db")) as db:
@@ -196,27 +222,10 @@ def seed(directory, profile, inspect=None):
         db.execute("PRAGMA journal_mode=OFF")
         db.execute("PRAGMA synchronous=OFF")
         db.execute("PRAGMA cache_size=-262144")
-        for start in range(0, profile.jobs, 250):
-            disk_sample(directory)
-            ids = range(start, min(start + 250, profile.jobs))
-            lines = (
-                json.dumps(
-                    dict(
-                        t="session",
-                        uid="codex:" + session(index),
-                        ts=START,
-                        tool="codex",
-                        session=session(index),
-                        kind="main",
-                    )
-                )
-                for index in ids
-            )
-            store.ingest(db, lines, machine=machine)
-            hub_store.accept_work(db, [r for i in ids for r in work_pair(i, i < profile.selected)])
+        seed_work(db, directory, profile, machine)
         if inspect:
             inspect(db, 0)
-        seed_calls(db, directory, profile, machine, inspect)
+        seed_calls(db, directory, profile, machine, inspect, checkpoints)
         db.execute("PRAGMA journal_mode=WAL")
     return disk_sample(directory)
 
@@ -255,6 +264,303 @@ def inspect_seed(scratch):
             Path(directory),
             Workload(calls=500_000),
             lambda db, calls: print(json.dumps(storage_snapshot(db, calls)), flush=True),
+        )
+
+
+def write_bytes(pid="self"):
+    fields = Path(f"/proc/{pid}/io").read_text().splitlines()
+    return next(int(line.split()[1]) for line in fields if line.startswith("write_bytes:"))
+
+
+def baseline_io(scratch):
+    if free_space(scratch) < START_FREE:
+        raise RuntimeError("requires 80 GB free before starting")
+    started = time.monotonic()
+    opening = write_bytes()
+
+    def capture(db, calls):
+        print(
+            json.dumps(
+                dict(
+                    calls=calls,
+                    write_bytes=write_bytes() - opening,
+                    seconds=time.monotonic() - started,
+                )
+            ),
+            flush=True,
+        )
+
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="erg-hub-load-baseline-") as directory:
+        seed(Path(directory), Workload(calls=2_000_000), capture, (500_000, 1_000_000, 2_000_000))
+
+
+SEED_ENVELOPE = dict(
+    enrollment_id=SEED_ENROLLMENT,
+    installation_id=SEED_MACHINE,
+    destination_generation="1",
+)
+BULK_BATCH = 50_000
+
+
+class SeedStop(RuntimeError):
+    pass
+
+
+def seed_items(first, stop, profile):
+    events = []
+    normalized = []
+    items = []
+    for seq in range(first, stop):
+        event = call(seq, (seq - 1) % profile.jobs)
+        row = unified.normalize(SEED_MACHINE, event)
+        record = dict(
+            record_id=row[0],
+            record_revision=seq,
+            record_kind="usage_evidence",
+            body=dict(
+                schema_version=1,
+                machine=row[1],
+                kind=row[2],
+                ts=row[3],
+                payload=json.loads(row[4]),
+                content_hash=row[5],
+            ),
+        )
+        items.append(wire.record_items(record, seq)[0])
+        events.append(event)
+        normalized.append((row, seq))
+    return events, normalized, items
+
+
+def seed_wire_batches(items):
+    for start in range(0, len(items), wire.MAX_ITEMS):
+        batch = items[start : start + wire.MAX_ITEMS]
+        first = batch[0]["delivery_seq"]
+        batch_id = opaque(60_000_000_000 + first)
+        raw = wire.encode(
+            dict(SEED_ENVELOPE, protocol_version=wire.VERSION, batch_id=batch_id, items=batch)
+        )
+        yield batch_id, raw, [item["delivery_seq"] for item in batch]
+
+
+def seed_receipts(items):
+    for batch_id, raw, sequences in seed_wire_batches(items):
+        through = sequences[-1]
+        digest = wire.digest(raw)
+        receipt = dict(
+            protocol_version=wire.VERSION,
+            batch_id=batch_id,
+            batch_sha256=digest,
+            enrollment_id=SEED_ENROLLMENT,
+            destination_generation="1",
+            state="accepted",
+            accepted_delivery_seqs=sequences,
+            materialized_through=through,
+            projected_through=through,
+        )
+        yield SEED_MACHINE, 1, batch_id, digest, json.dumps(receipt)
+
+
+def defer_indexes(db):
+    indexes = db.execute(
+        "SELECT name,sql FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL "
+        "AND tbl_name IN ('llm','observations','call_winner_rows','hub_revisions','hub_receipts') "
+        "ORDER BY name"
+    ).fetchall()
+    triggers = db.execute(
+        "SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND name IN (?,?,?)",
+        call_projection.TRIGGERS,
+    ).fetchall()
+    with db:
+        for name, _ in indexes:
+            db.execute("DROP INDEX " + call_projection.quoted(name))
+        for name, _ in triggers:
+            db.execute("DROP TRIGGER " + call_projection.quoted(name))
+    return [sql for _, sql in indexes + triggers]
+
+
+def bulk_calls(db, directory, profile, budget):
+    columns = [name for name, _ in call_projection.columns(db)]
+    header = ("machine", *store.COLS["llm"])
+    insert = f"INSERT INTO llm({','.join(header)}) VALUES({','.join('?' for _ in header)})"
+    fields = ",".join("l." + call_projection.quoted(key) for key in columns)
+    winner = f"INSERT INTO call_winner_rows SELECT {call_projection.key('l')},{fields} FROM llm l WHERE rowid>?"
+    clock = db.execute("SELECT seq FROM journal_clock").fetchone()[0]
+    for first in range(1, profile.calls + 1, BULK_BATCH):
+        budget()
+        stop = min(first + BULK_BATCH, profile.calls + 1)
+        events, normalized, items = seed_items(first, stop, profile)
+        normalized.sort(key=lambda entry: entry[0][0])
+        with db:
+            previous = db.execute("SELECT coalesce(max(rowid),0) FROM llm").fetchone()[0]
+            db.executemany(
+                insert, ((SEED_MACHINE, *(event.get(k) for k in header[1:])) for event in events)
+            )
+            db.execute(winner, (previous,))
+            db.executemany(
+                "INSERT INTO observations VALUES(?,?,?,?,?,?,?)",
+                ((*row, clock + seq) for row, seq in normalized),
+            )
+            db.executemany(
+                "INSERT INTO hub_revisions VALUES(?,1,?,?)",
+                ((row[0], seq, row[5]) for row, seq in normalized),
+            )
+            db.executemany("INSERT INTO hub_receipts VALUES(?,?,?,?,?)", seed_receipts(items))
+            db.execute("UPDATE journal_clock SET seq=?", (clock + stop - 1,))
+        if (stop - 1) % 500_000 == 0:
+            print(f"bulk seeded {stop - 1:,} calls", file=sys.stderr, flush=True)
+    with db:
+        db.execute("INSERT INTO hub_positions VALUES(?,1,?)", (SEED_MACHINE, profile.calls))
+
+
+def seed_bulk(directory, profile):
+    opening = write_bytes()
+    started = time.monotonic()
+    deferred_error = None
+    last_check = 0
+    measured = profile.calls >= 1_000_000
+    time_limit = SEED_TIME_LIMIT * profile.calls / Workload.calls
+    write_limit = SEED_WRITE_LIMIT * profile.calls / Workload.calls
+
+    def budget():
+        now = time.monotonic()
+        used, free = disk_sample(directory)
+        written = write_bytes() - opening
+        if measured and (now - started > time_limit or written > write_limit):
+            raise SeedStop(
+                f"seed budget stop after {now - started:.1f} seconds and {written} write bytes"
+            )
+        return used, free
+
+    def progress():
+        nonlocal deferred_error, last_check
+        now = time.monotonic()
+        if now - last_check >= 0.2:
+            last_check = now
+            try:
+                budget()
+            except (DiskStop, SeedStop) as error:
+                deferred_error = error
+                return 1
+        return 0
+
+    os.environ["SQLITE_TMPDIR"] = str(directory)
+    path = directory / "hub.db"
+    with closing(hub_store.connect(path)) as db:
+        db.execute("PRAGMA journal_mode=OFF")
+        db.execute("PRAGMA synchronous=OFF")
+        db.execute("PRAGMA cache_size=-3145728")
+        seed_work(db, directory, profile, SEED_MACHINE)
+        schema = defer_indexes(db)
+        bulk_calls(db, directory, profile, budget)
+        db.set_progress_handler(progress, 100_000)
+        try:
+            for statement in schema:
+                budget()
+                db.execute(statement)
+        except sqlite3.OperationalError:
+            if deferred_error:
+                raise deferred_error from None
+            raise
+        finally:
+            db.set_progress_handler(None, 0)
+        db.execute("PRAGMA journal_mode=WAL")
+    with path.open("rb") as ledger:
+        os.fsync(ledger.fileno())
+    size, free = budget()
+    return dict(
+        calls=profile.calls,
+        jobs=profile.jobs,
+        allocated=size,
+        free=free,
+        seconds=round(time.monotonic() - started, 3),
+        write_bytes=write_bytes() - opening,
+    )
+
+
+def seed_reference(directory, profile):
+    os.environ["SQLITE_TMPDIR"] = str(directory)
+    with closing(hub_store.connect(directory / "hub.db")) as db:
+        seed_work(db, directory, profile, SEED_MACHINE)
+        for first in range(1, profile.calls + 1, wire.MAX_ITEMS):
+            disk_sample(directory)
+            stop = min(first + wire.MAX_ITEMS, profile.calls + 1)
+            _, _, items = seed_items(first, stop, profile)
+            for _, raw, _ in seed_wire_batches(items):
+                hub_store.accept_batch(
+                    db,
+                    raw,
+                    wire.digest(raw),
+                    enrollment=SEED_ENROLLMENT,
+                    machine=SEED_MACHINE,
+                    generation=1,
+                )
+
+
+def compare_seed(bulk, reference):
+    with closing(store.open_readonly(str(bulk))) as db:
+        db.execute("ATTACH DATABASE ? AS reference", (reference.as_uri() + "?mode=ro",))
+        sql = "SELECT type,name,tbl_name,sql FROM {}.sqlite_schema ORDER BY type,name"
+        if (
+            db.execute(sql.format("main")).fetchall()
+            != db.execute(sql.format("reference")).fetchall()
+        ):
+            raise RuntimeError("bulk and hub schemas differ")
+        tables = db.execute(
+            "SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name"
+        ).fetchall()
+        for (table,) in tables:
+            name = call_projection.quoted(table)
+            if table == "machines":
+                fields = "machine,os,ncpu,last_perf"  # last_sync records wall-clock ingest time.
+            else:
+                fields = "*"
+            for left, right in (("main", "reference"), ("reference", "main")):
+                unequal = db.execute(
+                    f"SELECT {fields} FROM {left}.{name} EXCEPT SELECT {fields} FROM {right}.{name} LIMIT 1"
+                ).fetchone()
+                if unequal:
+                    raise RuntimeError(f"bulk and hub rows differ in {table}")
+        return {
+            table: db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            for table in (
+                "llm",
+                "observations",
+                "call_winner_rows",
+                "hub_revisions",
+                "hub_receipts",
+                "hub_positions",
+                "hub_jobs",
+                "hub_reviews",
+            )
+        }
+
+
+def bulk_probe(scratch):
+    if free_space(scratch) < START_FREE:
+        raise RuntimeError("requires 80 GB free before starting")
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="erg-hub-load-compare-") as temp:
+        directory = Path(temp)
+        bulk, reference = directory / "bulk", directory / "reference"
+        bulk.mkdir()
+        reference.mkdir()
+        comparison = Workload(calls=50_000, jobs=112, selected=28)
+        seed_bulk(bulk, comparison)
+        seed_reference(reference, comparison)
+        exact = compare_seed(bulk / "hub.db", reference / "hub.db")
+        print(json.dumps(dict(mode="compare", exact=exact)), flush=True)
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="erg-hub-load-probe-") as temp:
+        result = seed_bulk(Path(temp), Workload(calls=1_000_000))
+        print(
+            json.dumps(
+                dict(
+                    mode="probe",
+                    projected_seed_seconds=result["seconds"] * 9,
+                    projected_seed_write_bytes=result["write_bytes"] * 9,
+                    **result,
+                )
+            ),
+            flush=True,
         )
 
 
@@ -505,7 +811,15 @@ def resources(directory, pid):
         wal_bytes = wal.stat().st_size
     except FileNotFoundError:
         wal_bytes = 0
-    return dict(rss=rss, cgroup_memory=total, wal=wal_bytes, cpu_usec=int(stats["usage_usec"]))
+    return dict(
+        rss=rss,
+        cgroup_memory=total,
+        wal=wal_bytes,
+        cpu_usec=int(stats["usage_usec"]),
+        at=time.monotonic(),
+        write_bytes=write_bytes(pid),
+        backup_started=(directory / "backup.db").exists(),
+    )
 
 
 def percentile(samples, fraction):
@@ -521,7 +835,8 @@ def totals(directory, profile, acknowledged, work):
             "SELECT count(*),sum(fresh_in),sum(cache_read),sum(cache_write),sum(out) FROM llm"
         ).fetchone()
         positions = db.execute(
-            "SELECT coalesce(sum(delivered_through),0) FROM hub_positions"
+            "SELECT coalesce(sum(delivered_through),0) FROM hub_positions WHERE machine<>?",
+            (SEED_MACHINE,),
         ).fetchone()[0]
         jobs = db.execute("SELECT count(*) FROM hub_jobs").fetchone()[0]
         reviews = db.execute("SELECT count(*) FROM hub_reviews").fetchone()[0]
@@ -674,6 +989,13 @@ def mixed(directory, profile, settings, process, shared):
     timed_count = profile.batch * sum(
         not sample.error and sample.completed <= until for sample in batches
     )
+    pre_backup = [row for row in samples if not row["backup_started"]]
+    before = pre_backup[-1] if pre_backup else first
+    before_count = profile.batch * sum(
+        not sample.error and sample.completed <= before["at"] for sample in batches
+    )
+    before_bytes = before["write_bytes"] - first["write_bytes"]
+
     return dict(
         runtime=round(elapsed, 3),
         throughput=round(timed_count / elapsed, 3),
@@ -689,6 +1011,10 @@ def mixed(directory, profile, settings, process, shared):
         disk=disk,
         free=free,
         cpu_usec=samples[-1]["cpu_usec"] - first["cpu_usec"],
+        hub_write_bytes=samples[-1]["write_bytes"] - first["write_bytes"],
+        pre_backup_write_bytes=before_bytes,
+        pre_backup_calls=before_count,
+        pre_backup_bytes_per_call=round(before_bytes / before_count, 2) if before_count else None,
         stop=reason,
         host_load_end=os.getloadavg(),
     )
@@ -713,6 +1039,21 @@ def shutdown(process):
         process.wait()
 
 
+def wait_for_other_tests(scratch):
+    matcher = re.compile(r"scripts/(?:verify-full\.sh|quality\.py all|run-tests\.py)(?: |$)")
+    while True:
+        free_space(scratch)
+        process_list = subprocess.run(
+            ["ps", "-eo", "args="],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        if not any(matcher.search(line) for line in process_list):
+            return
+        time.sleep(5)
+
+
 def run(scratch, profile, template):
     with tempfile.TemporaryDirectory(dir=scratch, prefix="run-") as temp:
         directory = Path(temp)
@@ -723,6 +1064,7 @@ def run(scratch, profile, template):
         )
         initial = disk_sample(scratch, True)
         settings = fixture(directory, profile)
+        wait_for_other_tests(scratch)
         host = host_sample()
         with (directory / "hub.log").open("wb") as log:
             process = subprocess.Popen(
@@ -753,27 +1095,30 @@ def run_series(scratch, profile, runs, smoke):
     free = free_space(scratch)
     if not smoke and free < START_FREE:
         print(
-            json.dumps(dict(mode="adr", free=free, stop="requires 90 GB free before starting")),
+            json.dumps(dict(mode="adr", free=free, stop="requires 80 GB free before starting")),
             flush=True,
         )
         raise SystemExit(1)
     with tempfile.TemporaryDirectory(dir=scratch, prefix="erg-hub-load-") as temp:
         directory = Path(temp)
-        seed_bytes, seed_free = seed(directory, profile)
+        command = [
+            "ionice",
+            "-c",
+            "3",
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--bulk-seed",
+            str(directory),
+        ]
+        if smoke:
+            command.append("--smoke")
+        completed = subprocess.run(command, capture_output=True, text=True)
+        if completed.stdout:
+            print(completed.stdout, end="", flush=True)
+        if completed.returncode:
+            raise SystemExit(completed.returncode)
         template = directory / "template.db"
         (directory / "hub.db").rename(template)
-        print(
-            json.dumps(
-                dict(
-                    mode="seed",
-                    calls=profile.calls,
-                    jobs=profile.jobs,
-                    allocated=seed_bytes,
-                    free=seed_free,
-                )
-            ),
-            flush=True,
-        )
         for index in range(runs):
             print(f"starting run {index + 1}", file=sys.stderr, flush=True)
             result = run(directory, profile, template)
@@ -794,8 +1139,15 @@ def main():
         action="store_true",
         help="report storage at 50,000 and 500,000 seeded calls",
     )
+    parser.add_argument(
+        "--baseline-io", action="store_true", help="measure the original incremental seed writes"
+    )
     parser.add_argument("--smoke", action="store_true", help="quick end-to-end harness check")
     parser.add_argument("--serve", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--bulk-seed", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--bulk-probe", action="store_true", help="validate and measure the bulk seed"
+    )
     parser.add_argument("--seconds", type=float, help=argparse.SUPPRESS)
     parser.add_argument("--shared", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -805,6 +1157,16 @@ def main():
     args.scratch = args.scratch.resolve()
     if any(path == args.scratch or path in args.scratch.parents for path in (ROOT, Path("/tmp"))):
         parser.error("scratch must be outside the checkout and /tmp")
+    if args.bulk_probe:
+        try:
+            bulk_probe(args.scratch)
+        except (DiskStop, SeedStop) as error:
+            print(json.dumps(dict(stop=str(error))), flush=True)
+            raise SystemExit(1) from None
+        return
+    if args.baseline_io:
+        baseline_io(args.scratch)
+        return
     if args.inspect_seed:
         inspect_seed(args.scratch)
         return
@@ -812,6 +1174,9 @@ def main():
         parser.error("runs must be positive")
     profile = Workload(50000, 112, 28, 6, 8, 500, 50, 0.5) if args.smoke else Workload()
     try:
+        if args.bulk_seed:
+            print(json.dumps(dict(mode="seed", **seed_bulk(args.bulk_seed, profile))), flush=True)
+            return
         run_series(args.scratch, profile, args.runs, args.smoke)
     except DiskStop as error:
         print(
