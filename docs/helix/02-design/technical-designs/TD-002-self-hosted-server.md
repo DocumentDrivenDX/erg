@@ -338,3 +338,85 @@ work record limits are defined there.
 
 Slices, tests and status are in the
 [implementation plan](../../04-build/implementation-plan.md#self-hosted-server).
+
+## 9. Proposed storage layout
+
+Status: proposed with [ADR-004's change](../adr/ADR-004-self-hosted-store.md#proposed-change-2026-12-12-keep-sqlite-replace-the-layout).
+If accepted, it replaces these statements above: section 1's reuse of `store.ingest`,
+`unified.record` and the winner queue on the hub; section 4's reads through `session_usage`;
+section 7's "`hub.db` is a normal erg ledger"; and the eight-request limit in section 6.
+The wire contract, work rules and sender do not change.
+
+### What the server must keep
+
+| To do this | It needs |
+|---|---|
+| Ignore repeats, accept corrections | Per call and computer: a key, the generation, the revision and a short content hash |
+| Count a call once across computers | Every computer's copy of the call, found by the same key |
+| Give exact scorecards | Session, time, model and token counts per copy; parents per session; jobs and reviews |
+| Answer quickly while receiving | Totals per session |
+| Delete after 90 days | Calls stored in day order |
+
+It does not need the observation JSON, the 64-character record ID (the key replaces it), a
+winner table, or the receipt text, which can be rebuilt.
+
+### Tables
+
+| Table | Row | Keys and indexes |
+|---|---|---|
+| `calls` | One per call and computer: time, revision, generation, 8-byte hash, seven token counts, flags, and small numbers for computer, session and model | `id` is the event day followed by a counter, so new rows go at the end and old days are one range. Unique `(key, source)`; index on `session`. `key` is the first 16 bytes of SHA-256 of the call ID |
+| `usage` | Totals per session, model and price shape | That triple |
+| `shared` | Calls seen in more than one session | `key` |
+| `sessions`, `session_copies` | Session ID in binary and its agreed parent; each computer's evidence | Session ID; parent; `(session, source)` |
+| `jobs`, `job_sessions`, `reviews` | Columns instead of JSON | Job ID; start time; session |
+| `review_prices` | First valuation of a `codex-auto-review` call, as now | Call |
+| `sources`, `models` | Computer with generation and position; model names | ID |
+| `receipts` | Batch ID, digest, first and last sequence | `(source, generation, batch)` |
+
+The **price shape** is the price tier plus whether cache reads, cache writes and unknown
+tokens are present. Prices are linear inside one shape, so totals can be priced exactly and
+repriced later. If a new price card moves a tier boundary, rebuild that model's totals from
+`calls`. This is impossible for calls already deleted, so settled jobs keep their saved price.
+
+### Writing
+
+1. Receive, check and parse one batch at a time. Others wait with their body unread, inside
+   the existing deadline. Allow 16 connections, so scorecards and work always find a place.
+   When none is free, reply 503 as CONTRACT-006 says instead of closing the connection.
+2. One writer keeps its connection open, with a 64 MB cache, temporary data in memory,
+   `synchronous=FULL` and a checkpoint at 64 MB.
+3. Look up existing copies by key. Refuse conflicts before writing anything.
+4. Write the calls. For each, subtract the old winner from its session's total and add the
+   new one. A call whose eligible copies are in different sessions leaves the totals and goes
+   into `shared`.
+5. Write position and receipt, then commit. Calls, totals and receipt stand or fall together.
+
+### Reading
+
+Follow the selected jobs to their sessions and subagents. A session with one candidate job
+adds its totals. A session with several jobs, and every shared call, is worked out call by
+call under the existing rules. This took 0.08 CPU seconds for 5,000 jobs and 250,000 calls.
+
+### Deleting
+
+The settling rules in section 4 stay. Settling a job saves its figures. Then delete calls by
+day range, except those an unsettled job can still claim. Session totals may stay, as they
+are small. Late corrections to a deleted call are acknowledged and not stored, as now.
+
+### What stays from pull request 21, and the work
+
+| Part | Result |
+|---|---|
+| `hub_fields.py`, `hub_send.py`, `delivery_protocol.py`, the contract, the golden fixture | Unchanged |
+| `hub_store.py` | Batch checks and work validation stay. The schema, usage writing and work storage are rewritten |
+| `hub_scorecard.py` | Job counting, ownership rule and output stay. Session walking and call reading are rewritten |
+| `hub_http.py` | Small change: one batch at a time, one writer, 16 connections, 503 when full |
+| Tests | Of 63 store, scorecard and end-to-end tests, 18 name the old tables and need editing. Add the random comparison as a test |
+| `scripts/measure-hub-load.py` | Keep the load part; its seed must be rewritten |
+
+This is one medium slice, about 500 to 700 changed lines of source: an estimated three to
+five working days including tests and a repeated load test. There is no real data to migrate.
+Do it before slice 2, because settling, backup and restore would otherwise be built on tables
+that are about to go.
+
+Until then, an index on `llm(tool, uid)` makes the merged scorecard usable for small tests.
