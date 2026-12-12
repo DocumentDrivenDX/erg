@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import uuid
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
@@ -74,19 +75,24 @@ def review(revision=1, **changes):
     )
 
 
+def wire_machine(label):
+    return str(uuid.UUID(bytes=uuid.uuid5(uuid.NAMESPACE_OID, label).bytes, version=4))
+
+
 def batch(events, *, machine=MACHINE, generation=1, first=1, revision=1, batch_id=None):
+    remote = wire_machine(machine)
     items = []
     for offset, event in enumerate(events):
         values = unified.normalize(machine, event)
         row = dict(zip(("event_id", "machine", "kind", "ts", "payload", "content_hash"), values))
         row["seq"] = revision + offset
         items.extend(
-            delivery_protocol.record_items(hub_fields.reduce_observation(row), first + offset)
+            delivery_protocol.record_items(
+                hub_fields.reduce_observation(row, remote), first + offset
+            )
         )
     return delivery_protocol.batch(
-        dict(
-            enrollment_id=machine, installation_id=machine, destination_generation=str(generation)
-        ),
+        dict(enrollment_id=remote, installation_id=remote, destination_generation=str(generation)),
         items,
         batch_id=batch_id,
     )
@@ -97,8 +103,8 @@ def accept(db, raw, machine=MACHINE, generation=1):
         db,
         raw,
         delivery_protocol.digest(raw),
-        enrollment=machine,
-        machine=machine,
+        enrollment=wire_machine(machine),
+        machine=wire_machine(machine),
         generation=generation,
     )
 
@@ -287,10 +293,12 @@ class HubStoreTest(unittest.TestCase):
             with self.assertRaisesRegex(hub_fields.HubError, "conflict"):
                 hub_store.accept_work(self.db, [job("rolled-back"), different])
         self.assertEqual(
-            self.db.execute("SELECT job_id,revision FROM hub_jobs").fetchall(), [("j1", 3)]
+            self.db.execute("SELECT job_id,revision FROM hub_jobs").fetchall(),
+            [(hub_fields.opaque_id("j1"), 3)],
         )
         self.assertEqual(
-            self.db.execute("SELECT job_id,revision FROM hub_reviews").fetchall(), [("j1", 3)]
+            self.db.execute("SELECT job_id,revision FROM hub_reviews").fetchall(),
+            [(hub_fields.opaque_id("j1"), 3)],
         )
 
     def test_one_record_identity(self):
@@ -319,3 +327,20 @@ class HubStoreTest(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT out FROM llm").fetchone()[0], 3)
         self.assertEqual(self.db.execute("SELECT out FROM call_winner_rows").fetchone()[0], 3)
         self.assertEqual(self.db.execute("SELECT count(*) FROM observations").fetchone()[0], 1)
+
+    def test_job_and_review_names_are_opaque_before_storage(self):
+        name = "person-invented-project"
+        hub_store.accept_work(self.db, [job(name), review(job_id=name)])
+        job_id, encoded = self.db.execute("SELECT job_id,record FROM hub_jobs").fetchone()
+        self.assertRegex(job_id, r"^sha256:[0-9a-f]{64}$")
+        self.assertNotIn(name, encoded)
+        self.assertEqual(self.db.execute("SELECT job_id FROM hub_reviews").fetchone()[0], job_id)
+
+    def test_hostname_does_not_appear_in_batch_or_ledger(self):
+        host = "invented-person-laptop"
+        raw = batch([call()], machine=host)
+        self.assertNotIn(host.encode(), raw)
+        accept(self.db, raw, machine=host)
+        self.assertEqual(
+            self.db.execute("SELECT machine FROM llm").fetchone()[0], wire_machine(host)
+        )

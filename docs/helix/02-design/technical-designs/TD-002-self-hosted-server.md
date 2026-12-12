@@ -57,16 +57,14 @@ nothing, and the same call arriving from a second computer was counted once.
 On the host, `erg hub computer add NAME` prints a one-time join code containing the address,
 the server certificate and a random 256-bit token. The owner runs `erg hub join` on the
 computer and pastes it on standard input, so the token is not in shell history. Joining
-reports that computer's existing erg `machine-id`, which the hub binds to the token.
+assigns a random hub UUIDv4, which the sender persists for the enrollment. The
+operator assigns a separate display label.
 
 - The computer stores its token in a `0600` file; the hub stores only its SHA-256.
-- The hub takes the computer's identity from the token. Every record in a batch also names
-  a machine inside its payload; if any differs from the bound `machine-id`, the whole batch
-  gets 403. The sender skips and counts records its ledger scraped from other machines, so
-  each computer sends only for itself.
-- A `machine-id` already bound to another active computer is refused, which catches cloned
-  disks. Rejoining after a revoke keeps the same `machine-id`, so history stays one line.
-- `erg hub computer revoke NAME` takes effect on the next request and keeps past data.
+- The hub binds the token to the random hub ID and checks it against all batch records.
+  The sender uses its local machine ID only to select eligible local observations.
+- An already active hub ID is refused for a second enrollment. Rejoining after
+  revoke retains that hub ID so history stays one line.
 - Traffic is always HTTPS, even on the private network. `erg hub install` creates one
   self-signed certificate with `openssl`, and computers trust exactly that certificate.
 
@@ -125,9 +123,7 @@ misses these. The rule is instead an exact shape per agent. Anything else is ski
 and counted by reason, never repaired or hashed. The shapes themselves are contract rules
 now: see [CONTRACT-006, Self-hosted profile: Fields and shapes](../contracts/CONTRACT-006-central-delivery.md#fields-and-shapes).
 
-- `uid` can embed the same fallback. After its first `:`, the rest must be
-  `[A-Za-z0-9_-]{1,128}`, or the record's own session ID followed by `:` and
-  `[A-Za-z0-9_.:-]{1,64}`. A session record's `uid` must be exactly `tool:session`.
+- Call and session UIDs follow the opaque identity rules in CONTRACT-006.
 - A non-empty `parent_session` that fails its agent's shape is sent as empty.
 - Model values follow the public catalog rule in CONTRACT-006.
 
@@ -135,10 +131,7 @@ A file whose name is itself a UUID still passes. For these agents that UUID is t
 ID, so it reveals nothing more. Any other agent, plus `local` and `gateway` records, is
 skipped until a later slice adds its row here with a test.
 
-The call UID prefix is the supported collector's fixed prefix, `c` for Claude or
-`x` for Codex. The session-qualified form uses that prefix followed by the exact
-session ID and suffix. UUID shape checks use the lower-case hexadecimal 8-4-4-4-12
-form. Usage times are positive whole seconds. Optional token fields accept a
+UUID shape checks use the lower-case hexadecimal 8-4-4-4-12 form. Usage times are positive whole seconds. Optional token fields accept a
 nonnegative SQLite integer or null. Optional labels use the collector's fixed values:
 `main`, `subagent`, `review` and `compaction` for kind, and `observed`, `unknown`
 and `summary_only` for usage status. Missing optional fields stay missing on the wire.

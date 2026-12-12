@@ -297,12 +297,19 @@ within 24 hours, the sender stops and reports it.
 
 ### Record identity
 
-A record has one identity everywhere: the existing `event_id` from `unified.normalize`,
-which covers schema version, machine, kind and source ID. The sender, batch, hub, a resync
-and a rejoined computer all use it unchanged as `record_id`. Fields are removed **before**
-hashing: the sender reduces the observation, calls `unified.normalize` again, and sends the
-new `content_hash`. The hub repeats that step and refuses a mismatch. The original hash
-would neither match nor be safe to send, since it is a fingerprint of withheld fields.
+The sender verifies the local observation identity, then reduces the payload and
+normalizes it with the hub enrollment's random UUIDv4 computer ID. The resulting
+`event_id` and hash are the wire `record_id` and `content_hash`. The hub repeats
+normalization and verifies both. The hub identity is stable across retries, resync,
+and rejoining the same computer. It is independent of the local machine ID. An
+operator can assign a separate display label.
+
+Call UIDs use the collector prefix (`c:` or `x:`) and a lower-case UUID or
+`sha256:` followed by 64 lower-case hex digits. The sender hashes any other
+native call ID with SHA-256 before transmission. Job IDs use the same opaque form
+without a collector prefix. Dispatcher can hash other IDs before sending, and the
+work store applies the same transformation before persisting. Reviews use the
+same job ID transformation. Session UIDs remain `tool:session`.
 
 Two computers holding the same conversation produce two records but one call. The existing
 winner rule counts it once by agent and call ID.
@@ -381,7 +388,7 @@ at most 2 MiB and 500 items; work requests are at most 1 MiB and 500 records.
 
 **Batch.** The CONTRACT-006 v1 envelope with these limits:
 
-- `enrollment_id` is the hub's name for the computer, `installation_id` its `machine-id`,
+- `enrollment_id` is the hub's name for the computer, `installation_id` its assigned hub UUIDv4,
   and `destination_generation` a decimal string. All three must match the token.
 - `delivery_seq` starts at 1 in each generation and rises by one with no gap inside or
   between batches. `record_revision` is the local observation's sequence number.
@@ -424,7 +431,8 @@ step stores nothing. A batch is checked in this order:
 Work requests use steps 1 to 3 without the batch parts, then the work, review and
 scorecard rules above. They return only 400, 401, 403, 409 `conflict`, 411, 413 and 503.
 
-**Work record limits.** `job_id` matches `[A-Za-z0-9_.:-]{1,128}`, `agent`
+**Work record limits.** `job_id` is a string of 1–512 characters reduced by the
+record identity rule. `agent`
 `[a-z0-9_-]{1,64}`, and `model` follows the model-name rule in Fields and shapes. `revision` and
 `round` are whole numbers from 1. A job lists at most 64 different sessions, each passing
 its agent's shape. Unknown or missing fields are refused.

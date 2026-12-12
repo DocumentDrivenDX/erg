@@ -3,7 +3,7 @@ import unittest
 from erg import hub_fields, unified
 
 SESSION = "00000000-0000-4000-8000-000000000001"
-MACHINE = "fixture-machine"
+MACHINE = "00000000-0000-4000-8000-000000000011"
 
 
 def observation(event):
@@ -28,8 +28,8 @@ class HubFieldsTest(unittest.TestCase):
                 client="/invented/path",
             )
         )
-        record = hub_fields.reduce_observation(row)
-        self.assertEqual(record["record_id"], row["event_id"])
+        record = hub_fields.reduce_observation(row, MACHINE)
+        self.assertNotEqual(record["record_id"], row["event_id"])
         self.assertNotEqual(record["body"]["content_hash"], row["content_hash"])
         event = hub_fields.validate_record(record, MACHINE)
         self.assertEqual(
@@ -50,7 +50,7 @@ class HubFieldsTest(unittest.TestCase):
                 cwd="/invented/path",
             )
         )
-        record = hub_fields.reduce_observation(row)
+        record = hub_fields.reduce_observation(row, MACHINE)
         event = hub_fields.validate_record(record, MACHINE)
         self.assertEqual(event["parent_session"], "")
         self.assertNotIn("planted-title", str(record))
@@ -72,28 +72,29 @@ class HubFieldsTest(unittest.TestCase):
                     with self.assertRaisesRegex(
                         hub_fields.HubError, "unsupported_record"
                     ) as caught:
-                        hub_fields.reduce_observation(row)
+                        hub_fields.reduce_observation(row, MACHINE)
                     self.assertEqual(
                         caught.exception.reason, "tool" if tool == "copilot" else "session_id"
                     )
 
-    def test_uuid_fallback_and_session_scoped_call_uid_are_allowed(self):
+    def test_session_scoped_call_id_is_hashed_without_leaking_a_filename(self):
         row = observation(
             dict(
                 t="llm",
-                uid=f"x:{SESSION}:line:42",
+                uid=f"x:{SESSION}:invented-project.py",
                 ts=42,
                 tool="codex",
                 session=SESSION,
                 model="fixture/model",
             )
         )
-        event = hub_fields.validate_record(hub_fields.reduce_observation(row), MACHINE)
-        self.assertEqual(event["uid"], f"x:{SESSION}:line:42")
+        event = hub_fields.validate_record(hub_fields.reduce_observation(row, MACHINE), MACHINE)
+        self.assertRegex(event["uid"], r"^x:sha256:[0-9a-f]{64}$")
+        self.assertNotIn("invented-project", str(event))
 
     def test_receiver_rejects_extra_fields_and_hash_mismatch(self):
         row = observation(dict(t="llm", uid="x:resp_1", ts=42, tool="codex", session=SESSION))
-        record = hub_fields.reduce_observation(row)
+        record = hub_fields.reduce_observation(row, MACHINE)
         record["body"]["payload"]["project"] = "invented"
         with self.assertRaisesRegex(hub_fields.HubError, "unsupported_record"):
             hub_fields.validate_record(record, MACHINE)
@@ -105,4 +106,10 @@ class HubFieldsTest(unittest.TestCase):
     def test_receiver_rejects_other_machine(self):
         row = observation(dict(t="llm", uid="x:resp_1", ts=42, tool="codex", session=SESSION))
         with self.assertRaisesRegex(hub_fields.HubError, "forbidden"):
-            hub_fields.validate_record(hub_fields.reduce_observation(row), "other")
+            hub_fields.validate_record(hub_fields.reduce_observation(row, MACHINE), "other")
+
+    def test_remote_identity_is_random_uuid4(self):
+        first, second = hub_fields.new_machine_id(), hub_fields.new_machine_id()
+        self.assertNotEqual(first, second)
+        self.assertRegex(first, hub_fields.MACHINE_ID)
+        self.assertRegex(second, hub_fields.MACHINE_ID)

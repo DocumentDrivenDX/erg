@@ -1,7 +1,9 @@
 """Shared reduction and validation for the hub's usage-only profile."""
 
+import hashlib
 import json
 import re
+import uuid
 from functools import lru_cache
 from pathlib import Path
 
@@ -78,16 +80,28 @@ def session_id(tool, session):
     )
 
 
+OPAQUE_ID = UUID + r"|sha256:[0-9a-f]{64}"
+MACHINE_ID = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+
+
+def new_machine_id():
+    """Allocate the identity to persist for a hub enrollment."""
+    return str(uuid.uuid4())
+
+
+def opaque_id(value):
+    if matches(OPAQUE_ID, value):
+        return value
+    return "sha256:" + hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
+
+
 def _valid_uid(kind, tool, session, uid):
     if kind == "session":
         return uid == f"{tool}:{session}"
     if not isinstance(uid, str):
         return False
     head, _, tail = uid.partition(":")
-    return head == CALL_PREFIX[tool] and (
-        matches(r"[A-Za-z0-9_-]{1,128}", tail)
-        or matches(re.escape(session) + r":[A-Za-z0-9_.:-]{1,64}", tail)
-    )
+    return head == CALL_PREFIX[tool] and matches(OPAQUE_ID, tail)
 
 
 def _valid_value(key, value):
@@ -125,9 +139,11 @@ def _check_fields(kind, payload):
         raise HubError(422, "unsupported_record", "field_value")
 
 
-def reduce_observation(row):
+def reduce_observation(row, machine):
     """Reduce a local observations row into a wire record, or raise a safe skip reason."""
-    machine, kind = row["machine"], row["kind"]
+    if not matches(MACHINE_ID, machine):
+        raise HubError(400, "bad_request")
+    kind = row["kind"]
     if kind not in FIELDS:
         raise HubError(422, "unsupported_record", "record_kind")
     payload = {
@@ -137,12 +153,19 @@ def reduce_observation(row):
         payload.get("tool"), payload["parent_session"]
     ):
         payload["parent_session"] = ""
+    uid = payload.get("uid")
+    if not isinstance(uid, str) or not uid:
+        raise HubError(422, "unsupported_record", "uid")
+    if unified.normalize(row["machine"], dict(payload, t=kind))[0] != row["event_id"]:
+        raise HubError(400, "bad_request")
     if kind == "llm":
+        prefix = CALL_PREFIX.get(payload.get("tool"))
+        if prefix:
+            head, _, tail = uid.partition(":")
+            payload["uid"] = prefix + ":" + opaque_id(tail if head == prefix else uid)
         payload["model"] = reduce_model(payload.get("model"))
     _check_fields(kind, payload)
     record_id, _, _, ts, _, content_hash = unified.normalize(machine, dict(payload, t=kind))
-    if record_id != row["event_id"]:
-        raise HubError(400, "bad_request")
     return dict(
         record_id=record_id,
         record_revision=row["seq"],
@@ -177,7 +200,7 @@ def validate_record(record, machine):
         raise HubError(422, "unsupported_record")
     kind, payload = body["kind"], body["payload"]
     _check_fields(kind, payload)
-    if body["machine"] != machine:
+    if not matches(MACHINE_ID, machine) or body["machine"] != machine:
         raise HubError(403, "forbidden")
     event = dict(payload, t=kind)
     identity, _, _, ts, _, content_hash = unified.normalize(machine, event)

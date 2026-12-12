@@ -90,7 +90,10 @@ def _decode_batch(raw, digest, enrollment, machine, generation):
     except delivery_protocol.ProtocolError as error:
         code = "upgrade_required" if str(error) == "unsupported protocol version" else "bad_request"
         raise HubError(400, code) from None
-    if (value["enrollment_id"], value["installation_id"]) != (enrollment, machine):
+    if not hub_fields.matches(hub_fields.MACHINE_ID, machine) or (
+        value["enrollment_id"],
+        value["installation_id"],
+    ) != (enrollment, machine):
         raise HubError(403, "forbidden")
     supplied = value["destination_generation"]
     if not re.fullmatch(r"[0-9]+", supplied) or supplied != str(generation):
@@ -224,10 +227,12 @@ def _work_sessions(sessions):
 def _work_record(record):
     if (
         not isinstance(record, dict)
-        or not hub_fields.matches(r"[A-Za-z0-9_.:-]{1,128}", record.get("job_id"))
+        or not isinstance(record.get("job_id"), str)
+        or not 1 <= len(record["job_id"]) <= 512
         or not hub_fields.whole(record.get("revision"), 1)
     ):
         raise HubError(400, "bad_request")
+    record = dict(record, job_id=hub_fields.opaque_id(record["job_id"]))
     if record.get("type") == "review":
         if (
             record.keys() != REVIEW_FIELDS
