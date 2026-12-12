@@ -136,6 +136,9 @@ class CrashConnection(sqlite3.Connection):
 
 
 def setup_hub(test):
+    disk = patch.object(hub_store.shutil, "disk_usage")
+    disk.start().return_value.free = hub_store.MIN_FREE_BYTES
+    test.addCleanup(disk.stop)
     scratch = tempfile.TemporaryDirectory()
     test.addCleanup(scratch.cleanup)
     test.path = Path(scratch.name) / "hub.db"
@@ -218,6 +221,7 @@ class HubStoreTest(unittest.TestCase):
             sys.executable,
             "-c",
             "import sqlite3, sys; from test_hub_store import accept, CrashConnection; "
+            "from erg import hub_store; hub_store.MIN_FREE_BYTES = 0; "
             "db = sqlite3.connect(sys.argv[1], factory=CrashConnection); "
             "db.stop_after_commit = sys.argv[2] == 'True'; "
             "accept(db, bytes.fromhex(sys.argv[3]))",
@@ -275,13 +279,17 @@ class HubStoreTest(unittest.TestCase):
         )
 
     def test_replay_usage_batch(self):
+        hub_store.accept_work(self.db, [job()])
         raw = batch([call()])
         receipt = accept(self.db, raw)
+        baseline = hub_scorecard.scorecard(self.db, TS, TS + 1)
+        self.assertEqual(baseline["rows"][0]["out"], 10)
         self.assertEqual(accept(self.db, raw), receipt)
         other = batch([call(out=40)], batch_id=receipt["batch_id"])
         with self.assertRaisesRegex(hub_fields.HubError, "conflict"):
             accept(self.db, other)
         self.assert_counts(self.db, 1)
+        self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), baseline)
 
     def test_replay_jobs_and_reviews(self):
         latest = [review(3, verdict="pass"), job(revision=3)]
@@ -303,13 +311,14 @@ class HubStoreTest(unittest.TestCase):
 
     def test_one_record_identity(self):
         accept(self.db, batch([call()]))
-        accept(self.db, batch([call()], generation=2), generation=2)
-        self.assertEqual(self.db.execute("SELECT count(*) FROM observations").fetchone()[0], 1)
+        accept(self.db, batch([call(out=21)], generation=2), generation=2)
+        (observation,) = self.db.execute("SELECT payload FROM observations").fetchall()
+        self.assertEqual(json.loads(observation[0])["out"], 21)
         accept(self.db, batch([call()], machine="B"), machine="B")
         self.assertEqual(self.db.execute("SELECT count(*) FROM observations").fetchone()[0], 2)
         hub_store.accept_work(self.db, [job()])
         (row,) = hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"]
-        self.assertEqual((row["calls"], row["out"]), (1, 10))
+        self.assertEqual((row["calls"], row["out"]), (1, 21))
 
     def test_older_generation_never_wins(self):
         accept(self.db, batch([call()], generation=2, revision=9), generation=2)
@@ -376,3 +385,64 @@ class HubStoreTest(unittest.TestCase):
                 self.db.execute("INSERT INTO hub_jobs VALUES('fixture',1,'{}')")
                 self.assertEqual(pool.submit(read).result(timeout=3), 0)
         self.assertEqual(self.db.execute("SELECT count(*) FROM hub_jobs").fetchone()[0], 1)
+
+    def test_usage_disk_guard_and_exact_retry(self):
+        raw = batch([call()])
+        with patch.object(hub_store.shutil, "disk_usage") as usage:
+            usage.return_value.free = hub_store.MIN_FREE_BYTES - 1
+            with self.assertRaisesRegex(hub_fields.HubError, "unavailable"):
+                accept(self.db, raw)
+            self.assert_counts(self.db, 0)
+            usage.return_value.free += 1
+            receipt = accept(self.db, raw)
+            usage.return_value.free = 0
+            self.assertEqual(accept(self.db, raw), receipt)
+        self.assert_counts(self.db, 1)
+
+    def test_delivery_rejects_gaps_repeated_positions_and_wrong_computer(self):
+        first = batch([call()])
+        with self.assertRaisesRegex(hub_fields.HubError, "forbidden"):
+            accept(self.db, first, machine="B")
+        with self.assertRaisesRegex(hub_fields.HubError, "resync_required"):
+            accept(self.db, batch([call()], first=2))
+        self.assert_counts(self.db, 0)
+        accept(self.db, first)
+        with self.assertRaisesRegex(hub_fields.HubError, "resync_required"):
+            accept(self.db, batch([call(out=99)]))
+        self.assert_counts(self.db, 1)
+
+    def test_same_usage_revision_with_different_content_is_atomic_conflict(self):
+        accept(self.db, batch([call()], revision=2))
+        raw = batch([call("x:another"), call(out=99)], first=2, revision=1)
+        with self.assertRaisesRegex(hub_fields.HubError, "conflict"):
+            accept(self.db, raw)
+        self.assert_counts(self.db, 1)
+        self.assertEqual(self.db.execute("SELECT out FROM llm").fetchone()[0], 10)
+
+    def test_same_record_twice_in_one_batch_projects_only_newest_revision(self):
+        accept(self.db, batch([call(out=100), call(out=3)]))
+        self.assert_counts(self.db, 1)
+        self.assertEqual(
+            self.db.execute("SELECT delivered_through FROM hub_positions").fetchone()[0], 2
+        )
+        self.assertEqual(self.db.execute("SELECT out FROM llm").fetchone()[0], 3)
+
+    def test_job_fixed_fields_reject_a_higher_revision(self):
+        hub_store.accept_work(self.db, [job()])
+        for changes in (dict(agent="claude"), dict(model="gpt-5.5"), dict(started_at=TS + 1)):
+            with self.subTest(changes=changes), self.assertRaisesRegex(
+                hub_fields.HubError, "conflict"
+            ):
+                hub_store.accept_work(self.db, [job(revision=2, **changes)])
+        self.assertEqual(self.db.execute("SELECT revision FROM hub_jobs").fetchone()[0], 1)
+
+    def test_hub_connection_sets_full_synchronous(self):
+        def weak_connection(*args, **kwargs):
+            db = store_connect(*args, **kwargs)
+            db.execute("PRAGMA synchronous=OFF")
+            return db
+
+        store_connect = store.connect
+        with patch.object(store, "connect", side_effect=weak_connection):
+            with closing(hub_store.connect(self.path, initialize=False)) as db:
+                self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0], 2)

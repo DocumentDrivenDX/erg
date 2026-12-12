@@ -223,3 +223,46 @@ class HubScorecardTest(unittest.TestCase):
                 0,
             )
             self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), before)
+
+    def test_scorecard_uses_one_snapshot_while_usage_is_committed(self):
+        from contextlib import closing
+
+        from erg import rates
+
+        hub_store.accept_work(self.db, [job()])
+        original_load = rates.load
+
+        def commit_usage(db):
+            with closing(hub_store.connect(self.path, initialize=False)) as writer:
+                accept(writer, batch([call()]))
+            return original_load(db)
+
+        with patch.object(rates, "load", side_effect=commit_usage):
+            result = hub_scorecard.scorecard(self.db, TS, TS + 1)
+        self.assertEqual(result["rows"][0]["calls"], 0)
+        self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"][0]["calls"], 1)
+
+    def test_grandchild_inherits_nearest_listed_session(self):
+        child = "00000000-0000-4000-8000-000000000002"
+        grandchild = "00000000-0000-4000-8000-000000000003"
+        sessions = [
+            dict(
+                t="session",
+                uid=f"codex:{session}",
+                ts=TS,
+                tool="codex",
+                session=session,
+                parent_session=parent,
+            )
+            for session, parent in ((child, SESSION), (grandchild, child))
+        ]
+        accept(self.db, batch([*sessions, dict(call(), session=grandchild)]))
+        hub_store.accept_work(self.db, [job()])
+        before = hub_scorecard.scorecard(self.db, TS, TS + 1)
+        self.assertEqual((before["rows"][0]["calls"], before["rows"][0]["out"]), (1, 10))
+        hub_store.accept_work(
+            self.db, [job("child", model="gpt-5.5", sessions=[dict(tool="codex", session=child)])]
+        )
+        after = hub_scorecard.scorecard(self.db, TS, TS + 1)
+        rows = {row["model"]: row for row in after["rows"]}
+        self.assertEqual((rows["other"]["calls"], rows["gpt-5.5"]["out"]), (0, 10))
