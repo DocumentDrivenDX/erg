@@ -40,15 +40,19 @@ land on the ``summary_*`` session columns.
 
 erg's ``summary_in`` holds fresh (uncached) input only. Sources that report
 cached-inclusive input (the openaicompat providers and the codex and grok
-harnesses) get ``input - cache_read``; an absent ``cache_read`` means zero
-because fizeau's ``TokenUsage`` omits zero counters when marshalling, so
-those logs keep their reported input. Sources that report uncached input
-only (anthropic, the claude and claude-tui and opencode harnesses) keep
-``input`` as reported. When nothing recorded settles the question and
-cached tokens are above zero, ``summary_in`` stays ``None`` rather than
-guessing; no path may produce a negative count. ``usage_status`` follows
-``collect``: ``summary_only`` once any counter was stored, otherwise
-``unknown`` (a missing ``session.end`` or tokens block).
+harnesses) get ``input - cache_read - cache_write``, as erg's grok and codex
+readers do; an absent counter means zero because fizeau's ``TokenUsage``
+omits zero counters when marshalling, so logs without cached tokens keep
+their reported input. Sources that report uncached input only (anthropic,
+the claude and claude-tui and opencode harnesses) keep ``input`` as
+reported. A resolved harness name outranks provider names -- a harness owns
+how its usage was parsed, so an uncached-only harness routed through a
+cached-inclusive provider must not be subtracted twice -- with
+``requested_harness`` kept as the last fallback. When nothing recorded
+settles the question and any cached counter is above zero, ``summary_in``
+stays ``None`` rather than guessing; no path may produce a negative count.
+``usage_status`` follows ``collect``: ``summary_only`` once any counter was
+stored, otherwise ``unknown`` (a missing ``session.end`` or tokens block).
 
 ``session.end``'s ``total`` is fizeau's own grand total under each source's
 accounting -- for cached-inclusive providers the cached tokens sit inside
@@ -196,12 +200,19 @@ def _cached_in_input(start: Dict[str, Any], end: Dict[str, Any]) -> Optional[boo
     """Whether the recorded source counts cached tokens inside its input.
 
     True for a known cached-inclusive provider or harness, False for a known
-    uncached-only one, None when nothing recorded settles it. Provider names
-    are consulted before harness names (``session.end``'s ``selected_provider``
-    first, then the start payload), and within each group the first name
-    appearing in either set decides.
+    uncached-only one, None when nothing recorded settles it. Resolved
+    harness names are consulted before provider names (a harness decides how
+    its usage was parsed), then ``session.end``'s ``selected_provider`` and
+    the start payload's provider fields, with ``requested_harness`` kept as
+    the final fallback; within each group the first name appearing in either
+    set decides.
     """
     groups = (
+        (
+            UNCACHED_INPUT_HARNESSES,
+            CACHED_INPUT_HARNESSES,
+            (end.get("resolved_harness"), start.get("resolved_harness")),
+        ),
         (
             UNCACHED_INPUT_PROVIDERS,
             CACHED_INPUT_PROVIDERS,
@@ -210,12 +221,7 @@ def _cached_in_input(start: Dict[str, Any], end: Dict[str, Any]) -> Optional[boo
         (
             UNCACHED_INPUT_HARNESSES,
             CACHED_INPUT_HARNESSES,
-            (
-                end.get("resolved_harness"),
-                start.get("resolved_harness"),
-                end.get("requested_harness"),
-                start.get("requested_harness"),
-            ),
+            (end.get("requested_harness"), start.get("requested_harness")),
         ),
     )
     for uncached, cached_set, names in groups:
@@ -235,19 +241,21 @@ def _fresh_input(counts: Dict[str, Optional[int]], cached: Optional[bool]) -> Op
     """Fresh (uncached) input tokens for erg's summary_in, never negative.
 
     Cached-inclusive sources fold cached tokens into input, so their fresh
-    input is ``input - cache_read``; an absent cache_read means zero. Sources
-    that report uncached input keep it as reported. An unknown source with
-    cached tokens above zero cannot be resolved, so summary_in stays None
-    instead of guessing.
+    input is ``input - cache_read - cache_write`` (as erg/session_sources.py
+    computes for grok and collect.py for codex); absent counters mean zero.
+    Sources that report uncached input keep it as reported. An unknown source
+    with any cached counter above zero cannot be resolved, so summary_in
+    stays None instead of guessing.
     """
     reported = counts["summary_in"]
     cache_read = counts["summary_cache_read"] or 0
+    cache_write = counts["summary_cache_write"] or 0
     if cached is True:
         if reported is None:
             return None
-        fresh = reported - cache_read
+        fresh = reported - cache_read - cache_write
         return fresh if fresh >= 0 else None
-    if cached is None and cache_read > 0:
+    if cached is None and (cache_read > 0 or cache_write > 0):
         return None
     return reported
 

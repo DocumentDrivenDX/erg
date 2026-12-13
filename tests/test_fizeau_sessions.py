@@ -137,6 +137,8 @@ def end_event(tokens=None):
         "tokens": tokens
         if tokens is not None
         else {
+            # Cached-inclusive accounting: fresh input 78 plus 30 cache-read
+            # plus 12 cache-write plus 45 output reconciles with total 165.
             "input": 120,
             "output": 45,
             "cache_read": 30,
@@ -151,13 +153,22 @@ def end_event(tokens=None):
     return event(6, "session.end", data, END_TS)
 
 
-def minimal_log(provider=None, harness=None, end_provider=None, tokens=None, sid=SESSION_ID):
+def minimal_log(
+    provider=None,
+    harness=None,
+    requested_harness=None,
+    end_provider=None,
+    tokens=None,
+    sid=SESSION_ID,
+):
     """A start/end-only log carrying just the fields under test."""
     start_data = {"work_dir": WORK_DIR}
     if provider is not None:
         start_data["provider"] = provider
     if harness is not None:
         start_data["resolved_harness"] = harness
+    if requested_harness is not None:
+        start_data["requested_harness"] = requested_harness
     end_data = {"status": "success"}
     if end_provider is not None:
         end_data["selected_provider"] = end_provider
@@ -205,11 +216,20 @@ class FizeauSessions(unittest.TestCase):
         self.assertEqual(row["provenance"], "reconstructed")
         self.assertEqual(row["parent_session"], PARENT_ID)
         self.assertEqual(row["provider"], "openai")
-        # Reported input 120 includes 30 cached tokens for this inclusive provider.
-        self.assertEqual(row["summary_in"], 90)
+        # Reported input 120 carries this inclusive provider's 30 cached reads
+        # and 12 cache writes inside it; both come out of fresh input.
+        self.assertEqual(row["summary_in"], 78)
         self.assertEqual(row["summary_out"], 45)
         self.assertEqual(row["summary_cache_read"], 30)
         self.assertEqual(row["summary_cache_write"], 12)
+        # Fresh input plus both cache counters plus output equals the reported total.
+        self.assertEqual(
+            row["summary_in"]
+            + row["summary_out"]
+            + row["summary_cache_read"]
+            + row["summary_cache_write"],
+            165,
+        )
 
     def test_private_text_never_reaches_any_stored_field(self):
         row = self.row(fixture_events())
@@ -235,7 +255,7 @@ class FizeauSessions(unittest.TestCase):
 
     def test_missing_token_counts_stay_null_not_zero(self):
         row = self.row(fixture_events(tokens={"input": 7}))
-        # Absent cache_read means zero counters, so nothing is subtracted.
+        # Absent cache counters mean zero, so nothing is subtracted.
         self.assertEqual(row["summary_in"], 7)
         self.assertIsNone(row["summary_out"])
         self.assertIsNone(row["summary_cache_read"])
@@ -312,11 +332,14 @@ class FizeauSessions(unittest.TestCase):
             with self.subTest(provider=name):
                 row = self.row(
                     minimal_log(
-                        provider=name, tokens={"input": 200, "output": 30, "cache_read": 50}
+                        provider=name,
+                        tokens={"input": 200, "output": 30, "cache_read": 50, "cache_write": 20},
                     )
                 )
-                self.assertEqual(row["summary_in"], 150)
+                self.assertEqual(row["summary_in"], 130)
                 self.assertEqual(row["summary_out"], 30)
+                self.assertEqual(row["summary_cache_read"], 50)
+                self.assertEqual(row["summary_cache_write"], 20)
                 self.assertEqual(row["summary_cache_read"], 50)
 
     def test_exclusive_provider_keeps_reported_input(self):
@@ -333,9 +356,12 @@ class FizeauSessions(unittest.TestCase):
         for name in sorted(fizeau_sessions.CACHED_INPUT_HARNESSES):
             with self.subTest(harness=name):
                 row = self.row(
-                    minimal_log(harness=name, tokens={"input": 200, "output": 30, "cache_read": 50})
+                    minimal_log(
+                        harness=name,
+                        tokens={"input": 200, "output": 30, "cache_read": 50, "cache_write": 20},
+                    )
                 )
-                self.assertEqual(row["summary_in"], 150)
+                self.assertEqual(row["summary_in"], 130)
 
     def test_exclusive_harnesses_keep_reported_input(self):
         for name in sorted(fizeau_sessions.UNCACHED_INPUT_HARNESSES):
@@ -345,20 +371,52 @@ class FizeauSessions(unittest.TestCase):
                 )
                 self.assertEqual(row["summary_in"], 200)
 
-    def test_unknown_provider_falls_back_to_recorded_harness(self):
+    def test_resolved_harness_outranks_unknown_provider(self):
         row = self.row(
             minimal_log(
                 provider="mystery-llm",
                 harness="grok",
+                tokens={"input": 200, "output": 30, "cache_read": 50, "cache_write": 20},
+            )
+        )
+        self.assertEqual(row["summary_in"], 130)
+
+    def test_requested_harness_is_the_final_fallback(self):
+        row = self.row(
+            minimal_log(
+                provider="mystery-llm",
+                requested_harness="codex",
                 tokens={"input": 200, "output": 30, "cache_read": 50},
             )
         )
         self.assertEqual(row["summary_in"], 150)
 
+    def test_resolved_harness_beats_openai_compatible_provider(self):
+        # opencode counts input without cached tokens; routing through an
+        # openai-compatible provider must not subtract them a second time.
+        row = self.row(
+            minimal_log(
+                provider="openai",
+                harness="opencode",
+                tokens={"input": 200, "output": 30, "cache_read": 50, "cache_write": 20},
+            )
+        )
+        self.assertEqual(row["summary_in"], 200)
+
     def test_unknown_provider_with_cached_tokens_leaves_summary_in_null(self):
         row = self.row(
             minimal_log(
                 provider="mystery-llm", tokens={"input": 200, "output": 30, "cache_read": 50}
+            )
+        )
+        self.assertIsNone(row["summary_in"])
+        self.assertEqual(row["summary_out"], 30)
+        self.assertEqual(row["usage_status"], "summary_only")
+
+    def test_unknown_provider_with_cache_writes_alone_leaves_summary_in_null(self):
+        row = self.row(
+            minimal_log(
+                provider="mystery-llm", tokens={"input": 200, "output": 30, "cache_write": 20}
             )
         )
         self.assertIsNone(row["summary_in"])
@@ -379,6 +437,13 @@ class FizeauSessions(unittest.TestCase):
             minimal_log(provider="openai", tokens={"input": 40, "output": 30, "cache_read": 50})
         )
         self.assertIsNone(row["summary_in"])
+        writes = self.row(
+            minimal_log(
+                provider="openai",
+                tokens={"input": 60, "output": 30, "cache_read": 40, "cache_write": 30},
+            )
+        )
+        self.assertIsNone(writes["summary_in"])
 
     def test_end_selected_provider_wins_over_start_provider(self):
         # The end event flips an inclusive start to uncached-only semantics.
