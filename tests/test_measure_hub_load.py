@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import closing, redirect_stderr
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from erg import hub_prices, hub_store
@@ -303,6 +303,123 @@ class DailyClosingGateStep(unittest.TestCase):
                         profile.calls + stats["old"] + 1,
                     )
                 self.assertEqual(harness.expired_count(directory / "hub.db", cutoff), expired)
+
+
+class FakeClosing:
+    """A stand-in for the server whose daily closing answers on demand."""
+
+    def __init__(self, outcome=None, error=None):
+        self.outcome = outcome
+        self.error = error
+
+    def run_daily_closing(self):
+        if self.error is not None:
+            raise self.error
+        return self.outcome
+
+
+class ClosingPassReport(unittest.TestCase):
+    def report(self, closing, load_over=None):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            hub_store.initialize(directory / "hub.db")
+            captured = io.StringIO()
+            with redirect_stderr(captured), redirect_stdout(io.StringIO()):
+                harness.closing_pass(closing, directory, load_over or threading.Event())
+            return json.loads((directory / "closing.json").read_text()), captured.getvalue()
+
+    def test_a_during_load_pass_reports_its_deletion_count(self):
+        report, log = self.report(FakeClosing({"ran": True, "closed": 7, "skip_reason": None}))
+        self.assertEqual(
+            report,
+            dict(ran=True, closed=7, skip_reason=None, ok=True, deleted=0, overrun=False),
+        )
+        self.assertIn("daily closing:", log)
+
+    def test_a_late_pass_is_recorded_as_an_overrun(self):
+        load_over = threading.Event()
+        load_over.set()
+        report, _ = self.report(
+            FakeClosing({"ran": True, "closed": 7, "skip_reason": None}), load_over
+        )
+        self.assertTrue(report["overrun"])
+
+    def test_an_interrupted_outcome_travels_to_the_gate(self):
+        report, _ = self.report(FakeClosing({"ran": False, "closed": 0, "skip_reason": "stopped"}))
+        self.assertEqual(report["skip_reason"], "stopped")
+        self.assertIsNotNone(harness.gate_stop(report, None))
+
+    def test_a_failed_closing_keeps_its_message_and_traceback(self):
+        report, log = self.report(FakeClosing(error=OSError("boom")))
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["error"], "OSError")
+        self.assertEqual(report["message"], "boom")
+        self.assertIn("Traceback (most recent call last)", report["traceback"])
+        self.assertIn("daily closing failed", log)
+
+
+class GateVerdict(unittest.TestCase):
+    def held(self):
+        return dict(ran=True, closed=9, skip_reason=None, ok=True, deleted=harness.GATE_MIN_DELETED)
+
+    def test_an_interrupted_closing_fails_even_with_enough_deleted(self):
+        stopped = dict(self.held(), ran=False, skip_reason="stopped")
+        self.assertIn("interrupted", harness.gate_stop(stopped, {"ok": True}))
+        partial = dict(stopped, deleted=harness.GATE_MIN_DELETED - 1)
+        self.assertIn("interrupted", harness.gate_stop(partial, None))
+
+    def test_a_closing_or_backup_outliving_the_load_fails(self):
+        self.assertIsNone(harness.gate_stop(self.held(), {"ok": True, "overrun": False}))
+        late = dict(self.held(), overrun=True)
+        self.assertIn("after the load ended", harness.gate_stop(late, None))
+        self.assertIn(
+            "backup finished", harness.gate_stop(self.held(), {"ok": True, "overrun": True})
+        )
+
+    def test_too_few_deleted_still_fails(self):
+        short = dict(self.held(), deleted=harness.GATE_MIN_DELETED - 1)
+        self.assertIn("fewer than", harness.gate_stop(short, None))
+        self.assertIn("fewer than", harness.gate_stop(None, {"ok": True}))
+
+
+class SeriesExitStatus(unittest.TestCase):
+    def series(self, scratch, stop):
+        saved = (harness.free_space, harness.subprocess.run, harness.run)
+        harness.free_space = lambda directory: 80_000_000_000
+
+        def fake_seed(command, stdout=None, text=False, **kwargs):
+            Path(command[-1], "hub.db").write_bytes(b"seed stand-in")
+            return subprocess.CompletedProcess(command, 0, stdout="")
+
+        harness.subprocess.run = fake_seed
+        harness.run = lambda directory, profile, template, gate: dict(
+            stop=stop, acknowledged=0, work_accepted=0
+        )
+        try:
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                harness.run_series(scratch, [harness.Workload(seconds=1)], "adr")
+        finally:
+            harness.free_space, harness.subprocess.run, harness.run = saved
+
+    def test_any_failed_check_ends_the_series_non_zero(self):
+        with tempfile.TemporaryDirectory() as temp:
+            scratch = Path(temp)
+            failures = (
+                f"daily closing deleted 12,000 calls, fewer than {harness.GATE_MIN_DELETED:,}",
+                "daily closing was interrupted before the load ended",
+                "backup finished after the load ended",
+                "resource monitor failed: probe boom",
+                "hub exited",
+            )
+            for stop in failures:
+                with self.subTest(stop=stop):
+                    with self.assertRaises(SystemExit) as caught:
+                        self.series(scratch, stop)
+                    self.assertEqual(caught.exception.code, 1)
+
+    def test_a_clean_series_exits_zero(self):
+        with tempfile.TemporaryDirectory() as temp:
+            self.series(Path(temp), None)
 
 
 if __name__ == "__main__":

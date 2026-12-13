@@ -59,8 +59,9 @@ OLD_SESSIONS = 40
 OLD_SESSION_BASE = 500_000_000
 OLD_CALL_BASE = 900_000_000_000
 # Seconds an unfinished backup or closing pass may outlive the request to end serving.
-# A full-ledger closing scan keeps racing host writeback throttling for minutes, so the
-# grace must cover it or the report dies with a killed server instead of reaching disk.
+# ADR-004 wants both passes inside the measured load; the grace exists only so a late
+# result and error still reach disk. Anything finishing after serving stops is recorded
+# as an overrun and fails the gate instead of passing on its deletion count alone.
 BACKUP_GRACE = 240
 CLOSING_GRACE = 600
 SHUTDOWN_WAIT = BACKUP_GRACE + CLOSING_GRACE + 60
@@ -424,7 +425,14 @@ def fixture(directory, profile):
     return settings
 
 
-def backup(directory, finished, stop, scratch, shared):
+def backup(directory, finished, stop, scratch, shared, serving=None):
+    def finish(report):
+        # A copy completing after serving stopped overran the load; the flag travels
+        # with every report so the gate can tell a during-load pass from a late one.
+        if serving is not None:
+            report["overrun"] = serving.is_set()
+        finished.write_text(json.dumps(report))
+
     try:
         with closing(store.open_readonly(str(directory / "hub.db"))) as source, closing(
             sqlite3.connect(directory / "backup.db")
@@ -454,13 +462,9 @@ def backup(directory, finished, stop, scratch, shared):
 
             source.backup(target, pages=256, progress=progress, sleep=0.01)
             ok = target.execute("PRAGMA quick_check").fetchall() == [("ok",)]
-        finished.write_text(json.dumps({"ok": ok}))
+        finish({"ok": ok})
     except DiskStop as error:
-        finished.write_text(
-            json.dumps(
-                {"ok": False, "error": "disk safety stop", "disk": error.used, "free": error.free}
-            )
-        )
+        finish({"ok": False, "error": "disk safety stop", "disk": error.used, "free": error.free})
         stop.set()
     except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
         report = dict(
@@ -469,7 +473,7 @@ def backup(directory, finished, stop, scratch, shared):
             message=str(error),
             traceback=traceback.format_exc(),
         )
-        finished.write_text(json.dumps(report))
+        finish(report)
         print(
             f"backup failed: {report['error']}: {report['message']}\n{report['traceback']}",
             file=sys.stderr,
@@ -496,6 +500,57 @@ def finish_backups(timer, stop, grace):
     timer.join()
 
 
+def closing_pass(http, directory, load_over):
+    """One ADR-004 daily closing during the load, reported with its deletion count."""
+    try:
+        # Live senders keep inserting while the closing scans, so a whole-table
+        # difference would subtract their arrivals from the deletion count.
+        cutoff = int(time.time()) - hub_store.RETENTION_SECONDS
+        before = expired_count(directory / "hub.db", cutoff)
+        outcome = http.run_daily_closing()
+        report = dict(
+            outcome,
+            ok=True,
+            deleted=before - expired_count(directory / "hub.db", cutoff),
+            overrun=load_over.is_set(),
+        )
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+        report = {
+            "ok": False,
+            "error": type(error).__name__,
+            "message": str(error),
+            "traceback": traceback.format_exc(),
+            "overrun": load_over.is_set(),
+        }
+        print(
+            f"daily closing failed: {report['error']}: {report['message']}\n{report['traceback']}",
+            file=sys.stderr,
+            flush=True,
+        )
+    (directory / "closing.json").write_text(json.dumps(report))
+    print(f"daily closing: {json.dumps(report)}", file=sys.stderr, flush=True)
+
+
+def gate_stop(closing, backup):
+    """Why the ADR-004 gate fails, or None when every check holds.
+
+    The closing must run inside the measured load: an interrupted pass or one that
+    overruns the window fails the gate even when it deleted enough calls, and so does
+    a backup finishing after the load stopped.
+    """
+    closing = closing or {}
+    if closing.get("skip_reason") == "stopped":
+        return "daily closing was interrupted before the load ended"
+    if closing.get("overrun"):
+        return "daily closing finished after the load ended"
+    deleted = closing.get("deleted", 0)
+    if deleted < GATE_MIN_DELETED:
+        return f"daily closing deleted {deleted:,} calls, fewer than {GATE_MIN_DELETED:,}"
+    if (backup or {}).get("overrun"):
+        return "backup finished after the load ended"
+    return None
+
+
 def serve(directory, seconds, shared, with_backup):
     scratch = directory.parent if shared else directory
     settings = json.loads((directory / "fixture.json").read_text())
@@ -513,45 +568,24 @@ def serve(directory, seconds, shared, with_backup):
         def stop_server(*_):
             # Ending serving must not cut short an in-flight backup or closing pass;
             # the finally block lets them finish and interrupts only after a grace.
+            # A pass finishing here overran the load and is recorded as such.
             threading.Thread(target=http.shutdown).start()
 
-        def closing_pass():
-            """One ADR-004 daily closing during the load, reported with its deletion count."""
-            try:
-                # Live senders keep inserting while the closing scans, so a whole-table
-                # difference would subtract their arrivals from the deletion count.
-                cutoff = int(time.time()) - hub_store.RETENTION_SECONDS
-                before = expired_count(directory / "hub.db", cutoff)
-                outcome = http.run_daily_closing()
-                report = dict(
-                    outcome,
-                    ok=True,
-                    deleted=before - expired_count(directory / "hub.db", cutoff),
-                )
-            except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
-                report = {
-                    "ok": False,
-                    "error": type(error).__name__,
-                    "message": str(error),
-                    "traceback": traceback.format_exc(),
-                }
-                print(
-                    f"daily closing failed: {report['error']}: {report['message']}\n{report['traceback']}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            (directory / "closing.json").write_text(json.dumps(report))
-            print(f"daily closing: {json.dumps(report)}", file=sys.stderr, flush=True)
-
         signal.signal(signal.SIGTERM, stop_server)
+        # Set the moment serving ends: passes still running then overran the load.
+        load_over = threading.Event()
         start_backup = threading.Timer(
-            seconds / 2, backup, args=(directory, directory / "backup.json", stop, scratch, shared)
+            seconds / 2,
+            backup,
+            args=(directory, directory / "backup.json", stop, scratch, shared, load_over),
         )
         if with_backup:
             start_backup.start()
         # Start the closing well before halfway so a slow scan still finishes inside the
         # measured window, leaving the backup's own half-window uncontended by both.
-        start_closing = threading.Timer(seconds * 0.35, closing_pass)
+        start_closing = threading.Timer(
+            seconds * 0.35, closing_pass, args=(http, directory, load_over)
+        )
         start_closing.start()
         (directory / "ready.json").write_text(
             json.dumps({"port": http.server_port, "pid": os.getpid()})
@@ -559,6 +593,7 @@ def serve(directory, seconds, shared, with_backup):
         try:
             http.serve_forever(poll_interval=0.05)
         finally:
+            load_over.set()
             start_closing.cancel()
             start_closing.join(timeout=CLOSING_GRACE)
             finish_backups(start_backup, stop, BACKUP_GRACE)
@@ -986,16 +1021,14 @@ def run(scratch, profile, template, gate):
         result["closing"] = (
             json.loads(closing_status.read_text()) if closing_status.exists() else None
         )
+        backup_status = directory / "backup.json"
+        result["backup"] = json.loads(backup_status.read_text()) if backup_status.exists() else None
+        if gate and result["stop"] is None:
+            result["stop"] = gate_stop(result["closing"], result["backup"])
         deleted = (result["closing"] or {}).get("deleted", 0)
-        if gate and result["stop"] is None and deleted < GATE_MIN_DELETED:
-            result["stop"] = (
-                f"daily closing deleted {deleted:,} calls, fewer than {GATE_MIN_DELETED:,}"
-            )
         result["totals"] = totals(
             directory, profile, result["acknowledged"], result["work_accepted"], deleted
         )
-        backup_status = directory / "backup.json"
-        result["backup"] = json.loads(backup_status.read_text()) if backup_status.exists() else None
         backup_db = directory / "backup.db"
         if backup_db.exists():
             result["backup_bytes"] = backup_db.stat().st_size
@@ -1047,7 +1080,9 @@ def run_series(scratch, profiles, mode):
                 json.dumps(dict(run=index + 1, mode=mode, rate=profile.rate, **result)),
                 flush=True,
             )
-            if result["stop"] in ("disk safety stop", "resource monitor failed"):
+            # Any failed check ends the series non-zero: a gate shortfall, an
+            # interrupted or overrunning pass, a disk stop, or a dead hub.
+            if result["stop"]:
                 raise SystemExit(1)
 
 
