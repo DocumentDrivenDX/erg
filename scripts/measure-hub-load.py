@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 from collections import Counter
 from contextlib import closing
@@ -50,6 +51,17 @@ MEMORY_LIMIT = 512_000_000
 SEED_TIME_LIMIT = 45 * 60
 # Consecutive failed resource probes tolerated before the monitor gives up.
 PROBE_RETRIES = 3
+# ADR-004's gate needs one daily closing that deletes at least this many calls.
+GATE_MIN_DELETED = 30_000
+# Seed data older than the retention window, so the gate's closing has calls to delete.
+OLD_CALLS = 40_000
+OLD_SESSIONS = 40
+OLD_SESSION_BASE = 500_000_000
+OLD_CALL_BASE = 900_000_000_000
+# Seconds an unfinished backup or closing pass may outlive the request to end serving.
+BACKUP_GRACE = 240
+CLOSING_GRACE = 120
+SHUTDOWN_WAIT = BACKUP_GRACE + CLOSING_GRACE + 60
 SEED_MACHINE = str(uuid.UUID(int=1, version=4))
 TOKENS = dict(fresh_in=12, cache_read=3, cache_write=0, out=5, reasoning=0)
 MODEL = "gpt-5.5"
@@ -285,6 +297,29 @@ def seed_receipts(db, computer, first, stop):
     )
 
 
+def seed_old_calls(db, computer, card, budget, profile):
+    """Store calls past the retention window, so one closing deletes them during a run."""
+    old_ts = int(time.time()) - hub_store.RETENTION_SECONDS - DAY
+    for first in range(1, OLD_CALLS + 1, BULK_BATCH):
+        budget()
+        stop = min(first + BULK_BATCH, OLD_CALLS + 1)
+        with db:
+            seed_usage(
+                db,
+                computer,
+                card,
+                (
+                    dict(
+                        call(OLD_CALL_BASE + seq, OLD_SESSION_BASE + seq % OLD_SESSIONS),
+                        ts=old_ts,
+                    )
+                    for seq in range(first, stop)
+                ),
+                profile.calls + first,
+            )
+            seed_receipts(db, computer, profile.calls + first, profile.calls + stop)
+
+
 def seed_bulk(directory, profile):
     opening = write_bytes()
     started = time.monotonic()
@@ -325,6 +360,12 @@ def seed_bulk(directory, profile):
                 seed_receipts(db, computer, first, stop)
             if (stop - 1) % 500_000 == 0:
                 print(f"seeded {stop - 1:,} calls", file=sys.stderr, flush=True)
+        seed_old_calls(db, computer, card, budget, profile)
+        with db:
+            db.execute(
+                "UPDATE computers SET delivered_through=? WHERE id=?",
+                (profile.calls + OLD_CALLS, computer),
+            )
         db.execute("PRAGMA journal_mode=WAL")
     with path.open("rb") as ledger:
         os.fsync(ledger.fileno())
@@ -332,6 +373,7 @@ def seed_bulk(directory, profile):
     return dict(
         calls=profile.calls,
         jobs=profile.jobs,
+        old=OLD_CALLS,
         allocated=size,
         file_bytes=path.stat().st_size,
         free=free,
@@ -395,10 +437,18 @@ def backup(directory, finished, stop, scratch, shared):
                 free_space(scratch)
                 copied_pages = total - remaining
                 now = time.monotonic()
+                # A multi-second shared-tree walk sampled often starves the copy under the
+                # hub's CPU quota; the monitor walks the tree on its own cadence, so this
+                # samples rarely and only guards the disk stop with enough promptness.
                 if copied_pages >= next_check or now >= next_time or not remaining:
-                    disk_sample(scratch, shared)
-                    next_check = copied_pages + 8192
-                    next_time = now + 0.5
+                    try:
+                        disk_sample(scratch, shared)
+                    except subprocess.SubprocessError:
+                        # A walk that outruns its timeout skips this sample; the free-space
+                        # floor above still guards the copy and the monitor samples on its own.
+                        pass
+                    next_check = copied_pages + 65_536
+                    next_time = now + 15.0
 
             source.backup(target, pages=256, progress=progress, sleep=0.01)
             ok = target.execute("PRAGMA quick_check").fetchall() == [("ok",)]
@@ -411,7 +461,31 @@ def backup(directory, finished, stop, scratch, shared):
         )
         stop.set()
     except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
-        finished.write_text(json.dumps({"ok": False, "error": type(error).__name__}))
+        report = dict(
+            ok=False,
+            error=type(error).__name__,
+            message=str(error),
+            traceback=traceback.format_exc(),
+        )
+        finished.write_text(json.dumps(report))
+        print(
+            f"backup failed: {report['error']}: {report['message']}\n{report['traceback']}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def count_calls(path):
+    with closing(store.open_readonly(str(path))) as db:
+        return db.execute("SELECT count(*) FROM calls").fetchone()[0]
+
+
+def finish_backups(timer, stop, grace):
+    """Cancel a timer, let an in-flight copy finish, interrupt only after ``grace``."""
+    timer.cancel()
+    timer.join(timeout=grace)
+    stop.set()
+    timer.join()
 
 
 def serve(directory, seconds, shared, with_backup):
@@ -429,8 +503,30 @@ def serve(directory, seconds, shared, with_backup):
     with hub_http.Server(("127.0.0.1", 0), directory / "hub.db", context, grants) as http:
 
         def stop_server(*_):
-            stop.set()
+            # Ending serving must not cut short an in-flight backup or closing pass;
+            # the finally block lets them finish and interrupts only after a grace.
             threading.Thread(target=http.shutdown).start()
+
+        def closing_pass():
+            """One ADR-004 daily closing during the load, reported with its deletion count."""
+            try:
+                before = count_calls(directory / "hub.db")
+                outcome = http.run_daily_closing()
+                report = dict(outcome, ok=True, deleted=before - count_calls(directory / "hub.db"))
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+                report = {
+                    "ok": False,
+                    "error": type(error).__name__,
+                    "message": str(error),
+                    "traceback": traceback.format_exc(),
+                }
+                print(
+                    f"daily closing failed: {report['error']}: {report['message']}\n{report['traceback']}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            (directory / "closing.json").write_text(json.dumps(report))
+            print(f"daily closing: {json.dumps(report)}", file=sys.stderr, flush=True)
 
         signal.signal(signal.SIGTERM, stop_server)
         start_backup = threading.Timer(
@@ -438,16 +534,17 @@ def serve(directory, seconds, shared, with_backup):
         )
         if with_backup:
             start_backup.start()
+        start_closing = threading.Timer(seconds * 0.6, closing_pass)
+        start_closing.start()
         (directory / "ready.json").write_text(
             json.dumps({"port": http.server_port, "pid": os.getpid()})
         )
         try:
             http.serve_forever(poll_interval=0.05)
         finally:
-            stop.set()
-            start_backup.cancel()
-            if with_backup:
-                start_backup.join()
+            start_closing.cancel()
+            start_closing.join(timeout=CLOSING_GRACE)
+            finish_backups(start_backup, stop, BACKUP_GRACE)
 
 
 def request(action):
@@ -600,7 +697,7 @@ def percentile(samples, fraction):
     return round(times[math.ceil(fraction * len(samples)) - 1], 6)
 
 
-def totals(directory, profile, acknowledged, work):
+def totals(directory, profile, acknowledged, work, deleted=0):
     with closing(store.open_readonly(str(directory / "hub.db"))) as db:
         calls = db.execute(
             "SELECT count(*),sum(fresh_in),sum(cache_read),sum(cache_write),sum(out) FROM calls"
@@ -615,7 +712,9 @@ def totals(directory, profile, acknowledged, work):
         ).fetchone()[0]
         jobs = db.execute("SELECT count(*) FROM hub_jobs").fetchone()[0]
         reviews = db.execute("SELECT count(*) FROM hub_reviews").fetchone()[0]
-    expected_calls = profile.calls + acknowledged
+        late = db.execute("SELECT calls FROM late_calls WHERE id=1").fetchone()
+    # The seed's expired segment leaves through the daily closing; its figures stay in late_calls.
+    expected_calls = profile.calls + acknowledged + OLD_CALLS - deleted
     expected = (
         expected_calls,
         *(expected_calls * TOKENS[key] for key in ("fresh_in", "cache_read", "cache_write", "out")),
@@ -626,6 +725,7 @@ def totals(directory, profile, acknowledged, work):
         positions=positions,
         jobs=jobs,
         reviews=reviews,
+        late_calls=late[0] if late else 0,
         expected_jobs=profile.jobs + work,
         exact=calls == summed == expected
         and positions == acknowledged
@@ -818,7 +918,8 @@ def shutdown(process):
     if process.poll() is None:
         process.terminate()
     try:
-        process.wait(timeout=10)
+        # A finishing backup or closing pass may outlive SIGTERM; only then kill.
+        process.wait(timeout=SHUTDOWN_WAIT)
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait()
@@ -839,7 +940,7 @@ def wait_for_other_tests(scratch):
         time.sleep(5)
 
 
-def run(scratch, profile, template):
+def run(scratch, profile, template, gate):
     with tempfile.TemporaryDirectory(dir=scratch, prefix="run-") as temp:
         directory = Path(temp)
         subprocess.run(
@@ -864,8 +965,17 @@ def run(scratch, profile, template):
         result["host_start"] = host
         result["seed_disk"], result["seed_free"] = initial
         result["live_bytes"] = (directory / "hub.db").stat().st_size
+        closing_status = directory / "closing.json"
+        result["closing"] = (
+            json.loads(closing_status.read_text()) if closing_status.exists() else None
+        )
+        deleted = (result["closing"] or {}).get("deleted", 0)
+        if gate and result["stop"] is None and deleted < GATE_MIN_DELETED:
+            result["stop"] = (
+                f"daily closing deleted {deleted:,} calls, fewer than {GATE_MIN_DELETED:,}"
+            )
         result["totals"] = totals(
-            directory, profile, result["acknowledged"], result["work_accepted"]
+            directory, profile, result["acknowledged"], result["work_accepted"], deleted
         )
         backup_status = directory / "backup.json"
         result["backup"] = json.loads(backup_status.read_text()) if backup_status.exists() else None
@@ -915,7 +1025,7 @@ def run_series(scratch, profiles, mode):
         (directory / "hub.db").rename(template)
         for index, profile in enumerate(profiles):
             print(f"starting run {index + 1}", file=sys.stderr, flush=True)
-            result = run(directory, profile, template)
+            result = run(directory, profile, template, mode == "adr")
             print(
                 json.dumps(dict(run=index + 1, mode=mode, rate=profile.rate, **result)),
                 flush=True,

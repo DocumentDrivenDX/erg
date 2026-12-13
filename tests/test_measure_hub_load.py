@@ -1,11 +1,17 @@
 """The hub load harness must pace ADR-004's gate and explain its own monitor failures."""
 
 import importlib.util
+import io
+import json
+import subprocess
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing, redirect_stderr
 from pathlib import Path
+
+from erg import hub_prices, hub_store
 
 spec = importlib.util.spec_from_file_location(
     "erg_measure_hub_load", Path(__file__).resolve().parents[1] / "scripts/measure-hub-load.py"
@@ -142,6 +148,122 @@ class ResourceMonitor(unittest.TestCase):
         self.assertIn("FileNotFoundError", reason)
         self.assertTrue(self.stop.is_set())
         self.assertFalse(process.terminated)
+
+
+class BackupFailureReporting(unittest.TestCase):
+    def test_backup_survives_a_shared_tree_walk_timeout(self):
+        # The gate's disk tripwire lives in the monitor; a slow shared-tree walk must not
+        # end the copy itself.
+        saved = (harness.free_space, harness.disk_sample)
+        harness.free_space = lambda directory: 80_000_000_000
+
+        def slow_walk(directory, shared=False):
+            raise subprocess.TimeoutExpired("btrfs", 5)
+
+        harness.disk_sample = slow_walk
+        try:
+            with tempfile.TemporaryDirectory() as temp:
+                directory = Path(temp)
+                card = hub_prices.load()
+                hub_store.initialize(directory / "hub.db", card)
+                with closing(hub_store.connect(directory / "hub.db")) as db:
+                    computer = db.execute(
+                        "INSERT INTO computers(machine,generation,delivered_through) VALUES(?,1,?)",
+                        (harness.SEED_MACHINE, 10_000),
+                    ).lastrowid
+                    with db:
+                        harness.seed_usage(
+                            db,
+                            computer,
+                            card,
+                            (harness.call(number, 0) for number in range(1, 10_001)),
+                            1,
+                        )
+                finished = directory / "backup.json"
+                harness.backup(directory, finished, threading.Event(), directory, False)
+                result = json.loads(finished.read_text())
+                self.assertTrue(result["ok"])
+        finally:
+            harness.free_space, harness.disk_sample = saved
+
+    def test_a_failed_backup_keeps_its_message_and_traceback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            finished = directory / "backup.json"
+            captured = io.StringIO()
+            with redirect_stderr(captured):
+                harness.backup(directory, finished, threading.Event(), directory, False)
+            result = json.loads(finished.read_text())
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["error"], "OperationalError")
+            self.assertIn("unable to open database file", result["message"])
+            self.assertIn("Traceback (most recent call last)", result["traceback"])
+            # The same detail reaches the server log, not just the report.
+            self.assertIn("OperationalError", captured.getvalue())
+
+
+class GracefulShutdown(unittest.TestCase):
+    def test_shutdown_waits_for_an_in_flight_backup(self):
+        stop = threading.Event()
+        copied = threading.Event()
+
+        def copy():
+            # Like backup()'s progress tick: a set stop aborts the copy mid-way.
+            for _ in range(200):
+                if stop.is_set():
+                    return
+                time.sleep(0.01)
+            copied.set()
+
+        timer = threading.Timer(0.05, copy)
+        timer.start()
+        time.sleep(0.3)  # The run ends while this copy is still going.
+        harness.finish_backups(timer, stop, grace=10)
+        self.assertTrue(copied.is_set())
+        self.assertTrue(stop.is_set())
+        self.assertFalse(timer.is_alive())
+
+
+class DailyClosingGateStep(unittest.TestCase):
+    def setUp(self):
+        # The unit ledger lives on a small volume; only the deletion mechanics matter here.
+        self.saved = (harness.free_space, harness.disk_sample)
+        harness.free_space = lambda directory: 80_000_000_000
+        harness.disk_sample = lambda directory, shared=False: (0, 80_000_000_000)
+
+    def tearDown(self):
+        harness.free_space, harness.disk_sample = self.saved
+
+    def test_old_seed_data_is_expired_and_closing_deletes_at_least_thirty_thousand(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            profile = harness.Workload(
+                calls=200,
+                jobs=4,
+                selected=1,
+                seconds=1,
+                senders=1,
+                batch=10,
+                pairs_per_minute=0,
+                score_interval=1,
+                rate=0,
+                backup=False,
+                small_senders=0,
+            )
+            stats = harness.seed_bulk(directory, profile)
+            self.assertGreaterEqual(stats["old"], harness.GATE_MIN_DELETED)
+            card = hub_prices.load()
+            with closing(hub_store.connect(directory / "hub.db")) as db:
+                before = db.execute("SELECT count(*) FROM calls").fetchone()[0]
+                hub_store.close_expired(db, int(time.time()), card)
+                after = db.execute("SELECT count(*) FROM calls").fetchone()[0]
+                late = db.execute("SELECT calls FROM late_calls WHERE id=1").fetchone()
+            deleted = before - after
+            self.assertGreaterEqual(deleted, harness.GATE_MIN_DELETED)
+            # Unclaimed calls leave through late-call accounting, not silently.
+            self.assertEqual(late[0], deleted)
+            totals = harness.totals(directory, profile, 0, 0, deleted)
+            self.assertTrue(totals["exact"])
 
 
 if __name__ == "__main__":
