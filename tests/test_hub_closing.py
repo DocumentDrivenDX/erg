@@ -2,8 +2,13 @@
 
 import json
 import os
+import select
+import sqlite3
+import subprocess
+import sys
 import unittest
 from decimal import Decimal
+from pathlib import Path
 from unittest.mock import patch
 
 import hub_reference
@@ -284,3 +289,145 @@ class HubClosingTest(unittest.TestCase):
         after = hub_scorecard.scorecard(self.db, TS, TS + 1)
         self.assertEqual(after, closed)
         self.assertNotEqual(after["rows"][0]["cost_low_usd"], float(Decimal(50).scaleb(-6)))
+
+    def test_kill_during_closing_keeps_or_drops_the_whole_group(self):
+        """A kill before the commit leaves the group, and a kill after leaves it closed."""
+        self.card(
+            "review.json",
+            dict(
+                reviewer_valuation="observed_parent_model_range.v1",
+                entries=[
+                    dict(
+                        model="gpt-5.5",
+                        as_of="2026-01-01",
+                        source="fixture",
+                        input=1,
+                        cache_read=0,
+                        output=1,
+                    )
+                ],
+            ),
+        )
+        child = dict(
+            t="session",
+            uid=f"codex:{OTHER}",
+            ts=TS,
+            tool="codex",
+            session=OTHER,
+            parent_session=SESSION,
+        )
+        review_call = dict(
+            call(), model="codex-auto-review", session=OTHER, fresh_in=1_000_000, out=0
+        )
+        parent = dict(call(uid="x:parent"), model="gpt-5.5")
+        accept(self.db, batch([child, review_call]))
+        accept(self.db, batch([parent], first=3, revision=3))
+        hub_store.accept_work(
+            self.db,
+            [
+                job(
+                    sessions=[
+                        dict(tool="codex", session=OTHER),
+                        dict(tool="codex", session=SESSION),
+                    ]
+                )
+            ],
+        )
+        self.assertEqual(count(self.db), 2)
+        self.assertEqual(count(self.db, "review_prices"), 1)
+        before = hub_scorecard.scorecard(self.db, TS, TS + 1)
+        command = [
+            sys.executable,
+            "-c",
+            "import sqlite3, sys; from test_hub_store import CrashConnection; "
+            "from erg import hub_store; hub_store.MIN_FREE_BYTES = 0; "
+            "db = sqlite3.connect(sys.argv[1], factory=CrashConnection); "
+            "db.stop_after_commit = sys.argv[2] == 'True'; "
+            "hub_store.close_expired(db, int(sys.argv[3]))",
+            str(self.path),
+        ]
+        paths = os.pathsep.join(
+            (
+                str(Path(__file__).resolve().parent),
+                str(Path(hub_store.__file__).resolve().parent.parent),
+            )
+        )
+        # The uncommitted kill has to run first: closing in between removes the commit.
+        for committed in (False, True):
+            with self.subTest(committed=committed):
+                with subprocess.Popen(
+                    [*command, str(committed), str(NOW)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=dict(os.environ, PYTHONPATH=paths),
+                ) as child:
+                    try:
+                        ready, _, _ = select.select([child.stdout], [], [], 10)
+                        self.assertTrue(ready, "child did not reach the commit boundary")
+                        line = child.stdout.readline()
+                        self.assertEqual(line, b"at commit boundary\n", child.poll())
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                        child.communicate(timeout=10)
+                self.db.rollback()
+                self.assertEqual(count(self.db), 0 if committed else 2)
+                self.assertEqual(count(self.db, "review_prices"), 0 if committed else 1)
+                self.assertEqual(count(self.db, "closed_jobs"), 1 if committed else 0)
+                self.assertEqual(count(self.db, "closed_calls"), 2 if committed else 0)
+                self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), before)
+        self.assertEqual(hub_store.close_expired(self.db, NOW), 0)
+
+    def test_full_disk_closes_nothing(self):
+        """A full database refuses the closing commit and leaves the totals unchanged."""
+        accept(self.db, batch([call()]))
+        hub_store.accept_work(self.db, [job()])
+        before = hub_scorecard.scorecard(self.db, TS, TS + 1)
+        self.db.execute("CREATE TABLE filler(n INTEGER)")
+        self.db.commit()
+        pages = self.db.execute("PRAGMA page_count").fetchone()[0]
+        self.db.execute(f"PRAGMA max_page_count={pages}")
+
+        def fill(sql, row):
+            for number in range(100_000):
+                try:
+                    self.db.execute(sql, row(number))
+                    self.db.commit()
+                except sqlite3.DatabaseError as error:
+                    self.db.rollback()
+                    self.assertIn("full", str(error))
+                    return
+            self.fail("the page cap never refused a small insert")
+
+        fill("INSERT INTO filler VALUES(?)", lambda number: (number,))
+        # An empty table keeps its root page, which still has room for one closing row.
+        zeros = (0, 0, 0, 0, 0, 0, 0, 0, 0)
+        fill(
+            "INSERT INTO closed_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            lambda number: (str(number), *zeros, None, None),
+        )
+        fill(
+            "INSERT INTO closed_calls VALUES(?)",
+            lambda number: (number.to_bytes(4, "little"),),
+        )
+        fill("INSERT INTO closed_ambiguous VALUES(?,?)", lambda number: (str(number), 0))
+        with self.assertRaises(hub_fields.HubError) as caught:
+            hub_store.close_expired(self.db, NOW)
+        self.assertEqual(caught.exception.status, 503)
+        self.assertEqual(count(self.db), 1)
+        (real,) = self.db.execute("SELECT job_id FROM hub_jobs").fetchone()
+        self.assertIsNone(
+            self.db.execute("SELECT 1 FROM closed_jobs WHERE job_id=?", (real,)).fetchone()
+        )
+        self.db.execute("DELETE FROM closed_jobs")
+        self.db.execute("DELETE FROM closed_calls")
+        self.db.execute("DELETE FROM closed_ambiguous")
+        self.db.commit()
+        self.assertEqual(count(self.db, "closed_jobs"), 0)
+        self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), before)
+        self.db.execute(f"PRAGMA max_page_count={pages + 1000}")
+        self.db.execute("DROP TABLE filler")
+        self.assertEqual(hub_store.close_expired(self.db, NOW), 1)
+        self.assertEqual(count(self.db), 0)
+        self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), before)
