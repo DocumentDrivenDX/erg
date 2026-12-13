@@ -232,7 +232,7 @@ def _hub_cli(argv):
 
         db = None
         try:
-            db = hub_store.connect(args.database)
+            db = store.open_readonly(args.database)
             print(json.dumps(hub_store.status(db)))
         except sqlite3.Error:
             parser.error("hub database is invalid")

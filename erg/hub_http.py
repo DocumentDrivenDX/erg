@@ -26,6 +26,7 @@ ROLES = {
 }
 CONNECTIONS = 16
 WAITING_BATCHES = 8  # The other connections stay free for scorecards and work.
+DAILY_CLOSE_INTERVAL = 86400.0
 POST_LIMITS = {"/v1/batches": wire.MAX_BATCH, "/v1/work": 1024 * 1024}
 
 
@@ -264,6 +265,7 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_timeout = 10.0
     request_queue_size = 128  # Connections beyond our places wait here.
+    close_interval = DAILY_CLOSE_INTERVAL
 
     def __init__(self, address, database, context, grants):
         ip = ipaddress.ip_address(address[0])
@@ -277,6 +279,11 @@ class Server(ThreadingHTTPServer):
         self.slots = threading.BoundedSemaphore(CONNECTIONS)
         self.waiting_batches = threading.BoundedSemaphore(WAITING_BATCHES)
         self.batch_turn = threading.Lock()
+        self._closing_lock = threading.Lock()
+        self._closing_stop = threading.Event()
+        self._closing_thread = None
+        self.start_wall = time.time()
+        self.start_monotonic = time.monotonic()
         self.card = hub_prices.load()
         hub_store.initialize(database, self.card)
         super().__init__(address, Handler)
@@ -288,9 +295,58 @@ class Server(ThreadingHTTPServer):
 
         The group scan reads its own snapshot. This writer stays behind the write lock.
         """
-        return hub_store.close_expired(self.writer, now, self.card)
+        with self._closing_lock:
+            return hub_store.close_expired(self.writer, now, self.card)
+
+    def run_daily_closing(self):
+        """Run one clock-checked daily closing pass, skipping if one is already running."""
+        if not self._closing_lock.acquire(blocking=False):
+            return dict(ran=False, closed=0, skip_reason="already_running")
+        try:
+            return hub_store.run_daily_closing(
+                self.writer,
+                now=time.time(),
+                monotonic=time.monotonic(),
+                start_wall=self.start_wall,
+                start_monotonic=self.start_monotonic,
+                card=self.card,
+                stop=self._closing_stop,
+            )
+        finally:
+            self._closing_lock.release()
+
+    def _closing_loop(self):
+        while not self._closing_stop.wait(self.close_interval):
+            try:
+                self.run_daily_closing()
+            except (HubError, sqlite3.Error, OSError):
+                pass
+
+    def _stop_closing(self):
+        stop = getattr(self, "_closing_stop", None)
+        if stop is not None:
+            stop.set()
+        thread = getattr(self, "_closing_thread", None)
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join()
+
+    def serve_forever(self, poll_interval=0.5):
+        thread = threading.Thread(target=self._closing_loop, daemon=True)
+        self._closing_thread = thread
+        thread.start()
+        try:
+            super().serve_forever(poll_interval=poll_interval)
+        finally:
+            self._stop_closing()
+
+    def shutdown(self):
+        stop = getattr(self, "_closing_stop", None)
+        if stop is not None:
+            stop.set()
+        super().shutdown()
 
     def server_close(self):
+        self._stop_closing()
         super().server_close()
         writer = getattr(self, "writer", None)
         if writer is not None:

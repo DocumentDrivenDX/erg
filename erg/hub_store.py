@@ -1,12 +1,14 @@
 """Transactional usage delivery and Dispatcher work storage."""
 
 import json
+import math
 import os
 import re
 import shutil
 import sqlite3
 import sys
 import threading
+import time
 import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -14,12 +16,14 @@ from pathlib import Path
 from . import delivery_protocol, hub_calls, hub_fields, hub_prices, hub_scorecard
 from .hub_fields import HubError
 
-_WRITER = threading.Lock()
+_WRITER = threading.RLock()
 MIN_FREE_BYTES = 5_000_000_000
 CACHE_KIB = 64 * 1024
 CHECKPOINT_PAGES = 16384  # 64 MB
 LAYOUT = 1
 RETENTION_SECONDS = 90 * 86400
+CLOCK_TOLERANCE_SECONDS = 3600
+MAX_NEWEST_CALL_AGE = 7 * 86400
 _TERMINAL = ("finished", "failed", "cancelled")
 SCHEMA = (
     hub_calls.SCHEMA
@@ -45,6 +49,14 @@ CREATE TABLE IF NOT EXISTS hub_job_sessions(
  PRIMARY KEY(job_id, tool, session)
 );
 CREATE INDEX IF NOT EXISTS hub_job_sessions_by_session ON hub_job_sessions(tool, session);
+CREATE TABLE IF NOT EXISTS hub_closing(
+ id INTEGER PRIMARY KEY CHECK (id=1),
+ enabled INTEGER NOT NULL DEFAULT 1,
+ last_run_at INTEGER,
+ last_closed_groups INTEGER NOT NULL DEFAULT 0,
+ last_skipped_at INTEGER,
+ last_skip_reason TEXT
+);
 """
 )
 JOB_AGENTS = tuple(hub_fields.SESSION_SHAPES)
@@ -666,10 +678,14 @@ def _grew(db, job_ids, session_ids):
 
 
 def _close_one(db, job_ids, session_ids, cutoff, card):
-    """Settle this group, unless something linked since it was chosen now holds it."""
+    """Settle this group, unless closing is off or something linked now holds it."""
     saved = False
     with _write(db):
-        if _ready(db, job_ids, session_ids, cutoff) and not _grew(db, job_ids, session_ids):
+        if (
+            closing_enabled(db)
+            and _ready(db, job_ids, session_ids, cutoff)
+            and not _grew(db, job_ids, session_ids)
+        ):
             _settle(db, job_ids, session_ids, card)
             saved = True
     return saved
@@ -678,9 +694,10 @@ def _close_one(db, job_ids, session_ids, cutoff, card):
 @contextmanager
 def _read_snapshot(db):
     """Last committed rows on their own connection. An open write on db stays invisible."""
-    filename = next(
-        path for _seq, name, path in db.execute("PRAGMA database_list") if name == "main"
-    )
+    with _WRITER:
+        filename = next(
+            path for _seq, name, path in db.execute("PRAGMA database_list") if name == "main"
+        )
     snap = sqlite3.connect(Path(filename).resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
     try:
         snap.execute("PRAGMA query_only=ON")
@@ -693,7 +710,110 @@ def _read_snapshot(db):
         snap.close()
 
 
-def close_expired(db, now, card=None):
+def _read_closing_state(db):
+    default = dict(
+        enabled=True,
+        last_run_at=None,
+        last_closed_groups=0,
+        last_skipped_at=None,
+        last_skip_reason=None,
+    )
+    has_table = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hub_closing'"
+    ).fetchone()
+    if has_table is None:
+        return default
+    row = db.execute(
+        "SELECT enabled,last_run_at,last_closed_groups,last_skipped_at,last_skip_reason "
+        "FROM hub_closing WHERE id=1"
+    ).fetchone()
+    if row is None:
+        return default
+    return dict(
+        enabled=bool(row[0]),
+        last_run_at=row[1],
+        last_closed_groups=row[2],
+        last_skipped_at=row[3],
+        last_skip_reason=row[4],
+    )
+
+
+def closing_enabled(db):
+    """Whether automatic and scheduled closing are turned on (restore turns this off)."""
+    return _read_closing_state(db)["enabled"]
+
+
+def set_closing_enabled(db, enabled):
+    """Toggle closing on or off without disturbing recorded run history."""
+    value = 1 if enabled else 0
+    with _write(db):
+        db.execute(
+            "INSERT INTO hub_closing(id,enabled) VALUES(1,?) "
+            "ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled",
+            (value,),
+        )
+
+
+def _write_skip(db, skipped_at, reason):
+    db.execute(
+        "INSERT INTO hub_closing(id,enabled,last_skipped_at,last_skip_reason) VALUES(1,1,?,?) "
+        "ON CONFLICT(id) DO UPDATE SET "
+        "last_skipped_at=excluded.last_skipped_at,last_skip_reason=excluded.last_skip_reason",
+        (skipped_at, reason),
+    )
+
+
+def _write_run(db, now, closed):
+    db.execute(
+        "INSERT INTO hub_closing(id,enabled,last_run_at,last_closed_groups,"
+        "last_skipped_at,last_skip_reason) VALUES(1,1,?,?,NULL,NULL) "
+        "ON CONFLICT(id) DO UPDATE SET "
+        "last_run_at=CASE WHEN last_run_at IS NULL OR last_run_at<excluded.last_run_at "
+        "THEN excluded.last_run_at ELSE last_run_at END,"
+        "last_closed_groups=excluded.last_closed_groups,"
+        "last_skipped_at=NULL,last_skip_reason=NULL",
+        (now, closed),
+    )
+
+
+def _safe_wall_seconds(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    seconds = math.floor(value)
+    return seconds if hub_fields.whole(seconds, -(2**63)) else None
+
+
+def _check_daily_clock(snap, *, wall, monotonic, start_wall, start_monotonic):
+    """Return a skip reason if the daily task must not close at this wall time, else None."""
+    state = _read_closing_state(snap)
+    if not state["enabled"]:
+        return "disabled"
+    for reading in (wall, monotonic, start_wall, start_monotonic):
+        if (
+            isinstance(reading, bool)
+            or not isinstance(reading, (int, float))
+            or not math.isfinite(reading)
+        ):
+            return "clock_invalid"
+    drift = wall - (start_wall + (monotonic - start_monotonic))
+    if drift > CLOCK_TOLERANCE_SECONDS:
+        return "clock_ahead"
+    if drift < -CLOCK_TOLERANCE_SECONDS:
+        return "clock_behind"
+    now = _safe_wall_seconds(wall)
+    if now is None:
+        return "clock_invalid"
+    if state["last_run_at"] is not None and now < state["last_run_at"]:
+        return "clock_before_last_run"
+    newest = snap.execute("SELECT MAX(ts) FROM calls").fetchone()[0]
+    if newest is None:
+        return "no_calls"
+    if now - newest > MAX_NEWEST_CALL_AGE:
+        return "newest_call_too_old"
+    return None
+
+
+def close_expired(db, now, card=None, *, stop=None):
     """Delete calls kept for more than 90 days and keep the totals of their jobs.
 
     One ready group is one commit. A group stays while any job is open or any call
@@ -709,24 +829,224 @@ def close_expired(db, now, card=None):
     cutoff = now - RETENTION_SECONDS
     closed = 0
     while True:
+        if stop is not None and stop.is_set():
+            return closed
         with _read_snapshot(db) as snap:
+            if not closing_enabled(snap):
+                return closed
             pending = [group for group in _groups(snap) if _ready(snap, group[0], group[1], cutoff)]
         if not pending:
             return closed
         progressed = 0
         for job_ids, session_ids in pending:
+            if stop is not None and stop.is_set():
+                return closed + progressed
             progressed += _close_one(db, job_ids, session_ids, cutoff, card)
         closed += progressed
         if not progressed:
             return closed
 
 
-def status(db):
-    """Calls and tokens dropped because they arrived after a job was settled."""
+def run_daily_closing(db, *, now, monotonic, start_wall, start_monotonic, card=None, stop=None):
+    """Run one scheduled daily closing pass after checking the clock and closing switch."""
+    with _read_snapshot(db) as snap:
+        reason = _check_daily_clock(
+            snap,
+            wall=now,
+            monotonic=monotonic,
+            start_wall=start_wall,
+            start_monotonic=start_monotonic,
+        )
+    if reason is not None:
+        with _write(db):
+            _write_skip(db, _safe_wall_seconds(now), reason)
+        return dict(ran=False, closed=0, skip_reason=reason)
+    wall_seconds = _safe_wall_seconds(now)
+    closed = close_expired(db, wall_seconds, card, stop=stop)
+    if stop is not None and stop.is_set():
+        return dict(ran=False, closed=closed, skip_reason="stopped")
+    with _write(db):
+        if not closing_enabled(db):
+            _write_skip(db, wall_seconds, "disabled")
+            return dict(ran=False, closed=closed, skip_reason="disabled")
+        _write_run(db, wall_seconds, closed)
+    return dict(ran=True, closed=closed, skip_reason=None)
+
+
+def _newest_call(db, session_ids, cutoff):
+    best = None
+    statement = (
+        "SELECT c.ts,s.tool,s.session,hex(c.key) "
+        "FROM calls c JOIN sessions s ON s.id=c.session "
+        "WHERE c.session IN ({marks}) AND c.ts>=? "
+        "ORDER BY c.ts DESC,s.tool ASC,s.session ASC,c.key ASC LIMIT 1"
+    )
+    for chunk in _chunks(session_ids):
+        marks = ",".join("?" * len(chunk))
+        row = db.execute(statement.format(marks=marks), (*chunk, cutoff)).fetchone()
+        if row is None:
+            continue
+        candidate = (row[0], row[1], row[2], row[3].lower())
+        if best is None or (
+            candidate[0] > best[0] or (candidate[0] == best[0] and candidate[1:] < best[1:])
+        ):
+            best = candidate
+    return best
+
+
+def _call_bounds(db, session_ids):
+    total = 0
+    oldest = None
+    for chunk in _chunks(session_ids):
+        marks = ",".join("?" * len(chunk))
+        count, minimum = db.execute(
+            f"SELECT count(*),MIN(ts) FROM calls WHERE session IN ({marks})", chunk
+        ).fetchone()
+        total += count
+        if minimum is not None and (oldest is None or minimum < oldest):
+            oldest = minimum
+    return total, oldest
+
+
+def _primary_holder(open_jobs, recent_jobs, recent_call):
+    if open_jobs:
+        holder = min(open_jobs, key=lambda job: (job["started_at"], job["job_id"]))
+        return dict(
+            reason="open_job",
+            job_id=holder["job_id"],
+            outcome=holder["outcome"],
+            started_at=holder["started_at"],
+        )
+    latest_job = None
+    if recent_jobs:
+        max_end = max(job["finished_at"] for job in recent_jobs)
+        latest_job = min(
+            (job for job in recent_jobs if job["finished_at"] == max_end),
+            key=lambda job: job["job_id"],
+        )
+    if latest_job is not None and (
+        recent_call is None or latest_job["finished_at"] >= recent_call[0]
+    ):
+        return dict(
+            reason="recent_job",
+            job_id=latest_job["job_id"],
+            outcome=latest_job["outcome"],
+            finished_at=latest_job["finished_at"],
+        )
+    assert recent_call is not None
+    return dict(
+        reason="recent_call",
+        tool=recent_call[1],
+        session=recent_call[2],
+        ts=recent_call[0],
+        call_key=recent_call[3],
+    )
+
+
+def _group_sessions(db, records, session_ids):
+    names = set()
+    for record in records:
+        for link in record["sessions"]:
+            names.add((link["tool"], link["session"]))
+    for tool, session in _in_clause(
+        db, "SELECT tool,session FROM sessions WHERE id IN ({marks})", session_ids
+    ):
+        names.add((tool, session))
+    return sorted(names)
+
+
+def _held_group_info(db, job_ids, session_ids, cutoff):
+    unsettled = set(_unsettled(db, job_ids))
+    has_calls = bool(session_ids) and _has_call(db, session_ids, " LIMIT 1", ())
+    if not unsettled and not has_calls:
+        return None
+    records = sorted(
+        (
+            json.loads(raw)
+            for (raw,) in _in_clause(
+                db, "SELECT record FROM hub_jobs WHERE job_id IN ({marks})", job_ids
+            )
+        ),
+        key=lambda record: record["job_id"],
+    )
+    open_jobs = [
+        job for job in records if job["outcome"] not in _TERMINAL or job["finished_at"] is None
+    ]
+    recent_jobs = [
+        job
+        for job in records
+        if job["outcome"] in _TERMINAL
+        and job["finished_at"] is not None
+        and job["finished_at"] >= cutoff
+    ]
+    recent_call = _newest_call(db, session_ids, cutoff) if session_ids else None
+    if not open_jobs and not recent_jobs and recent_call is None:
+        return None
+    call_count, oldest_call = _call_bounds(db, session_ids) if session_ids else (0, None)
+    oldest_candidates = []
+    if oldest_call is not None:
+        oldest_candidates.append(oldest_call)
+    for job in records:
+        if job["outcome"] not in _TERMINAL or job["finished_at"] is None:
+            oldest_candidates.append(job["started_at"])
+        elif job["job_id"] in unsettled:
+            oldest_candidates.append(job["finished_at"])
+    oldest_at = min(oldest_candidates) if oldest_candidates else None
+    if oldest_at is None or oldest_at >= cutoff:
+        return None
+    sessions = _group_sessions(db, records, session_ids)
+    return dict(
+        jobs=list(job_ids),
+        sessions=[dict(tool=tool, session=session) for tool, session in sessions],
+        calls=call_count,
+        oldest_at=oldest_at,
+        held_by=_primary_holder(open_jobs, recent_jobs, recent_call),
+    )
+
+
+def _held_groups(db, now):
+    cutoff = now - RETENTION_SECONDS
+    held = []
+    for job_ids, session_ids in _groups(db):
+        info = _held_group_info(db, job_ids, session_ids, cutoff)
+        if info is not None:
+            held.append(info)
+    held.sort(
+        key=lambda item: (
+            item["oldest_at"],
+            item["jobs"],
+            [(entry["tool"], entry["session"]) for entry in item["sessions"]],
+        )
+    )
+    return held
+
+
+def _status_snapshot(db, now):
     row = db.execute(
         "SELECT calls,fresh_in,cache_read,cache_write,out FROM late_calls WHERE id=1"
     ).fetchone()
     names = ("late_calls", "late_fresh_in", "late_cache_read", "late_cache_write", "late_out")
-    if row is None:
-        return dict.fromkeys(names, 0)
-    return dict(zip(names, (row[0], *(int(value) for value in row[1:]))))
+    late = (
+        dict.fromkeys(names, 0)
+        if row is None
+        else dict(zip(names, (row[0], *(int(value) for value in row[1:]))))
+    )
+    return {
+        **late,
+        "closing": _read_closing_state(db),
+        "held_groups": _held_groups(db, now),
+    }
+
+
+def status(db, now=None):
+    """Late-call totals, closing state, and groups held open for more than 90 days."""
+    current = math.floor(time.time()) if now is None else now
+    if not hub_fields.whole(current, -(2**63)):
+        raise HubError(400, "bad_request")
+    if db.in_transaction:
+        return _status_snapshot(db, current)
+    db.execute("BEGIN")
+    try:
+        return _status_snapshot(db, current)
+    finally:
+        db.rollback()

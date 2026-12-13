@@ -548,6 +548,14 @@ class HubClosingTest(unittest.TestCase):
             late_cache_read=0,
             late_cache_write=0,
             late_out=out,
+            closing=dict(
+                enabled=True,
+                last_run_at=None,
+                last_closed_groups=0,
+                last_skipped_at=None,
+                last_skip_reason=None,
+            ),
+            held_groups=[],
         )
 
     def test_closing_does_not_reread_every_job(self):
