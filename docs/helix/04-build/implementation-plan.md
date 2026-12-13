@@ -84,7 +84,8 @@ Runs entirely on one development computer with invented data. Do the parts in or
 | 1c. Fields | `erg/hub_fields.py`, `tests/test_hub_fields.py` | Only listed fields survive; planted path, project, title and email text is absent; hash and hub record ID are recomputed from the reduced payload and opaque identities; session IDs taken from Codex and Copilot file or folder names are skipped, including names with no separator | Yes |
 | 1d. Store and scorecard | `erg/hub_store.py`, `erg/hub_scorecard.py`, `tests/test_hub_store.py`, `tests/test_hub_scorecard.py` | Fixture checks 1 to 4 pass; the store tests below pass | Scorecard: yes. Store: no |
 | 1e. Connect | `erg/hub_http.py`, `erg/hub_send.py`, `erg/delivery_client.py`, `erg/cli.py`, `tests/test_hub_end_to_end.py` | Over real loopback HTTPS, one fixture ledger sends, work is posted, and the scorecard returns the expected row; the wire tests below pass | No |
-| 1f. Mixed load | `scripts/measure-hub-load.py`, result recorded in ADR-004 | Every limit in ADR-004 holds, or the ADR reopens. Its settling and deletion step is added in slice 3 and the test run again | Script: yes. Judging it: no |
+| 1g. Narrow layout | `erg/hub_calls.py`, `erg/hub_prices.py`, `erg/hub_store.py`, `erg/hub_scorecard.py`, `erg/hub_http.py`, `tests/hub_reference.py`, `tests/test_hub_comparison.py` | TD-002 section 9 without closing: random histories give the same output as the first version; fixture checks 1 to 4 pass | No |
+| 1f. Mixed load | `scripts/measure-hub-load.py`, result recorded in ADR-004 | Every limit of ADR-004's release gate holds, or the ADR reopens. Runs after closing is built | Script: yes. Judging it: no |
 
 Part 1e creates its token and certificate in the test and runs only on numeric loopback
 addresses. It reports `resync_required` and preserves pending bytes when the
@@ -96,7 +97,7 @@ and automatic recovery. Installation and enrollment follow in later slices.
 | Test | Proves |
 |---|---|
 | `test_writes_happen_one_at_a_time` | Eight threads posting usage and work at once give exact totals and no locked-database error |
-| `test_receipt_and_projection_commit_together` | An error after each step of the write leaves no receipt, position, revision entry, observation or call |
+| `test_receipt_and_projection_commit_together` | An error after each step of the write leaves no receipt, position, session, call or total |
 | `test_crash_before_and_after_commit` | A child process is killed just before and just after commit; the first leaves nothing, the second leaves everything, and a resend gives the same totals |
 | `test_full_disk_stores_nothing` | With `PRAGMA max_page_count` reached, the request gets 503, nothing is stored, and the same bytes succeed once space returns |
 | `test_replay_usage_batch` | Same batch twice returns the same receipt and unchanged totals; same ID with other bytes is a conflict |
