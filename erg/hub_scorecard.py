@@ -234,10 +234,10 @@ class _Usage:
                 (
                     job,
                     slot["calls"],
-                    slot["fresh_in"],
-                    slot["cache_read"],
-                    slot["cache_write"],
-                    slot["out"],
+                    str(slot["fresh_in"]),
+                    str(slot["cache_read"]),
+                    str(slot["cache_write"]),
+                    str(slot["out"]),
                     slot["unknown_token_calls"],
                     slot["other_model_calls"],
                     cost.priced,
@@ -281,7 +281,8 @@ def _apply_saved(usage, row):
     record["unknown_token_calls"] += unknown
     record["other_model_calls"] += other
     for field, amount in zip(TOKENS, (fresh_in, cache_read, cache_write, out)):
-        record[field] += amount
+        # Sums are text: two legal call counts already pass a signed 64-bit integer.
+        record[field] += int(amount)
     cost = usage.costs[usage.selected[job_id]]
     if low is not None:
         cost.add((Decimal(low), Decimal(high)), priced)

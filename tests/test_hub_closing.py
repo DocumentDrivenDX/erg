@@ -431,3 +431,21 @@ class HubClosingTest(unittest.TestCase):
         self.assertEqual(hub_store.close_expired(self.db, NOW), 1)
         self.assertEqual(count(self.db), 0)
         self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), before)
+
+    def test_huge_token_sums_do_not_stop_closing(self):
+        """Two legal counts sum past 2^63 and must not leave later groups unclosed."""
+        big = 2**62 + 1
+        accept(self.db, batch([call("x:a", big), call("x:b", big)]))
+        accept(self.db, batch([dict(call("x:c"), session=OTHER)], first=3, revision=3))
+        hub_store.accept_work(
+            self.db,
+            [job(), job("j2", sessions=[dict(tool="codex", session=OTHER)])],
+        )
+        before = hub_scorecard.scorecard(self.db, TS, TS + 1)
+        self.assertEqual(before["rows"][0]["out"], big * 2 + 10)
+        self.assertEqual(hub_store.close_expired(self.db, NOW), 2)
+        self.assertEqual(count(self.db), 0)
+        self.assertEqual(count(self.db, "closed_jobs"), 2)
+        stored = sorted(int(row[0]) for row in self.db.execute("SELECT out FROM closed_jobs"))
+        self.assertEqual(stored, [10, big * 2])
+        self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), before)

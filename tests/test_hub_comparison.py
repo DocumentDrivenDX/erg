@@ -357,6 +357,36 @@ class Sequence:
         self.seen["review_provisional"] += waiting[0]
         self.seen["review_without_parent"] += waiting[1] or 0
 
+    def plant_overflow(self):
+        """Put one job's token sum past a signed 64-bit integer, on both stores."""
+        session = "00000000-0000-4000-8000-00000000ff01"
+        big = 2**62 + 1
+        computer = "A"
+        events = [
+            dict(call("x:huge-a", big), session=session, ts=TS),
+            dict(call("x:huge-b", big), session=session, ts=TS + 1),
+        ]
+        generation = self.generation[computer]
+        first = self.delivered[computer] + 1
+        revision = self.revision[computer] + 1
+        raw = batch(events, machine=computer, generation=generation, first=first, revision=revision)
+        reply = self.send(raw, computer, generation)
+        self.test.assertIsInstance(reply, dict)
+        self.delivered[computer] += len(events)
+        self.revision[computer] = max(self.revision[computer], revision + len(events) - 1)
+        owned = job(
+            "huge-job",
+            sessions=[dict(tool="codex", session=session)],
+            started_at=TS,
+            finished_at=TS + 10,
+        )
+        reply = self.both(
+            lambda: hub_reference.accept_work(self.old, [owned]),
+            lambda: hub_store.accept_work(self.new, [owned]),
+        )
+        self.test.assertIsInstance(reply, dict)
+        self.seen["huge"] += 1
+
     def settle(self):
         """Close far in the future, then show that closed calls cannot change the totals."""
         windows = ((TS, TS + 60), (TS, TS + 25), (TS + 25, TS + 60))
@@ -575,6 +605,8 @@ class HubComparisonTest(unittest.TestCase):
         with self.settings(directory), closing(Sequence(self, number, directory)) as sequence:
             for _ in range(STEPS):
                 sequence.step()
+            if number == 0:
+                sequence.plant_overflow()
             sequence.settle()
             return sequence.seen
 
