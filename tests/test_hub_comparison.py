@@ -10,11 +10,12 @@ import tempfile
 import unittest
 from collections import Counter
 from contextlib import closing, contextmanager
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
 import hub_reference
-from test_hub_store import TS, accept, batch, call, review, wire_machine
+from test_hub_store import TS, accept, batch, call, job, review, wire_machine
 
 from erg import delivery_protocol, hub_calls, hub_fields, hub_prices, hub_scorecard, hub_store
 
@@ -32,9 +33,9 @@ SESSIONS = {
 # Every one of these must really happen, or a passing comparison would prove too little.
 CASES = """
 repeat resync older conflict gap correction moved_session copy shared_call changed_parent
-two_parents shared_session null missing uncounted no_price no_cache_price split_write huge
-review_call review_saved review_without_parent review_provisional ambiguous tier_moved
-price_changed model_priced compaction
+two_parents shared_session two_sessions null missing uncounted no_price no_cache_price
+split_write huge review_call review_saved review_without_parent review_provisional ambiguous
+tier_moved price_changed model_priced compaction
 """.split()
 
 
@@ -277,6 +278,7 @@ class Sequence:
                 for link in other["sessions"]
             ]
             self.seen["shared_session"] += len(set(links)) < len(links)
+            self.seen["two_sessions"] += len(job["sessions"]) >= 2
 
     def change_prices(self):
         boundary, dearer, haiku = self.card
@@ -365,6 +367,100 @@ class HubComparisonTest(unittest.TestCase):
             with self.subTest(sequence=number), tempfile.TemporaryDirectory() as directory:
                 seen += self.compare(number, directory)
         self.assertEqual([case for case in CASES if not seen[case]], [])
+
+    def test_two_sessions_and_a_hand_price_survive_shared_helpers(self):
+        """One job's two sessions count each winning call once, at a hand price.
+
+        Session totals omit a call that sits in both sessions, and both stores ask
+        hub_prices for the cost, so the usual checks would miss either fault.
+        """
+        first, second = SESSIONS["codex"][:2]
+        card = dict(
+            reviewer_valuation="observed_parent_model_range.v1",
+            entries=[
+                dict(
+                    model="gpt-5.5",
+                    as_of="2026-01-01",
+                    source="fixture",
+                    input=0.1,
+                    cache_read=0.25,
+                    cache_write_5m=0.35,
+                    cache_write_1h=1.5,
+                    output=2.5,
+                    tiers=[],
+                )
+            ],
+        )
+
+        def priced(uid, session, out, fresh=0, **extra):
+            return dict(
+                call(uid, out),
+                session=session,
+                model="gpt-5.5",
+                fresh_in=fresh,
+                cache_read=0,
+                cache_write=0,
+                **extra,
+            )
+
+        left = [
+            priced("x:only-a", first, 10, 5),
+            priced("x:shared", first, 4),
+            priced("x:kept", first, 3),
+        ]
+        right = [
+            priced("x:only-b", second, 7, 5),
+            priced("x:shared", second, 4),
+            priced("x:kept", second, 1000, usage_kind="summary_only"),
+        ]
+        owned = job(
+            sessions=[
+                dict(tool="codex", session=first),
+                dict(tool="codex", session=second),
+            ],
+            model="gpt-5.5",
+        )
+        with tempfile.TemporaryDirectory() as directory, self.settings(directory):
+            Path(directory, "prices.json").write_text(json.dumps(card))
+            old = hub_reference.connect(Path(directory) / "old.db")
+            hub_store.initialize(Path(directory) / "new.db")
+            new = hub_store.connect(Path(directory) / "new.db")
+            self.addCleanup(old.close)
+            self.addCleanup(new.close)
+            for machine, events in (("A", left), ("B", right)):
+                raw = batch(events, machine=machine)
+                digest = delivery_protocol.digest(raw)
+                hub_reference.accept_batch(
+                    old,
+                    raw,
+                    digest,
+                    enrollment=wire_machine(machine),
+                    machine=wire_machine(machine),
+                    generation=1,
+                )
+                accept(new, raw, machine=machine)
+            hub_reference.accept_work(old, [owned])
+            hub_store.accept_work(new, [owned])
+            old_card = hub_reference.scorecard(old, TS, TS + 60)
+            new_card = hub_scorecard.scorecard(new, TS, TS + 60)
+            self.assertEqual(old_card, new_card)
+            (row,) = new_card["rows"]
+            # 5*0.1 + 10*2.5, 5*0.1 + 7*2.5, 4*2.5 and 3*2.5 millionths, summed then rounded.
+            hand = float(Decimal(61).scaleb(-6))
+            self.assertEqual(
+                (
+                    row["calls"],
+                    row["fresh_in"],
+                    row["out"],
+                    row["unpriced_calls"],
+                    row["known_cost_low_usd"],
+                    row["known_cost_high_usd"],
+                    row["cost_low_usd"],
+                ),
+                (4, 10, 24, 0, hand, hand, hand),
+            )
+            stored_out = new.execute("SELECT coalesce(sum(out), 0) FROM session_totals").fetchone()
+            self.assertEqual(stored_out[0], 20)
 
     def test_review_is_priced_when_its_parents_unpriced_call_moves_away(self):
         parent, child, elsewhere = SESSIONS["codex"][:3]
