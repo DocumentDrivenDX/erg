@@ -19,11 +19,14 @@ an optional ``resets_at_unix`` epoch and ``state``.
 
 Only window percentages, clock values and the plan label are retained. The
 row's ``resets_at`` is ``resets_at_unix`` when present, else null; a phrase
-such as ``"in 3 hours"`` is never parsed. Emails, org names, account ids,
-tokens, dollar amounts and pace are never copied into a row, and
-``account_key``/``subscription_key`` stay empty strings. Timestamps follow
-the erg contract (Unix seconds); fizeau's ``resets_at_unix`` is already a
-Unix epoch.
+such as ``"in 3 hours"`` is never parsed. A negative ``used_percent``, and a
+``window_minutes`` that is missing or 0 or less (fizeau writes 0 for Gemini
+tier windows and Claude extra-usage windows), are stored as null. Emails,
+org names, account ids, tokens, dollar amounts and pace are never copied
+into a row, ``account_key``/``subscription_key`` stay empty strings, and
+each window's list position joins the uid digest so duplicate or unnamed
+windows never collide. Timestamps follow the erg contract (Unix seconds);
+fizeau's ``resets_at_unix`` is already a Unix epoch.
 """
 
 from typing import Any, Dict
@@ -51,10 +54,22 @@ def _reset_unix(window):
     return int(value)
 
 
-def _row(tool, plan, limit_id, window, ts) -> Dict[str, Any]:
+def _used(window):
+    value = accounting.number(window.get("used_percent"))
+    return None if value is None or value < 0 else value
+
+
+def _minutes(window):
+    # A zero or negative window length is not a reading; fizeau's Gemini
+    # parser leaves WindowMinutes unset and Claude extra usage writes 0.
+    value = accounting.number(window.get("window_minutes"))
+    return None if value is None or value <= 0 else value
+
+
+def _row(tool, plan, limit_id, window, ts, position) -> Dict[str, Any]:
     return dict(
         t="quota",
-        uid=accounting.digest(PROVENANCE, tool, limit_id, window, ts),
+        uid=accounting.digest(PROVENANCE, tool, limit_id, window, position, ts),
         ts=ts,
         tool=tool,
         session="",
@@ -83,9 +98,12 @@ def events(caches, ts):
     dicts, and keys outside :data:`TOOLS`, are skipped. Each snapshot yields
     one row per dict entry of its ``windows`` list; a snapshot without a
     windows list yields nothing, and the Claude headroom counts never become
-    rows. A missing percentage stays null; a zero percentage stays zero.
-    Raises ValueError when ``ts`` is not a positive number or ``caches`` is
-    not a dict.
+    rows. A missing percentage stays null; a zero percentage stays zero. A
+    negative percentage, and a window_minutes that is missing or 0 or less,
+    stay null. The window's list position joins the uid digest so two
+    windows with the same limit_id and name, or two unnamed windows, never
+    collide. Raises ValueError when ``ts`` is not a positive number or
+    ``caches`` is not a dict.
     """
     stamp = accounting.number(ts)
     if stamp is None or stamp <= 0:
@@ -102,15 +120,15 @@ def events(caches, ts):
         windows = cache.get("windows")
         if not isinstance(windows, list):
             continue
-        for window in windows:
+        for position, window in enumerate(windows):
             if not isinstance(window, dict):
                 continue
             limit_id = accounting.text(window.get("limit_id")) or None
             name = accounting.text(window.get("name")) or None
-            row = _row(tool, plan, limit_id, name, ts)
+            row = _row(tool, plan, limit_id, name, ts, position)
             row.update(
-                used_percent=accounting.number(window.get("used_percent")),
-                window_minutes=accounting.number(window.get("window_minutes")),
+                used_percent=_used(window),
+                window_minutes=_minutes(window),
                 resets_at=_reset_unix(window),
                 event="snapshot",
             )

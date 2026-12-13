@@ -10,6 +10,10 @@ TS = 1760000000
 # any stored field. Values are synthetic, never from a live cache file.
 EMAIL = "owner@private.invalid"
 ORG = "Acme-PRIVATE-SENTINEL"
+ACCOUNT_ID = "acct-PRIVATE-SENTINEL"
+TOKEN = "tok-PRIVATE-SENTINEL"
+SUB_ID = "sub-PRIVATE-SENTINEL"
+DOLLARS = "$9.99-USD-PRIVATE-SENTINEL"
 
 CAPTURED = "2026-10-16T12:00:00Z"
 
@@ -95,14 +99,15 @@ def fixture():
             "source": "pty",
             "account": {"email": EMAIL, "plan_type": "plus"},
         },
-        # geminiQuotaSnapshot with its free-form detail.
+        # geminiQuotaSnapshot with its free-form detail. The Gemini parser
+        # never sets WindowMinutes, so real caches carry 0 there.
         "gemini": {
             "captured_at": CAPTURED,
             "windows": [
                 {
                     "name": "spark",
                     "limit_id": "gemini_spark",
-                    "window_minutes": 1440,
+                    "window_minutes": 0,
                     "used_percent": 10.0,
                     "resets_at_unix": 1770600000,
                     "state": "ok",
@@ -110,7 +115,7 @@ def fixture():
                 {
                     "name": "pro",
                     "limit_id": "gemini_pro",
-                    "window_minutes": 10080,
+                    "window_minutes": 0,
                     "used_percent": None,
                     "state": "unknown",
                 },
@@ -207,6 +212,89 @@ class FizeauQuota(unittest.TestCase):
         row = self.tool_rows("grok")[0]
         self.assertIsNone(row["limit_id"])
         self.assertEqual(row["window"], "5h")
+
+    def test_duplicate_and_unnamed_windows_get_distinct_uids(self):
+        window = {"name": "5h", "limit_id": "five_hour", "used_percent": 1.0}
+        rows = fizeau_quota.events({"claude": {"windows": [dict(window), dict(window)]}}, TS)
+        self.assertEqual(len(rows), 2)
+        self.assertNotEqual(rows[0]["uid"], rows[1]["uid"])
+        unnamed = {"used_percent": 1.0}
+        rows = fizeau_quota.events({"grok": {"windows": [dict(unnamed), dict(unnamed)]}}, TS)
+        self.assertEqual(len(rows), 2)
+        self.assertIsNone(rows[0]["window"])
+        self.assertNotEqual(rows[0]["uid"], rows[1]["uid"])
+
+    def test_nonpositive_reset_unix_is_null(self):
+        rows = fizeau_quota.events(
+            {
+                "codex": {
+                    "windows": [
+                        {"name": "a", "resets_at_unix": 0, "used_percent": 1.0},
+                        {"name": "b", "resets_at_unix": -5, "used_percent": 1.0},
+                    ]
+                }
+            },
+            TS,
+        )
+        self.assertEqual([r["resets_at"] for r in rows], [None, None])
+
+    def test_missing_account_or_plan_type(self):
+        window = {"name": "5h", "used_percent": 1.0}
+        for account in (None, {}, {"email": EMAIL}, {"plan_type": "  "}):
+            cache = {"windows": [dict(window)]}
+            if account is not None:
+                cache["account"] = account
+            rows = fizeau_quota.events({"claude": cache}, TS)
+            self.assertEqual(len(rows), 1)
+            self.assertIsNone(rows[0]["plan"])
+
+    def test_missing_or_nonpositive_window_minutes_is_null(self):
+        rows = fizeau_quota.events(
+            {
+                "claude": {
+                    "windows": [
+                        {"name": "a", "used_percent": 1.0},
+                        {"name": "b", "window_minutes": 0, "used_percent": 1.0},
+                        {"name": "c", "window_minutes": -30, "used_percent": 1.0},
+                    ]
+                }
+            },
+            TS,
+        )
+        self.assertEqual([r["window_minutes"] for r in rows], [None, None, None])
+        # The fixture's Gemini caches carry the real parser's zero length.
+        for row in self.tool_rows("gemini"):
+            self.assertIsNone(row["window_minutes"])
+
+    def test_negative_used_percent_is_null(self):
+        rows = fizeau_quota.events(
+            {"grok": {"windows": [{"name": "5h", "used_percent": -1.0}]}}, TS
+        )
+        self.assertIsNone(rows[0]["used_percent"])
+
+    def test_identity_and_money_sentinels_not_stored(self):
+        # Go's decoder ignores unknown JSON keys, so a cache file can carry
+        # fields beyond AccountInfo; none of them may surface in a row.
+        cache = {
+            "captured_at": CAPTURED,
+            "windows": [{"name": "5h", "limit_id": "five_hour", "used_percent": 1.0}],
+            "source": "pty",
+            "account": {
+                "email": EMAIL,
+                "plan_type": "max",
+                "org_name": ORG,
+                "account_id": ACCOUNT_ID,
+                "access_token": TOKEN,
+                "subscription_id": SUB_ID,
+                "cost_usd": DOLLARS,
+            },
+        }
+        rows = fizeau_quota.events({"claude": cache}, TS)
+        stored = json.dumps(rows)
+        for secret in (EMAIL, ORG, ACCOUNT_ID, TOKEN, SUB_ID, DOLLARS):
+            self.assertNotIn(secret, stored)
+        for row in rows:
+            self.assertTrue(set(row) <= ALLOWED_KEYS, sorted(set(row) - ALLOWED_KEYS))
 
     def test_claude_headroom_counts_make_no_rows(self):
         # five_hour_remaining/_limit and weekly_remaining/_limit are counts,
