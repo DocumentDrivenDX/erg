@@ -516,6 +516,33 @@ class HubServiceTest(unittest.TestCase):
                     )
                     self.assertFalse(hub_store.closing_enabled(new_db))
 
+    def test_restore_refusal_never_unlinks_target_created_before_lock(self):
+        """A refused restore must never unlink hub.db even if restore created it before locking."""
+        self.seed_basic()
+        backup_file = Path(hub_service.backup(self.path, self.backup_dir, now=TS)["path"])
+        self.close_live()
+        self.path.unlink()
+
+        real_acquire = hub_service._acquire_exclusive
+
+        def race_before_lock(database):
+            # Another process initializes and commits newer data between creation and lock.
+            hub_store.initialize(database)
+            with closing(hub_store.connect(database)) as raced:
+                accept(raced, batch([call("x:raced", out=99)]))
+                hub_store.accept_work(raced, [job("j-raced")])
+            return real_acquire(database)
+
+        with patch.object(hub_service, "_acquire_exclusive", side_effect=race_before_lock):
+            with self.assertRaises(hub_service.RestoreRefusedError):
+                hub_service.restore(self.path, backup_file, now=TS + 10)
+
+        self.assertTrue(self.path.is_file(), "refused restore unlinked live hub.db")
+        with closing(store.open_readonly(str(self.path))) as db:
+            self.assertEqual(
+                db.execute("SELECT count(*), SUM(out) FROM calls").fetchall(), [(1, 99)]
+            )
+
     def test_backup_clock_set_back_keeps_new_backup_and_newest_real_data(self):
         """A clock set backward never prunes the backup just made and keeps newest real data."""
         hub_store.accept_work(self.db, [job("j1")])

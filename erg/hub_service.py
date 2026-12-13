@@ -704,7 +704,6 @@ def restore(
     created_target = False
     lock_conn = None
     staged_path = target.parent / f".hub-restore-{uuid.uuid4().hex}.tmp"
-    restored_in_place = False
     try:
         if live_state in ("missing", "empty", "healthy"):
             if live_state == "missing":
@@ -746,7 +745,6 @@ def restore(
                 _unlink_quiet(Path(str(target) + "-shm"))
             with closing(_open_readonly(staged_path)) as staged_src:
                 staged_src.backup(lock_conn)
-            restored_in_place = True
             lock_conn.execute("PRAGMA main.wal_checkpoint(TRUNCATE)")
             _validate_open_hub_db(lock_conn)
             _unlink_quiet(staged_path)
@@ -757,11 +755,6 @@ def restore(
             os.replace(staged_path, target)
     except BaseException:
         _unlink_quiet(staged_path)
-        if created_target and not restored_in_place:
-            if lock_conn is not None:
-                lock_conn.close()
-                lock_conn = None
-            _unlink_quiet(target)
         raise
     finally:
         if lock_conn is not None:
