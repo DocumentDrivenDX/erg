@@ -89,6 +89,14 @@ class HubScorecardTest(unittest.TestCase):
         hub_store.accept_work(self.db, fixture["work"][::-1])
         self.assert_periods(fixture)
 
+    def test_totals_survive_deletion(self):
+        """Check 5: at 101 days both scorecards stand and every stored call is gone."""
+        fixture, _ = self.setUp_fixture()
+        hub_store.accept_work(self.db, fixture["work"])
+        hub_store.close_expired(self.db, 1804809600)
+        self.assert_periods(fixture)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM calls").fetchone()[0], 0)
+
     def test_fixture_empty_period(self):
         fixture, _ = self.setUp_fixture()
         hub_store.accept_work(self.db, fixture["work"])
@@ -176,7 +184,7 @@ class HubScorecardTest(unittest.TestCase):
             self.assertNotIn(model, record.decode())
             accept(self.db, record)
         hub_store.accept_work(self.db, [job(model="private-project")])
-        self.assertEqual(self.db.execute("SELECT DISTINCT model FROM llm").fetchall(), [("other",)])
+        self.assertEqual(self.db.execute("SELECT name FROM models").fetchall(), [("other",)])
         self.assertNotIn(
             "private-project", self.db.execute("SELECT record FROM hub_jobs").fetchone()[0]
         )
@@ -197,9 +205,7 @@ class HubScorecardTest(unittest.TestCase):
         result = hub_scorecard.scorecard(self.db, TS, TS + 1)
         self.assertEqual((result["ambiguous_calls"], result["rows"][0]["calls"]), (1, 0))
 
-    def test_review_price_basis_survives_parent_call_deletion(self):
-        from erg import call_projection
-
+    def test_review_price_stays_when_the_parent_changes(self):
         child = "00000000-0000-4000-8000-000000000002"
         price_card = dict(
             reviewer_valuation="observed_parent_model_range.v1",
@@ -234,31 +240,22 @@ class HubScorecardTest(unittest.TestCase):
             hub_store.accept_work(self.db, [job(sessions=[dict(tool="codex", session=child)])])
             before = hub_scorecard.scorecard(self.db, TS, TS + 1)
             self.assertEqual(before["rows"][0]["cost_low_usd"], 1.0)
-            with self.db:
-                self.db.execute("DELETE FROM llm WHERE session=?", (SESSION,))
-            call_projection.run(self.db, budget=1)
-            self.assertEqual(
-                self.db.execute(
-                    "SELECT count(*) FROM call_winner_rows WHERE session=?", (SESSION,)
-                ).fetchone()[0],
-                0,
-            )
+            accept(self.db, batch([dict(parent_call, model="other")], first=4, revision=4))
+            self.assertEqual(self.db.execute("SELECT count(*) FROM review_prices").fetchone()[0], 1)
             self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), before)
 
     def test_scorecard_uses_one_snapshot_while_usage_is_committed(self):
         from contextlib import closing
 
-        from erg import rates
-
         hub_store.accept_work(self.db, [job()])
-        original_load = rates.load
+        linked_sessions = hub_scorecard._linked_sessions
 
-        def commit_usage(db):
-            with closing(hub_store.connect(self.path, initialize=False)) as writer:
+        def commit_usage(*args):
+            with closing(hub_store.connect(self.path)) as writer:
                 accept(writer, batch([call()]))
-            return original_load(db)
+            return linked_sessions(*args)
 
-        with patch.object(rates, "load", side_effect=commit_usage):
+        with patch.object(hub_scorecard, "_linked_sessions", side_effect=commit_usage):
             result = hub_scorecard.scorecard(self.db, TS, TS + 1)
         self.assertEqual(result["rows"][0]["calls"], 0)
         self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"][0]["calls"], 1)
@@ -355,8 +352,7 @@ class HubScorecardTest(unittest.TestCase):
 
         def saved_prices():
             return sorted(
-                json.loads(raw)["low_usd"]
-                for (raw,) in self.db.execute("SELECT valuation FROM hub_review_prices")
+                float(low) / 1e6 for (low,) in self.db.execute("SELECT low FROM review_prices")
             )
 
         target = reviewer("x:target-review", child)

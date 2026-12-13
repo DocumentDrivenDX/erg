@@ -1,7 +1,7 @@
 ---
 ddx:
   id: TD-002
-  status: proposed
+  status: accepted
   authoring:
     home: repo
   links: [erg.architecture, erg.central-delivery, erg.adr.004]
@@ -12,7 +12,8 @@ ddx:
 
 `erg hub` is one small Python process that accepts usage figures from the owner's
 computers, accepts job and review results from Dispatcher, and answers one scorecard
-query. The store is SQLite ([ADR-004](../adr/ADR-004-self-hosted-store.md)). It is named
+query. The store is SQLite ([ADR-004](../adr/ADR-004-self-hosted-store.md)), laid out as in
+[section 9](#9-storage-layout). The owner accepted that layout on 2026-12-12. It is named
 "hub" because `erg serve` and `erg/server.py` are already the local dashboard.
 
 Not included: prompts and replies, user accounts, multiple owners, a public address,
@@ -33,8 +34,8 @@ flowchart LR
 |---|---|---|
 | Wire format | `erg/delivery_protocol.py`: batches, digests, limits | — |
 | Receiver | `receiver.py` rules: identity match, receipt, resend check | `auth.py` (Entra), `blob.py`, `function_app.py` |
-| Processing | `unified.normalize`, `store.ingest`; SQLite reference in `canonical.py` | `processor.py`, `zerobus.py`, `ddl.py`, `ldp_*`, spool discovery, run gate |
-| Reporting | `session_usage.py`, `rates.py`, the report modules | `databricks.py`, the fetch half of `cloud_dashboard.py` |
+| Processing | `unified.normalize` to check identities and hashes; the tables are the hub's own | `processor.py`, `zerobus.py`, `ddl.py`, `ldp_*`, spool discovery, run gate |
+| Reporting | `rates.py` for the price card and its tiers; the scorecard is the hub's own | `databricks.py`, the fetch half of `cloud_dashboard.py` |
 | Sending | HTTPS transport in `delivery_client.py` | Token helper and enrollment for managed Macs |
 
 **The seam is the CONTRACT-006 batch.** Everything before it is shared; each destination
@@ -45,10 +46,6 @@ storage interface is added: there would be only one implementation on each side.
 A separate sender is required. The existing delivery journal supports one destination
 and, once enrolled, queues retained conversation bodies. The hub sender instead reads
 the content-free `observations` table and never opens `history_events`.
-
-A throwaway check confirmed the path: 500 reduced calls went through the existing wire
-code and `report_delivery.apply` into a new ledger in 0.17 s. Resending them changed
-nothing, and the same call arriving from a second computer was counted once.
 
 ## 2. Sending
 
@@ -90,8 +87,26 @@ stops with a message. Because both sides use one field list and the hub is upgra
 a 422 means the hub is too old, not that one record is odd. The sender retries the same
 batch hourly. There is no set-aside list.
 
-The generation and resync rule is part of the same contract section: see [CONTRACT-006,
-Sender positions and generations](../contracts/CONTRACT-006-central-delivery.md#sender-positions-and-generations).
+The generation and resync rule is part of the same contract section: see [CONTRACT-006, Sender
+positions and
+generations](../contracts/CONTRACT-006-central-delivery.md#sender-positions-and-generations).
+
+### Sender configuration
+
+Enrollment writes a private JSON file for `erg hub send --config PATH`. During
+slice 1e tests supply that file directly. The sender requires a regular file
+owned by the current user with no group or other permissions. Its fields are:
+
+| Fields | Meaning |
+|---|---|
+| `origin`, `ca_file`, `token` | HTTPS origin, trust certificate path, and sender bearer token |
+| `enrollment_id`, `installation_id`, `destination_generation` | Assigned wire identities and decimal generation string |
+| `local_machine`, `ledger`, `state` | Local collector identity, source ledger path, and separate sender SQLite state path |
+
+Paths can be relative to the configuration file. The sender reads only observations
+from the source ledger. It attempts at most one batch per invocation and reuses
+pending bytes on later invocations. Configuration and tokens are excluded from
+output. Slice 1e requires numeric loopback endpoints.
 
 ### Offline, clocks and old versions
 
@@ -116,12 +131,13 @@ later version of the field list.
 
 ### Session IDs
 
-Codex and Copilot readers start with a file or folder name as the session ID and keep it
-when the log has no ID of its own (`erg/collect.py`, `collect_codex` and
-`collect_copilot`); Claude does the same for a log without `sessionId`. A separator check
-misses these. The rule is instead an exact shape per agent. Anything else is skipped whole
-and counted by reason, never repaired or hashed. The shapes themselves are contract rules
-now: see [CONTRACT-006, Self-hosted profile: Fields and shapes](../contracts/CONTRACT-006-central-delivery.md#fields-and-shapes).
+Codex and Copilot readers start with a file or folder name as the session ID and keep it when
+the log has no ID of its own (`erg/collect.py`, `collect_codex` and `collect_copilot`); Claude
+does the same for a log without `sessionId`. A separator check misses these. The rule is
+instead an exact shape per agent. Anything else is skipped whole and counted by reason, never
+repaired or hashed. The shapes themselves are contract rules now: see [CONTRACT-006,
+Self-hosted profile: Fields and
+shapes](../contracts/CONTRACT-006-central-delivery.md#fields-and-shapes).
 
 - Call and session UIDs follow the opaque identity rules in CONTRACT-006.
 - A non-empty `parent_session` that fails its agent's shape is sent as empty.
@@ -131,10 +147,11 @@ A file whose name is itself a UUID still passes. For these agents that UUID is t
 ID, so it reveals nothing more. Any other agent, plus `local` and `gateway` records, is
 skipped until a later slice adds its row here with a test.
 
-UUID shape checks use the lower-case hexadecimal 8-4-4-4-12 form. Usage times are positive whole seconds. Optional token fields accept a
-nonnegative SQLite integer or null. Optional labels use the collector's fixed values:
-`main`, `subagent`, `review` and `compaction` for kind, and `observed`, `unknown`
-and `summary_only` for usage status. Missing optional fields stay missing on the wire.
+UUID shape checks use the lower-case hexadecimal 8-4-4-4-12 form. Usage times are positive
+whole seconds. Optional token fields accept a nonnegative SQLite integer or null. Optional
+labels use the collector's fixed values: `main`, `subagent`, `review` and `compaction` for
+kind, and `observed`, `unknown` and `summary_only` for usage status. Missing optional fields
+stay missing on the wire.
 
 Sending starts with usage from the moment of joining. `erg hub join --since DATE` includes
 earlier retained usage, and changes nothing about what fields are sent.
@@ -156,8 +173,9 @@ or none.
 
 ### Rules
 
-The work, review and scorecard rules are contract rules now: see [CONTRACT-006,
-Self-hosted profile: Work, review and scorecard rules](../contracts/CONTRACT-006-central-delivery.md#work-review-and-scorecard-rules).
+The work, review and scorecard rules are contract rules now: see [CONTRACT-006, Self-hosted
+profile: Work, review and scorecard
+rules](../contracts/CONTRACT-006-central-delivery.md#work-review-and-scorecard-rules).
 
 Times in work and scorecard queries may be any signed SQLite integer UTC
 second. Session links are an unordered set. Lower work revisions are ignored before
@@ -188,15 +206,10 @@ when a subagent used another model. `erg hub scorecard --days 30` prints the sam
 `ambiguous_calls` counts calls in sessions touched by a job in the period, so it must not be
 added across periods. Dollars are list-price estimates rounded to six places, not bills.
 
-Read eligible copies using `session_usage.CALL_COLS` and apply the CONTRACT-006
-listed-session preference before the existing winner order. Use `rates` to value
-calls and aggregate prices. The rate card uses the newest price for each model,
-so standard calls can be repriced until settled. A review call saves its first
-valuation based on its own parent session, together with its model basis, per
-machine and call revision in the same write transaction. A fallback estimate from
-other parent sessions is provisional. Later usage from the call's own parent can
-supply the durable valuation. A corrected call revision recomputes its basis.
-Settling and deletion must keep the basis as long as its review call is retained.
+A copy counts when its usage is observed or a main token field is missing. Apply the
+CONTRACT-006 listed-session preference first. Then the best copy has the most output, then the
+latest time, then the first computer ID.
+[Section 9](#prices-and-reviews) says how prices, review calls and rounding work.
 
 [The golden fixture](TD-002-scorecard-fixture.md) fixes the input and expected numbers for
 every work rule, and is built before any code.
@@ -206,22 +219,8 @@ jobs, reviews and time still work, while tokens and cost stay unknown.
 
 ### Keeping totals when calls are deleted
 
-ADR-004 sets raw call retention at 90 days and keeps scorecard totals indefinitely.
-
-1. A job is settled once it is not open and finished more than 90 days ago. The daily task
-   saves its call count, tokens, known cost and unpriced count. When the last job on a
-   session settles, that session's ambiguous count is saved once and stays fixed. From then
-   on the scorecard reads those saved values. Its sessions and finish time can no longer
-   change (409); reviews still can.
-2. A call is deleted when it is more than 90 days old and no unsettled job can claim its
-   session. Its copies, revision entry and observation go in the same transaction.
-3. A call that already meets rule 2 on arrival is acknowledged and counted, but not stored,
-   so a resync cannot bring deleted calls back. Usage that arrives after a job is settled
-   does not change it.
-
-Jobs, reviews and session links are small and kept. A job left open keeps its calls, so
-status lists jobs open for more than 90 days. SQLite reuses the freed space, so the file
-levels off without being rebuilt.
+See [Closing in section 9](#closing-settling-and-deleting-together). A job left open keeps its
+calls.
 
 ## 5. Who can read it
 
@@ -244,7 +243,7 @@ because it has no login. Even on loopback, any program running on the host could
 | Program | Wheel in its own environment, `~/.local/share/erg-hub/venv-VERSION`; no third-party packages |
 | Data | `hub.db` (usage and jobs) and `access.db` (tokens, revocations, generations) in `~/.local/share/erg-hub/`; folder `0700`, files `0600`, local disk |
 | Service | `~/.config/systemd/user/erg-hub.service`, running as the owner, `Restart=on-failure` |
-| Limits | `MemoryMax=512M`, `CPUQuota=50%`, `Nice=10`, idle disk priority, at most 8 requests at once |
+| Limits | `MemoryMax=512M`, `CPUQuota=50%`, `Nice=10`, idle disk priority, at most 16 requests at once, of which 8 batches |
 | Address | Private-network address and port given at install; refuses `0.0.0.0` and a port in use |
 | Disk guard | New data gets 503 below 5 GB free; a backup is skipped, with a warning, unless the ledger's size plus 5 GB is free |
 | Disk budget | Nine times `hub.db` (live, seven backups, one being written) plus 1 GB for the write-ahead log; see ADR-004 |
@@ -281,24 +280,23 @@ reviews and usage from retired computers would be gone.
 | Module | Responsibility | May import |
 |---|---|---|
 | `erg/hub_fields.py` | Allowlist and reduction, shared by both sides | `unified` |
-| `erg/hub_store.py` | Batches, revisions, jobs; one write transaction at a time | `store`, `call_projection`, `rates`, `session_usage`, protocol, fields |
+| `erg/hub_prices.py` | Exact prices, tiers and rounding | `rates`, fields |
+| `erg/hub_calls.py` | Calls, sessions, totals and review prices inside a transaction | fields, prices |
+| `erg/hub_store.py` | Tables, batches, receipts, jobs; one write transaction at a time | hub calls and prices, protocol, fields |
 | `erg/hub_access.py` | `access.db`: tokens, revocations, generations | Standard library |
-| `erg/hub_scorecard.py` | The scorecard query, settling and deletion | `session_usage`, `rates`, fields |
-| `erg/hub_http.py` | HTTPS routes and limits | hub store, access and scorecard |
+| `erg/hub_scorecard.py` | The scorecard query | hub calls and prices, fields |
+| `erg/hub_http.py` | HTTPS routes and limits | hub store, prices, access and scorecard; `store` to open for reading |
 | `erg/hub_send.py` | Local position, saved batch, retry, resync | fields, protocol, `delivery_client` |
 | `erg/hub_service.py` | Install, upgrade, backup, restore, removal | hub store and access |
 
 These live in `erg/` so the normal wheel installs them. They use only the standard library
 and Python 3.8. Nothing in the existing package imports them except `cli.py`.
-`hub.db` is a normal erg ledger plus `hub_*` tables. The hub drains the existing
-call-winner queue before the receipt commits so projection failures roll back with
-the receipt and a retry can safely apply the same bytes.
+`hub.db` holds only the tables in [section 9](#9-storage-layout). A file of another kind or
+version is refused at start.
 
 All writes take one process-wide lock and `BEGIN IMMEDIATE`, so they happen one at a time.
-One transaction holds the revision entries, `store.ingest(..., transaction=False)`, the new
-position and the receipt. A crash or full disk leaves all of them or none. A throwaway
-check on the current code confirmed that both a raised error and SQLite's "disk is full"
-roll back `llm`, `observations` and the winner queue together.
+One transaction holds the calls, totals, review prices, new position and receipt. A crash or
+full disk leaves all of them or none.
 
 Generations use the decimal spelling issued by the hub. A higher generation can start
 at delivery sequence 1 and its revisions take precedence over all earlier generations.
@@ -306,9 +304,10 @@ A newer usage revision replaces the complete reduced observation, including a
 downward correction to usage. The local ledger's streamed-fragment merge rules apply
 before sending, while the existing winner rule still chooses across computers.
 
-TLS handshakes run in worker threads with a timeout, so one stalled client cannot block
-others. `delivery_client.HTTPS` needs an optional trusted-certificate argument. Logs contain
-counts and error codes, never payloads or tokens.
+Each worker has a ten-second deadline from the start of its TLS handshake through
+the end of request headers and body. The hub checks the token and role before
+reading a body. `delivery_client.HTTPS` accepts a TLS context created by the hub
+sender from its trust certificate. Request payloads and tokens stay out of logs.
 
 ## 8. Wire reference
 
@@ -320,3 +319,159 @@ work record limits are defined there.
 
 Slices, tests and status are in the
 [implementation plan](../../04-build/implementation-plan.md#self-hosted-server).
+
+## 9. Storage layout
+
+Accepted by the owner on 2026-12-12. Built so far: the tables, writing, prices and scorecard.
+Closing, restore and the release gate come next, and their sections below are the plan for them.
+
+### Identities
+
+| Thing | Identity |
+|---|---|
+| Call | Agent and call ID. Its key is the full SHA-256 of the two, with a zero byte between |
+| Copy of a call | Call key and computer |
+| Session | Agent and session ID |
+| Job; review | `job_id`; `job_id` and round |
+| Batch | Computer, generation and batch ID, with its full digest |
+
+- A copy's **version** is its generation, then its revision. A higher version replaces the
+  copy, and a lower one is ignored. The same version with the same full 32-byte content hash is
+  a repeat. With a different hash, the whole batch is refused and nothing from it is stored.
+- The agent code and model name are stored exactly as received. Aliases are resolved only when
+  looking up a price.
+
+### Tables
+
+| Table | Holds |
+|---|---|
+| `calls` | One row per copy: key, computer, version, content hash, session, time, model, kind, usage status, seven token counts and the `apart` mark. Plain row number; unique index on key and computer; index on session, computer and model; index on session for `apart` calls |
+| `session_totals` | Calls and tokens per session, model and price group. Always equal to what `calls` would give, so it can be rebuilt |
+| `sessions`, `session_copies` | Session identity and agreed parent; each computer's version and parent. The other session fields are checked and then dropped, since nothing reads them |
+| `models` | Model names, and the tier boundaries that their totals are grouped by |
+| `review_prices`, `review_models` | The saved price of a review call; all parent models seen |
+| `closed_calls` | Next delivery. Only the keys of deleted calls |
+| `closed_jobs`, `closed_ambiguous` | Next delivery. Saved figures, see below |
+| `hub_jobs`, `hub_reviews` | One JSON record per job and per review round |
+| `computers`, `receipts` | Position per computer; digest and first and last sequence per batch |
+
+A scorecard reads totals, and works out four kinds of call one by one. The first three carry
+the `apart` mark and are not in the totals:
+
+- a call whose counted copies lie in several sessions;
+- a review call;
+- a call with more than 2³² tokens of one kind. SQLite would round a sum beyond 64 bits;
+- every call of a session that several jobs can claim.
+
+### Writing
+
+1. After the token check, at most eight batches may wait, with their bodies unread. One more
+   gets 503. One batch at a time is read, checked and committed.
+2. The server holds 16 connections, so eight stay free for scorecards and work. Further
+   connections wait in the system's queue. None is closed without a reply by the server's own
+   choice. Every connection still has the ten-second deadline, and a batch whose turn does not
+   come in time gets 503.
+3. Check the whole batch first: receipt, position, versions and conflicts. Then write calls,
+   totals, position and receipt in one commit with `synchronous=FULL`.
+4. The writer keeps one connection, with a 64 MB cache, and checkpoints at 64 MB.
+
+**Retry after a timeout.** The sender resends the same bytes under the same batch ID. If the
+first attempt committed, its digest is there and the same receipt is built again from the
+batch. If not, nothing of it is there. A retry cannot overlap the first attempt, because
+batches run one at a time. Work requests are safe to repeat through their revisions.
+
+### Prices and reviews
+
+- Prices are exact decimals and tokens are whole numbers. Costs are added without rounding and
+  rounded once, per scorecard row, to six places, with halves going to the even digit.
+- A **price group** is the price tier by prompt size, plus whether there are cache reads and
+  cache writes. Calls with unknown tokens form their own group. Within a group the price is
+  linear, so a total can be priced like its calls.
+- The price card is read when the server starts. If a tier boundary moved, the server logs it
+  and rebuilds `session_totals` before it answers anything. Nothing is regrouped while running.
+  A process that uses another card than the totals were grouped for gets 503, not wrong costs.
+- A **review call** (`codex-auto-review`) costs the lowest to the highest price among the
+  models its own parent session used on that computer, whether or not that computer's copy is
+  the one counted. This is saved, unrounded, with the models it came from, in the commit where
+  each of those models first has a price, or at a server start after the price card changed. It
+  then stays fixed, unless the review call itself is corrected. Until then the scorecard shows
+  a provisional range from all parent models seen on any computer. That list only grows, so
+  closing keeps its names.
+
+### Closing: settling and deleting together
+
+Ninety days is the least a call is kept. It stays longer while anything can still claim it.
+
+A **group** is a set of jobs and sessions joined by job links, by parent sessions or by calls
+they share. The daily task closes a group when every job in it is finished, failed or cancelled and
+ended more than 90 days ago, and every call in it is more than 90 days old. A session that
+no job claims is closed the same way. One commit per group then:
+
+1. saves the figures of its unsettled jobs;
+2. moves the call keys to `closed_calls`;
+3. deletes the calls, totals and review prices.
+
+**The rule after that: a closed call never counts again.** Any record with a key in
+`closed_calls`, from any computer, with any date, session or version, is acknowledged and
+changes nothing. This needs no age check. A very old call that was never seen before is simply
+stored, and closed by a later daily task.
+
+**What is saved.** Per job: calls, the four token sums, `unknown_token_calls`,
+`other_model_calls`, priced and unpriced calls, and the exact low and high known cost at the
+card then in force. `closed_ambiguous` keeps, for each set of competing jobs, how many calls no
+job got, so each is still counted once in a period. Job, time and review columns come from the
+job and review records, which stay. Reviews can still change. A settled job's other fields
+cannot; trying gets 409.
+
+**A settled job and an open job sharing a session.**
+
+- If the open job was known, they are one group. Neither is settled until both can be.
+- If a job is linked to a closed session later, the settled job keeps its saved figures. The
+  new job gets only calls that arrive later and fall to it under the usual time rule.
+- A late call that falls to a settled job is not added to it. `erg hub status` counts these.
+
+So a computer that stays offline for over 90 days can bring usage too late for settled jobs.
+Status lists groups held open for more than 90 days, and the job or call that holds each.
+
+### Restore
+
+A restored backup may lack closings, corrections and jobs made since. Restoring turns closing
+off. Every computer resyncs, and Dispatcher resends jobs and reviews changed since the backup.
+The owner turns closing on again when all have caught up, so that no group closes with calls
+missing. Jobs settled after the backup are then settled again from the resent calls. Their usage
+is the same. Their cost is too, unless the price card changed in between. Calls that only a
+retired computer held, and that are newer than the backup, are lost.
+
+### Proof that results are the same
+
+`tests/hub_reference.py` is the first version, on the local ledger's tables, with the exact
+pricing above. `tests/test_hub_comparison.py` feeds both versions the same random records and
+requires **identical** output, with no tolerance. It also recomputes the session totals after
+every step, and it fails if a case in its list never occurred. The first version never deletes
+anything, so it is the reference for closing too. The test covers:
+
+- repeats, corrections, copies on several computers, shared sessions, changed parents, resync;
+- missing and null values, unknown and unpriced models, review calls with and without a parent;
+- price changes, including a moved tier boundary. Closed jobs are compared at the card in force
+  when they closed;
+- next delivery: closing, then for closed calls: repeats, changed dates, moved sessions and new
+  job links. The saved figures must not change.
+
+The golden fixture passes checks 1 to 4. Check 5 comes with closing.
+
+### What is left
+
+| Work | Days |
+|---|---:|
+| Closing, with its part of the comparison test | 3 |
+| Release gate: full load with closing and backup, run and repeat | 2 |
+| **Recovery proof: kill tests, restore and resync** | **3** |
+| Review and fixes | 2 |
+| **Total** | **10** |
+
+The recovery proof needs the resync route from slice 2 and the backup and restore commands from
+slice 3. Building those is planned there and is not in this estimate. There is no real data to
+migrate.
+
+Left out on purpose: a second database, grouped commits and day-based row numbers. Day-based
+numbers return only if plain deletion fails the gate.
