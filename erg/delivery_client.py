@@ -12,9 +12,10 @@ from . import delivery_protocol as wire
 
 
 class DeliveryError(ValueError):
-    def __init__(self, message, code=None):
+    def __init__(self, message, code=None, reason=None):
         super().__init__(message)
         self.code = code
+        self.reason = reason
 
 
 def endpoint(url):
@@ -88,13 +89,46 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+HUB_ERRORS = frozenset(
+    (
+        "length_required",
+        "too_large",
+        "bad_request",
+        "unauthorized",
+        "forbidden",
+        "upgrade_required",
+        "resync_required",
+        "unsupported_record",
+        "conflict",
+        "unavailable",
+    )
+)
+
+
+def _hub_error(error):
+    try:
+        value = wire.decode(error.read(4097))
+    except (wire.ProtocolError, OSError):
+        return None
+    reason = value.get("error") if isinstance(value, dict) else None
+    return reason if isinstance(reason, str) and reason in HUB_ERRORS else None
+
+
 class HTTPS:
-    def __init__(self, origin, token_provider):
+    def __init__(self, origin, token_provider, *, context=None):
         self.origin = endpoint(origin)
         self.token_provider = token_provider
-        self.opener = urllib.request.build_opener(NoRedirect)
+        self.private_ca = context is not None
+        if context is None:
+            self.opener = urllib.request.build_opener(NoRedirect)
+        else:
+            self.opener = urllib.request.build_opener(
+                NoRedirect,
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPSHandler(context=context),
+            )
 
-    def request(self, path, data=None, digest=None):
+    def request(self, path, data=None, digest=None, *, expected=None, sent_at=None, version=None):
         if not path.startswith("/v1/") or "://" in path:
             raise DeliveryError("invalid broker route")
         headers = {"Authorization": "Bearer " + self.token_provider()}
@@ -102,13 +136,18 @@ class HTTPS:
             headers["Content-Type"] = "application/json"
         if digest is not None:
             headers["X-Erg-Batch-SHA256"] = digest
+        if sent_at is not None:
+            headers["X-Erg-Sent-At"] = str(sent_at)
+        if version is not None:
+            headers["X-Erg-Version"] = version
         request = urllib.request.Request(
             self.origin + path,
             data=data,
             headers=headers,
             method="POST" if data is not None else "GET",
         )
-        expected = 202 if data is not None else 200
+        if expected is None:
+            expected = 202 if data is not None else 200
         try:
             with self.opener.open(request, timeout=30) as response:
                 if response.status != expected:
@@ -116,15 +155,21 @@ class HTTPS:
                 maximum = 65536 if data is not None else 8 * 1024 * 1024
                 body = response.read(maximum + 1)
         except urllib.error.HTTPError as error:
-            raise DeliveryError("broker HTTP %d" % error.code, code=error.code) from None
+            with error:
+                reason = _hub_error(error) if self.private_ca else None
+            raise DeliveryError(
+                reason or "broker HTTP %d" % error.code, error.code, reason
+            ) from None
         except (OSError, urllib.error.URLError):
             raise DeliveryError("broker unavailable") from None
         if len(body) > maximum:
             raise DeliveryError("oversized broker response")
         return wire.decode(body)
 
-    def submit(self, raw, digest):
-        return self.request("/v1/batches", data=raw, digest=digest)
+    def submit(self, raw, digest, *, sent_at=None, version=None):
+        return self.request(
+            "/v1/batches", data=raw, digest=digest, sent_at=sent_at, version=version
+        )
 
     def status(self, batch_id=None, limit=100, cursor=None):
         query = dict(limit=limit)

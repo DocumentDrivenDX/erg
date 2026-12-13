@@ -1,35 +1,38 @@
 """Transactional usage delivery and Dispatcher work storage."""
 
 import json
+import os
 import re
 import shutil
 import sqlite3
+import sys
 import threading
-from contextlib import contextmanager, nullcontext
+import uuid
+from contextlib import closing, contextmanager
 from pathlib import Path
 
-from . import call_projection, delivery_protocol, hub_fields, rates, session_usage, store
+from . import delivery_protocol, hub_calls, hub_fields, hub_prices, hub_scorecard
 from .hub_fields import HubError
 
 _WRITER = threading.Lock()
 MIN_FREE_BYTES = 5_000_000_000
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS hub_positions(
- machine TEXT PRIMARY KEY, generation INTEGER NOT NULL, delivered_through INTEGER NOT NULL
+CACHE_KIB = 64 * 1024
+CHECKPOINT_PAGES = 16384  # 64 MB
+LAYOUT = 1
+RETENTION_SECONDS = 90 * 86400
+_TERMINAL = ("finished", "failed", "cancelled")
+SCHEMA = (
+    hub_calls.SCHEMA
+    + """
+CREATE TABLE IF NOT EXISTS computers(
+ id INTEGER PRIMARY KEY, machine TEXT NOT NULL UNIQUE, generation INTEGER NOT NULL,
+ delivered_through INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS hub_receipts(
- machine TEXT NOT NULL, generation INTEGER NOT NULL, batch_id TEXT NOT NULL,
- digest TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(machine,generation,batch_id)
-);
-CREATE TABLE IF NOT EXISTS hub_revisions(
- record_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, revision INTEGER NOT NULL,
- content_hash TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS hub_review_prices(
- machine TEXT NOT NULL, uid TEXT NOT NULL, valuation TEXT NOT NULL, PRIMARY KEY(machine,uid)
-);
-CREATE INDEX IF NOT EXISTS hub_calls_by_session ON llm(tool,session,uid);
-CREATE INDEX IF NOT EXISTS hub_review_calls ON llm(machine,uid) WHERE model='codex-auto-review';
+CREATE TABLE IF NOT EXISTS receipts(
+ computer INTEGER NOT NULL, generation INTEGER NOT NULL, batch_id BLOB NOT NULL,
+ digest BLOB NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL,
+ PRIMARY KEY(computer,generation,batch_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS hub_jobs(
  job_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, record TEXT NOT NULL
 );
@@ -37,26 +40,59 @@ CREATE TABLE IF NOT EXISTS hub_reviews(
  job_id TEXT NOT NULL, round INTEGER NOT NULL, revision INTEGER NOT NULL,
  record TEXT NOT NULL, PRIMARY KEY(job_id,round)
 );
-CREATE INDEX IF NOT EXISTS hub_session_identity ON sessions(tool,session,parent_session);
-CREATE INDEX IF NOT EXISTS hub_session_children ON sessions(tool,parent_session,session);
+CREATE TABLE IF NOT EXISTS hub_job_sessions(
+ job_id TEXT NOT NULL, tool TEXT NOT NULL, session TEXT NOT NULL,
+ PRIMARY KEY(job_id, tool, session)
+);
+CREATE INDEX IF NOT EXISTS hub_job_sessions_by_session ON hub_job_sessions(tool, session);
 """
+)
 JOB_AGENTS = tuple(hub_fields.SESSION_SHAPES)
 JOB_FIELDS = set("type job_id revision agent model started_at finished_at outcome sessions".split())
 REVIEW_FIELDS = set("type job_id round revision verdict reviewed_at".split())
 
 
-def connect(path, initialize=True):
-    """Open a thread-owned connection. Initialize once before serving requests."""
-    with _WRITER if initialize else nullcontext():
-        db = store.connect(str(Path(path).resolve()), initialize=initialize)
-        try:
-            db.execute("PRAGMA synchronous=FULL")
-            if initialize:
-                db.executescript(SCHEMA)
-        except BaseException:
-            db.close()
-            raise
+def connect(path):
+    """Open a writing connection. Writers in this process take turns through one lock."""
+    path = os.path.abspath(path)
+    os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+    db = sqlite3.connect(path, timeout=30, check_same_thread=False)
+    try:
+        for setting in (
+            "journal_mode=WAL",
+            "synchronous=FULL",
+            f"cache_size=-{CACHE_KIB}",
+            f"wal_autocheckpoint={CHECKPOINT_PAGES}",
+        ):
+            db.execute("PRAGMA " + setting)
+    except BaseException:
+        db.close()
+        raise
     return db
+
+
+def close(db):
+    with _WRITER:
+        db.close()
+
+
+def initialize(path, card=None):
+    """Create the tables and bring totals and review prices in line with the price card.
+
+    Run this once before serving requests.
+    """
+    with closing(connect(path)) as db, _WRITER:
+        layout = db.execute("PRAGMA user_version").fetchone()[0]
+        if layout != LAYOUT and db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+            raise ValueError("this file does not hold a hub store of this version")
+        db.executescript(SCHEMA)
+        db.execute(f"PRAGMA user_version={LAYOUT}")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            _fill_job_sessions(db)
+            moved = hub_calls.adopt_card(db, card or hub_prices.load())
+    if moved:
+        print("hub: price tiers moved, regrouped totals:", *sorted(moved), file=sys.stderr)
 
 
 @contextmanager
@@ -93,6 +129,8 @@ def _decode_batch(raw, digest, enrollment, machine, generation):
         raise HubError(413, "too_large")
     try:
         value = delivery_protocol.validate_batch(raw, digest)
+    except delivery_protocol.BatchItemLimitError:
+        raise HubError(413, "too_large") from None
     except delivery_protocol.ProtocolError as error:
         code = "upgrade_required" if str(error) == "unsupported protocol version" else "bad_request"
         raise HubError(400, code) from None
@@ -110,23 +148,19 @@ def _decode_batch(raw, digest, enrollment, machine, generation):
     return value
 
 
-def _position(db, machine, generation):
-    previous = db.execute(
-        "SELECT generation,delivered_through FROM hub_positions WHERE machine=?", (machine,)
+def _computer(db, machine, generation):
+    """Return this computer's number and how far this generation was delivered."""
+    row = db.execute(
+        "SELECT id,generation,delivered_through FROM computers WHERE machine=?", (machine,)
     ).fetchone()
-    if previous and previous[0] > generation:
+    if row is None:
+        return None, 0
+    if row[1] > generation:
         raise HubError(409, "resync_required")
-    return previous[1] if previous and previous[0] == generation else 0
+    return row[0], row[2] if row[1] == generation else 0
 
 
-def _revision(db, record_id):
-    return db.execute(
-        "SELECT generation,revision,content_hash FROM hub_revisions WHERE record_id=?",
-        (record_id,),
-    ).fetchone()
-
-
-def _stage_usage(db, items, machine, generation):
+def _stage_usage(db, items, machine, computer, generation):
     """Validate the entire batch before the disk guard and select revisions to write."""
     pending = {}
     for item in items:
@@ -139,106 +173,82 @@ def _stage_usage(db, items, machine, generation):
         if not isinstance(record, dict):
             raise HubError(400, "bad_request")
         event = hub_fields.validate_record(record, machine)
+        # Before the version check: a missing row would otherwise be stored as new.
+        if hub_calls.closed_call(db, event):
+            _add_late(db, 1, *(_token(event, field) for field in hub_fields.MAIN_TOKENS))
+            continue
         record_id = record["record_id"]
         previous = pending.get(record_id)
-        before = previous[0] if previous else _revision(db, record_id)
-        current = (generation, record["record_revision"], record["body"]["content_hash"])
+        before = previous[0] if previous else hub_calls.previous_version(db, computer, event)
+        current = (
+            generation,
+            record["record_revision"],
+            bytes.fromhex(record["body"]["content_hash"]),
+        )
         if before and current[:2] <= before[:2]:
             if current[:2] == before[:2] and current[2] != before[2]:
                 raise HubError(409, "conflict")
             continue
         original = previous[2] if previous else before
         pending[record_id] = (current, event, original)
-    return pending
+    return list(pending.values())
 
 
-def _save_review_prices(db):
-    fields = ",".join("l." + field for field in session_usage.CALL_COLS)
-    cursor = db.execute(
-        f"SELECT {fields} FROM llm l WHERE l.model='codex-auto-review' AND NOT EXISTS("
-        "SELECT 1 FROM hub_review_prices p WHERE p.machine=l.machine AND p.uid=l.uid)"
-    )
-    card = None
-    for values in cursor:
-        call = dict(zip(session_usage.CALL_COLS, values))
-        if any(call[field] is None for field in hub_fields.MAIN_TOKENS):
-            continue
-        if card is None:
-            card = rates.load(db)
-        valuation = rates.value(call, card)
-        if valuation is not None and valuation.get("comparison_scope") == "own_parent_session":
-            db.execute(
-                "INSERT INTO hub_review_prices VALUES(?,?,?)",
-                (call["machine"], call["uid"], json.dumps(valuation)),
-            )
+def _apply_usage(db, machine, computer, generation, last, pending, card):
+    if computer is None:
+        computer = db.execute(
+            "INSERT INTO computers(machine,generation,delivered_through) VALUES(?,?,?)",
+            (machine, generation, last),
+        ).lastrowid
+    else:
+        db.execute(
+            "UPDATE computers SET generation=?,delivered_through=? WHERE id=?",
+            (generation, last, computer),
+        )
+    hub_calls.Writer(db, computer, card).apply(pending)
+    return computer
 
 
-def _apply_usage(db, machine, pending):
-    lines = []
-    for record_id, (current, event, before) in pending.items():
-        db.execute("INSERT OR REPLACE INTO hub_revisions VALUES(?,?,?,?)", (record_id, *current))
-        if before and before[2] == current[2]:
-            continue
-        if before:
-            # The ordinary local ledger merges streamed fragments and session metadata.
-            # An accepted hub revision is already a complete reduced observation.
-            table = "llm" if event["t"] == "llm" else "sessions"
-            db.execute(f"DELETE FROM {table} WHERE machine=? AND uid=?", (machine, event["uid"]))
-            db.execute("DELETE FROM observations WHERE event_id=?", (record_id,))
-            if event["t"] == "llm":
-                db.execute(
-                    "DELETE FROM hub_review_prices WHERE machine=? AND uid=?",
-                    (machine, event["uid"]),
-                )
-        lines.append(json.dumps(event))
-    if lines:
-        store.ingest(db, lines, machine=machine, transaction=False)
-        columns = call_projection.columns(db)
-        while call_projection.project_batch(db, columns, 256):
-            pass
-        _save_review_prices(db)
-
-
-def accept_batch(db, raw, digest, *, enrollment, machine, generation):
+def accept_batch(db, raw, digest, *, enrollment, machine, generation, card=None):
     """Apply one batch for a trusted sender identity and return its durable receipt."""
     value = _decode_batch(raw, digest, enrollment, machine, generation)
     batch_id, items = value["batch_id"], value["items"]
-    key = (machine, generation, batch_id)
+    sequences = [item["delivery_seq"] for item in items]
+    identity, stored_digest = uuid.UUID(batch_id).bytes, bytes.fromhex(digest)
+    # The digest covers everything below, so a repeated batch gets the same receipt.
+    receipt = dict(
+        protocol_version=value["protocol_version"],
+        batch_id=batch_id,
+        batch_sha256=digest,
+        enrollment_id=enrollment,
+        destination_generation=str(generation),
+        state="accepted",
+        accepted_delivery_seqs=sequences,
+        materialized_through=sequences[-1],
+        projected_through=sequences[-1],
+    )
     with _write(db):
-        through = _position(db, machine, generation)
+        computer, through = _computer(db, machine, generation)
         prior = db.execute(
-            "SELECT digest,receipt FROM hub_receipts WHERE machine=? AND generation=? AND batch_id=?",
-            key,
+            "SELECT digest FROM receipts WHERE computer=? AND generation=? AND batch_id=?",
+            (computer, generation, identity),
         ).fetchone()
         if prior:
-            if prior[0] != digest:
+            if prior[0] != stored_digest:
                 raise HubError(409, "conflict")
-            return json.loads(prior[1])
-        sequences = [item["delivery_seq"] for item in items]
+            return receipt
         if sequences != list(range(through + 1, through + 1 + len(items))):
             raise HubError(409, "resync_required")
-        pending = _stage_usage(db, items, machine, generation)
+        pending = _stage_usage(db, items, machine, computer, generation)
         _check_disk(db)
-        _apply_usage(db, machine, pending)
-        db.execute(
-            "INSERT OR REPLACE INTO hub_positions VALUES(?,?,?)",
-            (machine, generation, sequences[-1]),
-        )
-        receipt = dict(
-            protocol_version=value["protocol_version"],
-            batch_id=batch_id,
-            batch_sha256=digest,
-            enrollment_id=enrollment,
-            destination_generation=str(generation),
-            state="accepted",
-            accepted_delivery_seqs=sequences,
-            materialized_through=sequences[-1],
-            projected_through=sequences[-1],
+        computer = _apply_usage(
+            db, machine, computer, generation, sequences[-1], pending, card or hub_prices.load()
         )
         db.execute(
-            "INSERT INTO hub_receipts VALUES(?,?,?,?,?)", (*key, digest, json.dumps(receipt))
+            "INSERT INTO receipts VALUES(?,?,?,?,?,?)",
+            (computer, generation, identity, stored_digest, sequences[0], sequences[-1]),
         )
-        return receipt
+    return receipt
 
 
 def _work_sessions(sessions):
@@ -318,6 +328,8 @@ def _stage_work(db, record, pending):
             return "older"
         if record == old:
             return "unchanged"
+        if record["type"] == "job" and _job_settled(db, job_id):
+            raise HubError(409, "conflict")
         if old["revision"] == revision or (
             record["type"] == "job"
             and any(record[field] != old[field] for field in ("agent", "model", "started_at"))
@@ -343,4 +355,378 @@ def accept_work(db, records):
             _check_disk(db)
             for key, (insert, record) in pending.items():
                 db.execute(insert, (*key, record["revision"], json.dumps(record)))
+                if record["type"] == "job":
+                    _replace_links(db, record)
     return counts
+
+
+def _replace_links(db, record):
+    """Keep the session index in the same transaction as the job record."""
+    db.execute("DELETE FROM hub_job_sessions WHERE job_id=?", (record["job_id"],))
+    db.executemany(
+        "INSERT INTO hub_job_sessions(job_id,tool,session) VALUES(?,?,?)",
+        [(record["job_id"], link["tool"], link["session"]) for link in record["sessions"]],
+    )
+
+
+def _fill_job_sessions(db):
+    """Jobs stored before the session index existed still need a link row."""
+    missing = db.execute(
+        "SELECT job_id,record FROM hub_jobs "
+        "WHERE job_id NOT IN (SELECT job_id FROM hub_job_sessions)"
+    )
+    rows = []
+    for job_id, raw in missing:
+        record = json.loads(raw)
+        sessions = record.get("sessions") if isinstance(record, dict) else None
+        if not isinstance(sessions, list):
+            continue
+        for link in sessions:
+            if not isinstance(link, dict):
+                continue
+            tool, session = link.get("tool"), link.get("session")
+            if isinstance(tool, str) and isinstance(session, str):
+                rows.append((job_id, tool, session))
+    db.executemany(
+        "INSERT OR IGNORE INTO hub_job_sessions(job_id,tool,session) VALUES(?,?,?)",
+        rows,
+    )
+
+
+def _job_settled(db, job_id):
+    return db.execute("SELECT 1 FROM closed_jobs WHERE job_id=?", (job_id,)).fetchone() is not None
+
+
+def _chunks(values, size=500):
+    items = tuple(values)
+    return (items[index : index + size] for index in range(0, len(items), size))
+
+
+def _in_clause(db, statement, values):
+    for chunk in _chunks(values):
+        marks = ",".join("?" * len(chunk))
+        yield from db.execute(statement.format(marks=marks), chunk)
+
+
+def _groups(db):
+    """Jobs and sessions joined by links, parents or shared call keys."""
+    parent = {}
+
+    def add(node):
+        parent.setdefault(node, node)
+
+    def find(node):
+        root = node
+        while parent[root] != root:
+            root = parent[root]
+        while parent[node] != root:
+            parent[node], node = root, parent[node]
+        return root
+
+    def union(left, right):
+        add(left)
+        add(right)
+        left, right = find(left), find(right)
+        if left != right:
+            parent[right] = left
+
+    sessions = {
+        (tool, session): number
+        for number, tool, session in db.execute("SELECT id,tool,session FROM sessions")
+    }
+    for (raw,) in db.execute("SELECT record FROM hub_jobs"):
+        record = json.loads(raw)
+        add(("j", record["job_id"]))
+        for link in record["sessions"]:
+            name = (link["tool"], link["session"])
+            number = sessions.get(name)
+            if number is not None:
+                union(("j", record["job_id"]), ("s", number))
+            else:
+                # The session may arrive later. Jobs that name it are already one group.
+                union(("j", record["job_id"]), ("n", name))
+    for session, ancestor in db.execute("SELECT id,parent FROM sessions WHERE parent IS NOT NULL"):
+        union(("s", session), ("s", ancestor))
+    previous = None
+    for key, session in db.execute("SELECT key,session FROM calls ORDER BY key"):
+        if previous is not None and previous[0] == key:
+            union(("s", session), ("s", previous[1]))
+        else:
+            add(("s", session))
+        previous = key, session
+    grouped = {}
+    for node in list(parent):
+        grouped.setdefault(find(node), []).append(node)
+    groups = []
+    for nodes in grouped.values():
+        jobs = tuple(sorted(node[1] for node in nodes if node[0] == "j"))
+        linked = tuple(sorted({node[1] for node in nodes if node[0] == "s"}))
+        groups.append((jobs, linked))
+    return groups
+
+
+def _open(job, cutoff):
+    return (
+        job["outcome"] not in _TERMINAL
+        or job["finished_at"] is None
+        or job["finished_at"] >= cutoff
+    )
+
+
+def _holds(db, job_ids, cutoff):
+    records = [
+        json.loads(raw)
+        for (raw,) in _in_clause(
+            db, "SELECT record FROM hub_jobs WHERE job_id IN ({marks})", job_ids
+        )
+    ]
+    if len(records) != len(job_ids):
+        return True
+    return any(_open(job, cutoff) for job in records)
+
+
+def _has_call(db, session_ids, clause, params):
+    statement = "SELECT 1 FROM calls WHERE session IN ({marks})" + clause
+    for chunk in _chunks(session_ids):
+        marks = ",".join("?" * len(chunk))
+        if db.execute(statement.format(marks=marks), (*chunk, *params)).fetchone():
+            return True
+    return False
+
+
+def _unsettled(db, job_ids):
+    if not job_ids:
+        return []
+    settled = {
+        row[0]
+        for row in _in_clause(
+            db, "SELECT job_id FROM closed_jobs WHERE job_id IN ({marks})", job_ids
+        )
+    }
+    return [job_id for job_id in job_ids if job_id not in settled]
+
+
+def _ready(db, job_ids, session_ids, cutoff):
+    if job_ids and _holds(db, job_ids, cutoff):
+        return False
+    if session_ids and _has_call(db, session_ids, " AND ts>=? LIMIT 1", (cutoff,)):
+        return False
+    has_calls = bool(session_ids) and _has_call(db, session_ids, " LIMIT 1", ())
+    return bool(_unsettled(db, job_ids) or has_calls)
+
+
+def _apply_sessions(db, statement, session_ids):
+    for chunk in _chunks(session_ids):
+        marks = ",".join("?" * len(chunk))
+        db.execute(statement.format(marks=marks), chunk)
+
+
+def _token(event, field):
+    value = event.get(field)
+    return value if type(value) is int else 0
+
+
+def _add_late(db, calls, fresh_in, cache_read, cache_write, out):
+    """Add calls dropped at this moment. Token sums are text so they can pass 2^63."""
+    if not calls:
+        return
+    row = db.execute(
+        "SELECT calls,fresh_in,cache_read,cache_write,out FROM late_calls WHERE id=1"
+    ).fetchone()
+    if row is None:
+        db.execute(
+            "INSERT INTO late_calls VALUES(1,?,?,?,?,?)",
+            (calls, str(fresh_in), str(cache_read), str(cache_write), str(out)),
+        )
+        return
+    db.execute(
+        "UPDATE late_calls SET calls=?,fresh_in=?,cache_read=?,cache_write=?,out=? WHERE id=1",
+        (
+            row[0] + calls,
+            str(int(row[1]) + fresh_in),
+            str(int(row[2]) + cache_read),
+            str(int(row[3]) + cache_write),
+            str(int(row[4]) + out),
+        ),
+    )
+
+
+def _settle(db, job_ids, session_ids, card):
+    """Save unsettled figures, then delete the calls they came from, in this transaction.
+
+    The free-space guard is for new data. Closing is what makes room, and a full
+    disk still rolls this transaction back.
+    """
+    saving = tuple(sorted(_unsettled(db, job_ids)))
+    figures, ambiguous, late = hub_scorecard.job_usage(db, saving, session_ids, card, job_ids)
+    _add_late(db, *late)
+    db.executemany("INSERT INTO closed_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", figures)
+    db.executemany(
+        "INSERT INTO closed_ambiguous(jobs,calls) VALUES(?,?) "
+        "ON CONFLICT(jobs) DO UPDATE SET calls=calls+excluded.calls",
+        ambiguous,
+    )
+    # Review prices share the call's row number, which SQLite may reuse after deletion.
+    _apply_sessions(
+        db,
+        "INSERT OR IGNORE INTO closed_calls(key) "
+        "SELECT DISTINCT key FROM calls WHERE session IN ({marks})",
+        session_ids,
+    )
+    _apply_sessions(
+        db,
+        "DELETE FROM review_prices WHERE call IN (SELECT id FROM calls WHERE session IN ({marks}))",
+        session_ids,
+    )
+    _apply_sessions(db, "DELETE FROM calls WHERE session IN ({marks})", session_ids)
+    _apply_sessions(db, "DELETE FROM session_totals WHERE session IN ({marks})", session_ids)
+
+
+def _job_reaches_outside(db, job_ids, sessions):
+    for (raw,) in _in_clause(db, "SELECT record FROM hub_jobs WHERE job_id IN ({marks})", job_ids):
+        for link in json.loads(raw)["sessions"]:
+            row = db.execute(
+                "SELECT id FROM sessions WHERE tool=? AND session=?",
+                (link["tool"], link["session"]),
+            ).fetchone()
+            if row is not None and row[0] not in sessions:
+                return True
+    return False
+
+
+def _other_job(db, job_ids, session_ids):
+    """A job stored after the group was chosen links one of its sessions."""
+    known = set(job_ids)
+    for chunk in _chunks(session_ids):
+        marks = ",".join("?" * len(chunk))
+        rows = db.execute(
+            "SELECT j.job_id FROM sessions s JOIN hub_job_sessions j "
+            "ON j.tool=s.tool AND j.session=s.session WHERE s.id IN ({marks})".format(marks=marks),
+            chunk,
+        )
+        if any(job_id not in known for (job_id,) in rows):
+            return True
+    return False
+
+
+def _named_with_other(db, job_ids):
+    """Another job names a session these jobs name, even when that session has no row."""
+    if not job_ids:
+        return False
+    known = set(job_ids)
+    statement = (
+        "SELECT o.job_id FROM hub_job_sessions mine JOIN hub_job_sessions o "
+        "ON o.tool=mine.tool AND o.session=mine.session WHERE mine.job_id IN ({marks})"
+    )
+    for chunk in _chunks(job_ids):
+        marks = ",".join("?" * len(chunk))
+        rows = db.execute(statement.format(marks=marks), chunk)
+        if any(job_id not in known for (job_id,) in rows):
+            return True
+    return False
+
+
+def _family_outside(db, sessions):
+    for chunk in _chunks(sessions):
+        marks = ",".join("?" * len(chunk))
+        parents = db.execute(
+            f"SELECT parent FROM sessions WHERE id IN ({marks}) AND parent IS NOT NULL", chunk
+        )
+        if any(parent not in sessions for (parent,) in parents):
+            return True
+        children = db.execute(f"SELECT id FROM sessions WHERE parent IN ({marks})", chunk)
+        if any(child not in sessions for (child,) in children):
+            return True
+    return False
+
+
+def _shared_outside(db, sessions):
+    for chunk in _chunks(sessions):
+        marks = ",".join("?" * len(chunk))
+        rows = db.execute(
+            "SELECT o.session FROM calls c JOIN calls o ON o.key=c.key "
+            f"WHERE c.session IN ({marks}) AND o.session!=c.session",
+            chunk,
+        )
+        if any(session not in sessions for (session,) in rows):
+            return True
+    return False
+
+
+def _grew(db, job_ids, session_ids):
+    """True when a link, parent or shared call now reaches outside this group."""
+    sessions = set(session_ids)
+    return (
+        _job_reaches_outside(db, job_ids, sessions)
+        or _other_job(db, job_ids, session_ids)
+        or _named_with_other(db, job_ids)
+        or _family_outside(db, sessions)
+        or _shared_outside(db, sessions)
+    )
+
+
+def _close_one(db, job_ids, session_ids, cutoff, card):
+    """Settle this group, unless something linked since it was chosen now holds it."""
+    saved = False
+    with _write(db):
+        if _ready(db, job_ids, session_ids, cutoff) and not _grew(db, job_ids, session_ids):
+            _settle(db, job_ids, session_ids, card)
+            saved = True
+    return saved
+
+
+@contextmanager
+def _read_snapshot(db):
+    """Last committed rows on their own connection. An open write on db stays invisible."""
+    filename = next(
+        path for _seq, name, path in db.execute("PRAGMA database_list") if name == "main"
+    )
+    snap = sqlite3.connect(Path(filename).resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+    try:
+        snap.execute("PRAGMA query_only=ON")
+        snap.execute("BEGIN")
+        try:
+            yield snap
+        finally:
+            snap.rollback()
+    finally:
+        snap.close()
+
+
+def close_expired(db, now, card=None):
+    """Delete calls kept for more than 90 days and keep the totals of their jobs.
+
+    One ready group is one commit. A group stays while any job is open or any call
+    in it is newer than that. The scan reads a snapshot, not this connection, so a
+    write that later rolls back cannot change which groups close. Prices use card,
+    the one the running server loaded at start, not whatever file is on disk now.
+    Returns how many groups were settled.
+    """
+    if not hub_fields.whole(now, -(2**63)):
+        raise HubError(400, "bad_request")
+    if card is None:
+        card = hub_prices.load()
+    cutoff = now - RETENTION_SECONDS
+    closed = 0
+    while True:
+        with _read_snapshot(db) as snap:
+            pending = [group for group in _groups(snap) if _ready(snap, group[0], group[1], cutoff)]
+        if not pending:
+            return closed
+        progressed = 0
+        for job_ids, session_ids in pending:
+            progressed += _close_one(db, job_ids, session_ids, cutoff, card)
+        closed += progressed
+        if not progressed:
+            return closed
+
+
+def status(db):
+    """Calls and tokens dropped because they arrived after a job was settled."""
+    row = db.execute(
+        "SELECT calls,fresh_in,cache_read,cache_write,out FROM late_calls WHERE id=1"
+    ).fetchone()
+    names = ("late_calls", "late_fresh_in", "late_cache_read", "late_cache_write", "late_out")
+    if row is None:
+        return dict.fromkeys(names, 0)
+    return dict(zip(names, (row[0], *(int(value) for value in row[1:]))))

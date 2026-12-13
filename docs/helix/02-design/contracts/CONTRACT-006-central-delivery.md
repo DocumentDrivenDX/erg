@@ -436,7 +436,8 @@ step stores nothing. A batch is checked in this order:
 | 503 `unavailable` | Busy, disk low or disk full | Back off, at most 5 minutes |
 
 Work requests use steps 1 to 3 without the batch parts, then the work, review and
-scorecard rules above. They return only 400, 401, 403, 409 `conflict`, 411, 413 and 503.
+scorecard rules above. Their error statuses are 400, 401, 403, 409 `conflict`,
+411, 413 `too_large`, and 503.
 
 **Work record limits.** `job_id` must match the opaque form in Record identity. `agent`
 is either `claude` or `codex`. `model` follows the model-name rule in Fields and shapes.
