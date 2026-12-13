@@ -452,13 +452,13 @@ def _acquire_exclusive(database):
 
 
 def _inspect_live_state(live_path):
-    """Classify live hub.db as missing, corrupt, or healthy without modifying corrupt files."""
+    """Classify live hub.db as missing, empty, corrupt, or healthy without modifying corrupt files."""
     if not live_path.exists():
         return "missing"
     if not live_path.is_file():
         raise RestoreRefusedError("live hub database path is not a regular file")
     if live_path.stat().st_size == 0:
-        return "corrupt"
+        return "empty"
     try:
         with closing(_open_readonly(live_path, timeout=0.2)) as db:
             checks = db.execute("PRAGMA integrity_check").fetchall()
@@ -633,6 +633,22 @@ def _copy_raw_private(src_path, dst_path):
         raise
 
 
+def _is_empty_db(db):
+    layout = db.execute("PRAGMA user_version").fetchone()[0]
+    has_object = db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is not None
+    return layout == 0 and not has_object
+
+
+def _ensure_target_file(target):
+    """Create an empty 0600 file if missing; return True iff this call created it."""
+    try:
+        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    except FileExistsError:
+        return False
+    os.close(fd)
+    return True
+
+
 def _preserve_live_store(live_path, live_state, now, lock_conn=None):
     """Always leave a 0600 copy of an existing live store before replacing it."""
     wal_path = Path(str(live_path) + "-wal")
@@ -642,7 +658,14 @@ def _preserve_live_store(live_path, live_state, now, lock_conn=None):
     saved_path = _unique_path(live_path.parent, label, "")
     if lock_conn is not None:
         _online_copy_from_conn(lock_conn, saved_path)
-    elif live_path.exists():
+    elif live_state == "empty":
+        # Preserve the original 0-byte file without opening live_path (closing a second fd
+        # on the same inode in this process would drop SQLite's POSIX fcntl exclusive lock).
+        _create_private_file(saved_path)
+        _fsync_file(saved_path)
+        if wal_path.is_file():
+            _copy_raw_private(wal_path, Path(str(saved_path) + "-wal"))
+    elif live_state != "missing" and live_path.exists():
         _copy_raw_private(live_path, saved_path)
         if wal_path.is_file():
             _copy_raw_private(wal_path, Path(str(saved_path) + "-wal"))
@@ -663,10 +686,11 @@ def restore(
 ):
     """Restore hub.db from a verified backup, keeping a copy of live and turning closing off.
 
-    When live hub.db is healthy, an exclusive SQLite lock is held from validation and
-    comparison through preserving the live copy, running ``before_swap``, and replacing
-    hub.db so no writer can commit in the window and be lost. ``before_swap`` is the
-    integration seam for access.db (not built yet).
+    When live hub.db is healthy, missing, or an empty 0-byte file, an exclusive SQLite lock
+    is held on the target inode from content re-check through preserving any live copy,
+    running ``before_swap``, and restoring in-place via SQLite's backup API so no writer can
+    commit in the window and be lost. ``os.replace`` is used only for a corrupt file that
+    SQLite cannot open. ``before_swap`` is the integration seam for access.db (not built yet).
     """
     target = Path(database).resolve()
     source = Path(backup_file).resolve()
@@ -677,26 +701,36 @@ def restore(
         _ensure_private_dir(target.parent)
 
     live_state = _inspect_live_state(target)
-    lock_conn = _acquire_exclusive(target) if live_state == "healthy" else None
+    created_target = False
+    lock_conn = None
     staged_path = target.parent / f".hub-restore-{uuid.uuid4().hex}.tmp"
+    restored_in_place = False
     try:
-        if lock_conn is not None:
-            try:
-                _validate_open_hub_db(lock_conn)
-            except HubServiceError:
-                raise RestoreRefusedError(
-                    "live hub database changed before lock; refusing restore"
-                ) from None
-            if _live_has_newer_data_on(lock_conn, source):
-                if not discard_newer:
+        if live_state in ("missing", "empty", "healthy"):
+            if live_state == "missing":
+                created_target = _ensure_target_file(target)
+            lock_conn = _acquire_exclusive(target)
+            if _is_empty_db(lock_conn):
+                live_state = "missing" if created_target else "empty"
+            else:
+                try:
+                    _validate_open_hub_db(lock_conn)
+                except HubServiceError:
                     raise RestoreRefusedError(
-                        "live hub database has newer data than the backup; "
-                        "pass --discard-newer to replace it"
-                    )
-                live_state = "newer"
+                        "live hub database changed before lock; refusing restore"
+                    ) from None
+                live_state = "healthy"
+                if _live_has_newer_data_on(lock_conn, source):
+                    if not discard_newer:
+                        raise RestoreRefusedError(
+                            "live hub database has newer data than the backup; "
+                            "pass --discard-newer to replace it"
+                        )
+                    live_state = "newer"
 
         highest_generation = _stage_restored_db(source, staged_path)
-        saved_copy = _preserve_live_store(target, live_state, now, lock_conn=lock_conn)
+        preserve_conn = lock_conn if live_state in ("healthy", "newer") else None
+        saved_copy = _preserve_live_store(target, live_state, now, lock_conn=preserve_conn)
         if before_swap is not None:
             before_swap(
                 database=target,
@@ -706,25 +740,34 @@ def restore(
         if lock_conn is not None:
             # Restore into the existing database file while holding the exclusive SQLite lock,
             # so any waiting process sees the restored pages on the same inode rather than
-            # replaying an old-inode WAL onto a replaced file.
+            # replaying an old-inode WAL or losing a commit across os.replace.
+            if live_state in ("missing", "empty"):
+                _unlink_quiet(Path(str(target) + "-wal"))
+                _unlink_quiet(Path(str(target) + "-shm"))
             with closing(_open_readonly(staged_path)) as staged_src:
                 staged_src.backup(lock_conn)
+            restored_in_place = True
             lock_conn.execute("PRAGMA main.wal_checkpoint(TRUNCATE)")
             _validate_open_hub_db(lock_conn)
             _unlink_quiet(staged_path)
             os.chmod(target, 0o600)
-            _fsync_file(target)
         else:
             _unlink_quiet(Path(str(target) + "-wal"))
             _unlink_quiet(Path(str(target) + "-shm"))
             os.replace(staged_path, target)
-        _fsync_dir(target.parent)
     except BaseException:
         _unlink_quiet(staged_path)
+        if created_target and not restored_in_place:
+            if lock_conn is not None:
+                lock_conn.close()
+                lock_conn = None
+            _unlink_quiet(target)
         raise
     finally:
         if lock_conn is not None:
             lock_conn.close()
+    _fsync_file(target)
+    _fsync_dir(target.parent)
 
     return dict(
         database=str(target),

@@ -268,7 +268,7 @@ class HubServiceTest(unittest.TestCase):
         # 3. 0-byte live file.
         self.path.write_bytes(b"")
         res_empty = hub_service.restore(self.path, backup_file, now=TS + 3)
-        self.assertEqual(res_empty["live_state"], "corrupt")
+        self.assertEqual(res_empty["live_state"], "empty")
         self.assertEqual(Path(res_empty["replaced_copy"]).read_bytes(), b"")
 
     def test_restore_fails_closed_when_busy_unverifiable_or_invalid_backup(self):
@@ -447,6 +447,74 @@ class HubServiceTest(unittest.TestCase):
                     self.assertEqual(
                         old_db.execute("SELECT count(*), SUM(out) FROM calls").fetchall(), [(2, 30)]
                     )
+
+    def test_restore_missing_or_empty_live_locks_out_second_process_writer(self):
+        """A second process cannot commit and lose data during before_swap when live is missing or empty."""
+        paths = os.pathsep.join(
+            (
+                str(Path(__file__).resolve().parent),
+                str(Path(hub_store.__file__).resolve().parent.parent),
+            )
+        )
+        env = dict(os.environ, PYTHONPATH=paths)
+        code = (
+            "import sys; from erg import hub_store; "
+            "from test_hub_store import TS, job; "
+            "hub_store.MIN_FREE_BYTES = 0; "
+            "hub_store.initialize(sys.argv[1]); "
+            "db = hub_store.connect(sys.argv[1]); "
+            "hub_store.accept_work(db, [job('j2', started_at=TS, finished_at=TS + 5)]); "
+            "hub_store.close(db)"
+        )
+
+        for initial in ("missing", "empty"):
+            with self.subTest(initial=initial):
+                setup_hub(self)
+                self.backup_dir = self.path.parent / "backups"
+                with disk_free(20 * 1024**3):
+                    self.seed_basic()
+                    backup_file = Path(
+                        hub_service.backup(self.path, self.backup_dir, now=TS)["path"]
+                    )
+                self.close_live()
+                if initial == "missing":
+                    self.path.unlink()
+                else:
+                    self.path.write_bytes(b"")
+
+                procs = []
+
+                def launch_writer(**_kwargs):
+                    proc = subprocess.Popen(
+                        [sys.executable, "-c", code, str(self.path)],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        env=env,
+                    )
+                    procs.append(proc)
+                    time.sleep(0.3)
+
+                hub_service.restore(
+                    self.path,
+                    backup_file,
+                    before_swap=launch_writer,
+                    now=TS + 10,
+                )
+                _out, err = procs[0].communicate(timeout=15)
+                self.assertEqual(procs[0].returncode, 0, err)
+
+                with closing(store.open_readonly(str(self.path))) as new_db:
+                    self.assertEqual(new_db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                    self.assertEqual(
+                        new_db.execute("SELECT count(*), SUM(out) FROM calls").fetchall(), [(1, 10)]
+                    )
+                    self.assertEqual(
+                        new_db.execute("SELECT count(*) FROM hub_jobs").fetchone()[0],
+                        2,
+                        "second process commit during before_swap was lost",
+                    )
+                    self.assertFalse(hub_store.closing_enabled(new_db))
 
     def test_backup_clock_set_back_keeps_new_backup_and_newest_real_data(self):
         """A clock set backward never prunes the backup just made and keeps newest real data."""
