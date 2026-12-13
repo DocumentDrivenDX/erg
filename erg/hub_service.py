@@ -5,8 +5,9 @@ is not built yet; restore exposes a ``before_swap`` hook where access.db will ru
 before hub.db is replaced.
 """
 
+import hashlib
+import json
 import os
-import re
 import shutil
 import sqlite3
 import time
@@ -20,7 +21,7 @@ KEEP_BACKUPS = 7
 MIN_FREE_BYTES = hub_store.MIN_FREE_BYTES
 BACKUP_PAGES = 256
 BACKUP_SLEEP = 0.01
-BACKUP_NAME = re.compile(r"^hub-[0-9]{8}T[0-9]{6}Z(?:-[0-9]+)?\.db$")
+MANIFEST_NAME = ".hub-manifest.json"
 REQUIRED_TABLES = frozenset(
     {
         "models",
@@ -123,6 +124,26 @@ def _fsync_dir(path):
         os.close(fd)
 
 
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        while True:
+            chunk = stream.read(64 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _same_file(left, right):
+    try:
+        if left.resolve() == right.resolve():
+            return True
+        return os.path.samefile(left, right)
+    except OSError:
+        return False
+
+
 def _open_readonly(path, *, timeout=30.0):
     db = sqlite3.connect(
         Path(path).resolve().as_uri() + "?mode=ro",
@@ -135,6 +156,15 @@ def _open_readonly(path, *, timeout=30.0):
         db.close()
         raise
     return db
+
+
+def _has_table(db, schema, table):
+    return (
+        db.execute(
+            f"SELECT 1 FROM {schema}.sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone()
+        is not None
+    )
 
 
 def _validate_open_hub_db(db):
@@ -166,23 +196,76 @@ def _verify_hub_db(path):
         raise HubServiceError("hub database is invalid or corrupt") from None
 
 
-def _online_copy(src_path, dst_path):
-    """Copy a SQLite database online into a standalone 0600 file and verify it."""
+def _highest_generation(db):
+    highest = 0
+    for sql in (
+        "SELECT MAX(generation) FROM computers",
+        "SELECT MAX(generation) FROM receipts",
+        "SELECT MAX(generation) FROM calls",
+        "SELECT MAX(generation) FROM session_copies",
+    ):
+        value = db.execute(sql).fetchone()[0]
+        if value is not None and value > highest:
+            highest = value
+    return highest
+
+
+def _backup_data_rank(db):
+    """Monotonic real-data progress tuple for ranking backups independently of wall clock."""
+    delivered = db.execute("SELECT COALESCE(SUM(last - first + 1), 0) FROM receipts").fetchone()[0]
+    jobs_count, jobs_rev = db.execute(
+        "SELECT COUNT(*), COALESCE(SUM(revision), 0) FROM hub_jobs"
+    ).fetchone()
+    reviews_count, reviews_rev = db.execute(
+        "SELECT COUNT(*), COALESCE(SUM(revision), 0) FROM hub_reviews"
+    ).fetchone()
+    closed_jobs = db.execute("SELECT COUNT(*) FROM closed_jobs").fetchone()[0]
+    closed_calls = db.execute("SELECT COUNT(*) FROM closed_calls").fetchone()[0]
+    late_row = db.execute("SELECT calls FROM late_calls WHERE id=1").fetchone()
+    late_calls = late_row[0] if late_row else 0
+    max_gen = _highest_generation(db)
+    calls_count, max_ts = db.execute("SELECT COUNT(*), COALESCE(MAX(ts), 0) FROM calls").fetchone()
+    last_run = 0
+    if _has_table(db, "main", "hub_closing"):
+        run_row = db.execute("SELECT last_run_at FROM hub_closing WHERE id=1").fetchone()
+        if run_row and run_row[0] is not None:
+            last_run = run_row[0]
+    total_progress = (
+        delivered
+        + jobs_count
+        + jobs_rev
+        + reviews_count
+        + reviews_rev
+        + closed_jobs
+        + closed_calls
+        + late_calls
+    )
+    return [total_progress, max_gen, max_ts, calls_count, last_run]
+
+
+def _online_copy_from_conn(src, dst_path):
+    """Copy an open SQLite database connection into a standalone 0600 file and verify it."""
     _create_private_file(dst_path)
     try:
-        with closing(_open_readonly(src_path)) as src, closing(
-            sqlite3.connect(str(dst_path), timeout=30)
-        ) as dst:
+        with closing(sqlite3.connect(str(dst_path), timeout=30)) as dst:
             src.backup(dst, pages=BACKUP_PAGES, sleep=BACKUP_SLEEP)
             dst.execute("PRAGMA journal_mode=DELETE")
             _validate_open_hub_db(dst)
+            rank = _backup_data_rank(dst)
         os.chmod(dst_path, 0o600)
         _fsync_file(dst_path)
+        return rank
     except BaseException:
         _unlink_quiet(dst_path)
         _unlink_quiet(Path(str(dst_path) + "-wal"))
         _unlink_quiet(Path(str(dst_path) + "-shm"))
         raise
+
+
+def _online_copy(src_path, dst_path):
+    """Copy a SQLite database online into a standalone 0600 file and verify it."""
+    with closing(_open_readonly(src_path)) as src:
+        return _online_copy_from_conn(src, dst_path)
 
 
 def _unlink_quiet(path):
@@ -200,13 +283,65 @@ def _ledger_size(database):
     return total
 
 
+def _load_manifest(backup_dir):
+    path = backup_dir / MANIFEST_NAME
+    if not path.exists():
+        return {"version": 1, "seq": 0, "backups": []}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise HubServiceError("backup manifest is invalid") from None
+    if (
+        not isinstance(data, dict)
+        or data.get("version") != 1
+        or type(data.get("seq")) is not int
+        or data["seq"] < 0
+        or not isinstance(data.get("backups"), list)
+    ):
+        raise HubServiceError("backup manifest is invalid")
+    entries = []
+    for item in data["backups"]:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("name"), str)
+            or "/" in item["name"]
+            or "\\" in item["name"]
+            or type(item.get("seq")) is not int
+            or not isinstance(item.get("sha256"), str)
+            or not isinstance(item.get("rank"), list)
+            or not all(type(value) is int for value in item["rank"])
+        ):
+            raise HubServiceError("backup manifest entry is invalid")
+        entries.append(item)
+    return {"version": 1, "seq": data["seq"], "backups": entries}
+
+
+def _save_manifest(backup_dir, manifest):
+    tmp_path = backup_dir / f".hub-manifest-{uuid.uuid4().hex}.tmp"
+    _create_private_file(tmp_path)
+    try:
+        payload = (json.dumps(manifest, sort_keys=True) + "\n").encode("utf-8")
+        with open(tmp_path, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, backup_dir / MANIFEST_NAME)
+        _fsync_dir(backup_dir)
+    except BaseException:
+        _unlink_quiet(tmp_path)
+        raise
+
+
+def _entry_key(entry):
+    return (tuple(entry["rank"]), entry["seq"])
+
+
 def _backup_files(backup_dir):
-    files = [
-        entry
-        for entry in backup_dir.iterdir()
-        if entry.is_file() and BACKUP_NAME.fullmatch(entry.name)
-    ]
-    return sorted(files, key=lambda entry: entry.name)
+    manifest = _load_manifest(backup_dir)
+    present = [entry for entry in manifest["backups"] if (backup_dir / entry["name"]).is_file()]
+    present.sort(key=_entry_key)
+    return [backup_dir / entry["name"] for entry in present]
 
 
 def backup(
@@ -227,6 +362,7 @@ def backup(
         Path(backup_dir).resolve() if backup_dir is not None else source.parent / "backups"
     )
     _ensure_private_dir(destination)
+    manifest = _load_manifest(destination)
 
     needed = _ledger_size(source) + min_free_bytes
     free = shutil.disk_usage(destination).free
@@ -238,7 +374,8 @@ def backup(
 
     tmp_path = destination / f".hub-backup-{uuid.uuid4().hex}.tmp"
     try:
-        _online_copy(source, tmp_path)
+        rank = _online_copy(source, tmp_path)
+        digest = _file_sha256(tmp_path)
         final_path = _unique_path(destination, f"hub-{_timestamp_label(now)}", ".db")
         os.replace(tmp_path, final_path)
         _fsync_dir(destination)
@@ -246,52 +383,76 @@ def backup(
         _unlink_quiet(tmp_path)
         raise
 
-    existing = _backup_files(destination)
+    seq = manifest["seq"] + 1
+    new_entry = {"name": final_path.name, "seq": seq, "sha256": digest, "rank": rank}
+    candidates = []
+    for entry in manifest["backups"]:
+        candidate = destination / entry["name"]
+        if not candidate.is_file() or candidate == final_path:
+            continue
+        # Never prune the live database or any file whose contents were not written by this tool.
+        if _same_file(candidate, source):
+            continue
+        if _file_sha256(candidate) != entry["sha256"]:
+            continue
+        candidates.append(entry)
+
+    candidates.sort(key=_entry_key)
+    keep_older = max(0, keep - 1)
+    cut = max(0, len(candidates) - keep_older)
+    to_prune = candidates[:cut]
+    kept_older = candidates[cut:] if keep_older else []
+
     pruned = []
-    if len(existing) > keep:
-        for old in existing[:-keep]:
-            old.unlink()
-            pruned.append(str(old))
+    for old in to_prune:
+        old_path = destination / old["name"]
+        if old_path == final_path or _same_file(old_path, source):
+            continue
+        old_path.unlink()
+        pruned.append(str(old_path))
+    if pruned:
         _fsync_dir(destination)
-    kept = [str(entry) for entry in _backup_files(destination)]
+
+    kept_entries = sorted([*kept_older, new_entry], key=_entry_key)
+    _save_manifest(destination, {"version": 1, "seq": seq, "backups": kept_entries})
     return dict(
         path=str(final_path),
         backup_dir=str(destination),
-        kept=kept,
+        kept=[str(destination / entry["name"]) for entry in kept_entries],
         pruned=pruned,
     )
 
 
-def _check_not_in_use(database):
-    """Refuse restore if another process holds hub.db open (e.g. a running hub server)."""
+def _acquire_exclusive(database):
+    """Hold an exclusive lock on live hub.db and checkpoint its WAL so no writer can commit."""
     try:
-        conn = sqlite3.connect(str(database), timeout=0.1)
+        conn = sqlite3.connect(Path(database).resolve().as_uri(), uri=True, timeout=0.1)
     except sqlite3.Error as error:
         if _is_busy_error(error):
             raise RestoreRefusedError(
                 "hub database is in use; stop the hub server before restoring"
             ) from None
-        if _is_corrupt_error(error):
-            return
-        raise RestoreRefusedError("could not open live hub database for restore check") from None
+        raise RestoreRefusedError("could not open live hub database for restore") from None
     try:
-        conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+        conn.execute("PRAGMA main.locking_mode=EXCLUSIVE")
         conn.execute("BEGIN EXCLUSIVE")
-        conn.rollback()
+        conn.commit()
+        conn.execute("PRAGMA main.wal_checkpoint(TRUNCATE)")
+        return conn
     except sqlite3.Error as error:
+        conn.close()
         if _is_busy_error(error):
             raise RestoreRefusedError(
                 "hub database is in use; stop the hub server before restoring"
             ) from None
-        if _is_corrupt_error(error):
-            return
-        raise RestoreRefusedError("could not verify live hub database is idle") from None
-    finally:
+        raise RestoreRefusedError("could not lock live hub database for restore") from None
+    except BaseException:
         conn.close()
+        raise
 
 
 def _inspect_live_state(live_path):
-    """Classify live hub.db as missing, corrupt, or healthy; fail closed if unverifiable."""
+    """Classify live hub.db as missing, corrupt, or healthy without modifying corrupt files."""
     if not live_path.exists():
         return "missing"
     if not live_path.is_file():
@@ -319,21 +480,11 @@ def _inspect_live_state(live_path):
         raise RestoreRefusedError("could not inspect live hub database; refusing restore") from None
     except OSError:
         raise RestoreRefusedError("could not read live hub database; refusing restore") from None
-    _check_not_in_use(live_path)
     return "healthy"
 
 
-def _has_table(db, schema, table):
-    return (
-        db.execute(
-            f"SELECT 1 FROM {schema}.sqlite_master WHERE type='table' AND name=?", (table,)
-        ).fetchone()
-        is not None
-    )
-
-
-def _live_has_newer_data(live_path, backup_path):
-    """True if healthy live hub.db has received data or closings not present in backup_path."""
+def _live_has_newer_data_on(db, backup_path):
+    """True if healthy live hub.db (already exclusively locked) has data not in backup_path."""
     queries = (
         (
             "SELECT 1 FROM main.computers l LEFT JOIN bak.computers b ON b.machine=l.machine "
@@ -396,65 +547,50 @@ def _live_has_newer_data(live_path, backup_path):
             "ON b.jobs=l.jobs WHERE b.jobs IS NULL OR l.calls>b.calls LIMIT 1"
         ),
     )
+    attached = False
     try:
-        with closing(_open_readonly(live_path, timeout=0.2)) as db:
-            db.execute("ATTACH DATABASE ? AS bak", (backup_path.resolve().as_uri() + "?mode=ro",))
-            db.execute("BEGIN")
-            try:
-                for sql in queries:
-                    if db.execute(sql).fetchone() is not None:
-                        return True
-                live_late = db.execute(
-                    "SELECT calls,fresh_in,cache_read,cache_write,out "
-                    "FROM main.late_calls WHERE id=1"
-                ).fetchone()
-                if live_late is not None:
-                    bak_late = db.execute(
-                        "SELECT calls,fresh_in,cache_read,cache_write,out "
-                        "FROM bak.late_calls WHERE id=1"
-                    ).fetchone()
-                    live_vals = (live_late[0], *(int(v) for v in live_late[1:]))
-                    bak_vals = (
-                        (0, 0, 0, 0, 0)
-                        if bak_late is None
-                        else (bak_late[0], *(int(v) for v in bak_late[1:]))
-                    )
-                    if any(lv > bv for lv, bv in zip(live_vals, bak_vals)):
-                        return True
-                if _has_table(db, "main", "hub_closing"):
-                    live_run = db.execute(
-                        "SELECT last_run_at FROM main.hub_closing WHERE id=1"
-                    ).fetchone()
-                    bak_run = (
-                        db.execute("SELECT last_run_at FROM bak.hub_closing WHERE id=1").fetchone()
-                        if _has_table(db, "bak", "hub_closing")
-                        else None
-                    )
-                    live_ts = live_run[0] if live_run else None
-                    bak_ts = bak_run[0] if bak_run else None
-                    if live_ts is not None and (bak_ts is None or live_ts > bak_ts):
-                        return True
-                return False
-            finally:
-                db.rollback()
+        db.execute("ATTACH DATABASE ? AS bak", (backup_path.resolve().as_uri() + "?mode=ro",))
+        attached = True
+        for sql in queries:
+            if db.execute(sql).fetchone() is not None:
+                return True
+        live_late = db.execute(
+            "SELECT calls,fresh_in,cache_read,cache_write,out FROM main.late_calls WHERE id=1"
+        ).fetchone()
+        if live_late is not None:
+            bak_late = db.execute(
+                "SELECT calls,fresh_in,cache_read,cache_write,out FROM bak.late_calls WHERE id=1"
+            ).fetchone()
+            live_vals = (live_late[0], *(int(v) for v in live_late[1:]))
+            bak_vals = (
+                (0, 0, 0, 0, 0)
+                if bak_late is None
+                else (bak_late[0], *(int(v) for v in bak_late[1:]))
+            )
+            if any(lv > bv for lv, bv in zip(live_vals, bak_vals)):
+                return True
+        if _has_table(db, "main", "hub_closing"):
+            live_run = db.execute("SELECT last_run_at FROM main.hub_closing WHERE id=1").fetchone()
+            bak_run = (
+                db.execute("SELECT last_run_at FROM bak.hub_closing WHERE id=1").fetchone()
+                if _has_table(db, "bak", "hub_closing")
+                else None
+            )
+            live_ts = live_run[0] if live_run else None
+            bak_ts = bak_run[0] if bak_run else None
+            if live_ts is not None and (bak_ts is None or live_ts > bak_ts):
+                return True
+        return False
     except (sqlite3.Error, OSError, ValueError):
         raise RestoreRefusedError(
             "could not compare live hub database against backup; refusing restore"
         ) from None
-
-
-def _highest_generation(db):
-    highest = 0
-    for sql in (
-        "SELECT MAX(generation) FROM computers",
-        "SELECT MAX(generation) FROM receipts",
-        "SELECT MAX(generation) FROM calls",
-        "SELECT MAX(generation) FROM session_copies",
-    ):
-        value = db.execute(sql).fetchone()[0]
-        if value is not None and value > highest:
-            highest = value
-    return highest
+    finally:
+        if attached:
+            try:
+                db.execute("DETACH DATABASE bak")
+            except sqlite3.Error:
+                pass
 
 
 def _stage_restored_db(backup_path, staged_path):
@@ -497,15 +633,15 @@ def _copy_raw_private(src_path, dst_path):
         raise
 
 
-def _preserve_live_store(live_path, live_state, now):
+def _preserve_live_store(live_path, live_state, now, lock_conn=None):
     """Always leave a 0600 copy of an existing live store before replacing it."""
     wal_path = Path(str(live_path) + "-wal")
     if live_state == "missing" and not wal_path.exists():
         return None
     label = f"{live_path.name}.before-restore-{_timestamp_label(now)}"
     saved_path = _unique_path(live_path.parent, label, "")
-    if live_state == "healthy":
-        _online_copy(live_path, saved_path)
+    if lock_conn is not None:
+        _online_copy_from_conn(lock_conn, saved_path)
     elif live_path.exists():
         _copy_raw_private(live_path, saved_path)
         if wal_path.is_file():
@@ -527,34 +663,40 @@ def restore(
 ):
     """Restore hub.db from a verified backup, keeping a copy of live and turning closing off.
 
-    ``before_swap`` is the integration seam for access.db (not built yet): if supplied,
-    it is called with ``(database=..., backup_file=..., highest_generation=...)`` right
-    before hub.db is replaced. If it raises, hub.db is left untouched.
+    When live hub.db is healthy, an exclusive SQLite lock is held from validation and
+    comparison through preserving the live copy, running ``before_swap``, and replacing
+    hub.db so no writer can commit in the window and be lost. ``before_swap`` is the
+    integration seam for access.db (not built yet).
     """
     target = Path(database).resolve()
     source = Path(backup_file).resolve()
-    if source == target:
+    if _same_file(source, target):
         raise RestoreRefusedError("cannot restore a hub database onto itself")
     _verify_hub_db(source)
     if not target.parent.exists():
         _ensure_private_dir(target.parent)
 
     live_state = _inspect_live_state(target)
-    if live_state == "healthy":
-        if _live_has_newer_data(target, source):
-            if not discard_newer:
-                raise RestoreRefusedError(
-                    "live hub database has newer data than the backup; "
-                    "pass --discard-newer to replace it"
-                )
-            live_state = "newer"
-
+    lock_conn = _acquire_exclusive(target) if live_state == "healthy" else None
     staged_path = target.parent / f".hub-restore-{uuid.uuid4().hex}.tmp"
-    highest_generation = _stage_restored_db(source, staged_path)
     try:
-        saved_copy = _preserve_live_store(
-            target, "healthy" if live_state == "newer" else live_state, now
-        )
+        if lock_conn is not None:
+            try:
+                _validate_open_hub_db(lock_conn)
+            except HubServiceError:
+                raise RestoreRefusedError(
+                    "live hub database changed before lock; refusing restore"
+                ) from None
+            if _live_has_newer_data_on(lock_conn, source):
+                if not discard_newer:
+                    raise RestoreRefusedError(
+                        "live hub database has newer data than the backup; "
+                        "pass --discard-newer to replace it"
+                    )
+                live_state = "newer"
+
+        highest_generation = _stage_restored_db(source, staged_path)
+        saved_copy = _preserve_live_store(target, live_state, now, lock_conn=lock_conn)
         if before_swap is not None:
             before_swap(
                 database=target,
@@ -568,6 +710,9 @@ def restore(
     except BaseException:
         _unlink_quiet(staged_path)
         raise
+    finally:
+        if lock_conn is not None:
+            lock_conn.close()
 
     return dict(
         database=str(target),

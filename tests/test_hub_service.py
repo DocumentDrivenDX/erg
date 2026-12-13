@@ -187,11 +187,11 @@ class HubServiceTest(unittest.TestCase):
 
         # Now run restore with a recording before_swap hook.
         seen_hooks = []
+        live_inode = os.stat(self.path).st_ino
 
         def hook(**kwargs):
             # Live DB has NOT been swapped yet when before_swap runs.
-            with closing(store.open_readonly(str(self.path))) as db:
-                self.assertEqual(hub_scorecard.scorecard(db, TS, TS + 1), live_score)
+            self.assertEqual(os.stat(self.path).st_ino, live_inode)
             seen_hooks.append(kwargs)
 
         result = hub_service.restore(
@@ -283,15 +283,24 @@ class HubServiceTest(unittest.TestCase):
             hub_service.restore(self.path, self.path, discard_newer=True)
 
         # 3. Comparison cannot be completed: fails closed.
-        with patch.object(
-            hub_service, "_open_readonly", side_effect=sqlite3.OperationalError("io error")
-        ):
-            # Bypass backup verification to reach comparison failure path directly.
-            with patch.object(hub_service, "_verify_hub_db"), patch.object(
-                hub_service, "_inspect_live_state", return_value="healthy"
-            ):
-                with self.assertRaises(hub_service.RestoreRefusedError):
-                    hub_service.restore(self.path, backup_file)
+        class BrokenAttach(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                if sql.startswith("ATTACH DATABASE"):
+                    raise sqlite3.OperationalError("io error")
+                return super().execute(sql, parameters)
+
+        def broken_lock(database):
+            conn = sqlite3.connect(
+                Path(database).resolve().as_uri(), uri=True, timeout=0.1, factory=BrokenAttach
+            )
+            conn.execute("PRAGMA main.locking_mode=EXCLUSIVE")
+            conn.execute("BEGIN EXCLUSIVE")
+            conn.commit()
+            return conn
+
+        with patch.object(hub_service, "_acquire_exclusive", side_effect=broken_lock):
+            with self.assertRaises(hub_service.RestoreRefusedError):
+                hub_service.restore(self.path, backup_file)
 
         # 4. Invalid backup files (missing, corrupt, foreign tables, wrong version).
         corrupt_bak = self.path.parent / "corrupt.db"
@@ -314,6 +323,95 @@ class HubServiceTest(unittest.TestCase):
         # 5. Healthy non-hub database at target path: refused, not overwritten.
         with self.assertRaises(hub_service.RestoreRefusedError):
             hub_service.restore(foreign_bak, backup_file, discard_newer=True)
+
+    def test_restore_locks_out_writers_through_swap(self):
+        """Writers cannot commit in the window between preserving live and swapping hub.db."""
+        self.seed_basic()
+        backup_file = Path(hub_service.backup(self.path, self.backup_dir, now=TS)["path"])
+        accept(self.db, batch([call("x:c2", out=20)], first=2, revision=2))
+        self.close_live()
+
+        write_blocked = []
+
+        def try_late_write(**_kwargs):
+            conn = sqlite3.connect(str(self.path), timeout=0.05)
+            try:
+                try:
+                    accept(conn, batch([call("x:c3", out=50)], first=3, revision=3))
+                    write_blocked.append(False)
+                except (sqlite3.OperationalError, Exception):
+                    write_blocked.append(True)
+            finally:
+                conn.close()
+
+        result = hub_service.restore(
+            self.path,
+            backup_file,
+            discard_newer=True,
+            before_swap=try_late_write,
+            now=TS + 10,
+        )
+        self.assertEqual(write_blocked, [True])
+        # Preserved copy has c1+c2 (out=30), restored DB has c1 (out=10), no commit lost.
+        with closing(store.open_readonly(result["replaced_copy"])) as old_db:
+            self.assertEqual(hub_scorecard.scorecard(old_db, TS, TS + 1)["rows"][0]["out"], 30)
+        with closing(store.open_readonly(str(self.path))) as new_db:
+            self.assertEqual(hub_scorecard.scorecard(new_db, TS, TS + 1)["rows"][0]["out"], 10)
+
+    def test_backup_clock_set_back_keeps_new_backup_and_newest_real_data(self):
+        """A clock set backward never prunes the backup just made and keeps newest real data."""
+        hub_store.accept_work(self.db, [job("j1")])
+        created = []
+        for idx in range(1, 8):
+            accept(self.db, batch([call(f"x:k{idx}", out=idx)], first=idx, revision=idx))
+            res = hub_service.backup(self.path, self.backup_dir, now=TS + 1000 + idx)
+            created.append(Path(res["path"]))
+
+        # Clock jumps backward: backup 8 has earlier filename but newest real data (8 calls).
+        accept(self.db, batch([call("x:k8", out=8)], first=8, revision=8))
+        res8 = hub_service.backup(self.path, self.backup_dir, now=TS - 100_000)
+        b8 = Path(res8["path"])
+        self.assertTrue(b8.is_file(), "backup just written was pruned")
+        self.assertIn(str(b8), res8["kept"])
+        self.assertFalse(created[0].exists(), "oldest real-data backup should be pruned")
+
+        # Clock stays backward for backup 9: backup 8 must still stay, backup 2 pruned.
+        accept(self.db, batch([call("x:k9", out=9)], first=9, revision=9))
+        res9 = hub_service.backup(self.path, self.backup_dir, now=TS - 99_999)
+        b9 = Path(res9["path"])
+        self.assertTrue(b8.is_file(), "newer real-data backup 8 was pruned after clock jump")
+        self.assertTrue(b9.is_file(), "backup 9 just written was pruned")
+        self.assertFalse(created[1].exists(), "second-oldest real-data backup should be pruned")
+        self.assertEqual(len(res9["kept"]), 7)
+        with closing(store.open_readonly(str(b9))) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM calls").fetchone()[0], 9)
+
+    def test_backup_never_deletes_live_db_or_unmanaged_files_named_like_backups(self):
+        """Pruning never unlinks the live database or any backup-named file this tool did not write."""
+        self.close_live()
+        self.backup_dir.mkdir(mode=0o700, exist_ok=True)
+        live_path = self.backup_dir / "hub-20200101T000000Z.db"
+        foreign_path = self.backup_dir / "hub-20200101T000001Z.db"
+        foreign_path.write_bytes(b"operator owned file")
+
+        hub_store.initialize(live_path)
+        live_db = hub_store.connect(live_path)
+        self.addCleanup(hub_store.close, live_db)
+        accept(live_db, batch([call("x:live", out=11)]))
+        hub_store.accept_work(live_db, [job("j1")])
+
+        created = []
+        for idx in range(8):
+            res = hub_service.backup(live_path, self.backup_dir, now=TS + idx)
+            created.append(Path(res["path"]))
+
+        self.assertTrue(live_path.is_file(), "live database inside backup_dir was unlinked")
+        self.assertTrue(foreign_path.is_file(), "unmanaged file named like a backup was unlinked")
+        self.assertEqual(foreign_path.read_bytes(), b"operator owned file")
+        self.assertFalse(created[0].exists(), "oldest managed backup should be pruned")
+        self.assertEqual(len(res["kept"]), 7)
+        with closing(store.open_readonly(str(live_path))) as db:
+            self.assertEqual(hub_scorecard.scorecard(db, TS, TS + 1)["rows"][0]["out"], 11)
 
 
 class HubServiceCLIServerTest(HubServerCase):
