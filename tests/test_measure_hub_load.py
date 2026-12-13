@@ -265,6 +265,45 @@ class DailyClosingGateStep(unittest.TestCase):
             totals = harness.totals(directory, profile, 0, 0, deleted)
             self.assertTrue(totals["exact"])
 
+    def test_expired_count_ignores_arrivals_while_closing_scans(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            profile = harness.Workload(
+                calls=200,
+                jobs=4,
+                selected=1,
+                seconds=1,
+                senders=1,
+                batch=10,
+                pairs_per_minute=0,
+                score_interval=1,
+                rate=0,
+                backup=False,
+                small_senders=0,
+            )
+            stats = harness.seed_bulk(directory, profile)
+            self.assertGreaterEqual(stats["old"], harness.GATE_MIN_DELETED)
+            card = hub_prices.load()
+            # Live senders keep inserting while the closing scans; their arrivals are fresh
+            # and must never enter the deletion count.
+            cutoff = int(time.time()) - hub_store.RETENTION_SECONDS
+            with closing(hub_store.connect(directory / "hub.db")) as db:
+                computer = db.execute("SELECT id FROM computers LIMIT 1").fetchone()[0]
+                expired = harness.expired_count(directory / "hub.db", cutoff)
+                self.assertGreaterEqual(expired, harness.GATE_MIN_DELETED)
+                with db:
+                    harness.seed_usage(
+                        db,
+                        computer,
+                        card,
+                        (
+                            dict(harness.call(number, 7), ts=int(time.time()))
+                            for number in range(profile.calls + 1, profile.calls + 501)
+                        ),
+                        profile.calls + stats["old"] + 1,
+                    )
+                self.assertEqual(harness.expired_count(directory / "hub.db", cutoff), expired)
+
 
 if __name__ == "__main__":
     unittest.main()

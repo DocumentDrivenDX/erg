@@ -482,6 +482,12 @@ def count_calls(path):
         return db.execute("SELECT count(*) FROM calls").fetchone()[0]
 
 
+def expired_count(path, cutoff):
+    """Count calls past the retention cutoff; live traffic never adds rows here."""
+    with closing(store.open_readonly(str(path))) as db:
+        return db.execute("SELECT count(*) FROM calls WHERE ts<?", (cutoff,)).fetchone()[0]
+
+
 def finish_backups(timer, stop, grace):
     """Cancel a timer, let an in-flight copy finish, interrupt only after ``grace``."""
     timer.cancel()
@@ -512,9 +518,16 @@ def serve(directory, seconds, shared, with_backup):
         def closing_pass():
             """One ADR-004 daily closing during the load, reported with its deletion count."""
             try:
-                before = count_calls(directory / "hub.db")
+                # Live senders keep inserting while the closing scans, so a whole-table
+                # difference would subtract their arrivals from the deletion count.
+                cutoff = int(time.time()) - hub_store.RETENTION_SECONDS
+                before = expired_count(directory / "hub.db", cutoff)
                 outcome = http.run_daily_closing()
-                report = dict(outcome, ok=True, deleted=before - count_calls(directory / "hub.db"))
+                report = dict(
+                    outcome,
+                    ok=True,
+                    deleted=before - expired_count(directory / "hub.db", cutoff),
+                )
             except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
                 report = {
                     "ok": False,
