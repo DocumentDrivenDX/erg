@@ -805,7 +805,7 @@ def _check_daily_clock(snap, *, wall, monotonic, start_wall, start_monotonic):
         return "clock_invalid"
     if state["last_run_at"] is not None and now < state["last_run_at"]:
         return "clock_before_last_run"
-    newest = snap.execute("SELECT MAX(ts) FROM calls").fetchone()[0]
+    newest = snap.execute("SELECT MAX(ts) FROM calls WHERE ts<=?", (now,)).fetchone()[0]
     if newest is None:
         return "no_calls"
     if now - newest > MAX_NEWEST_CALL_AGE:
@@ -863,14 +863,18 @@ def run_daily_closing(db, *, now, monotonic, start_wall, start_monotonic, card=N
         return dict(ran=False, closed=0, skip_reason=reason)
     wall_seconds = _safe_wall_seconds(now)
     closed = close_expired(db, wall_seconds, card, stop=stop)
-    if stop is not None and stop.is_set():
-        return dict(ran=False, closed=closed, skip_reason="stopped")
+    stopped = stop is not None and stop.is_set()
+    if stopped and not closed:
+        return dict(ran=False, closed=0, skip_reason="stopped")
     with _write(db):
+        if closed:
+            _write_run(db, wall_seconds, closed)
         if not closing_enabled(db):
             _write_skip(db, wall_seconds, "disabled")
-            return dict(ran=False, closed=closed, skip_reason="disabled")
-        _write_run(db, wall_seconds, closed)
-    return dict(ran=True, closed=closed, skip_reason=None)
+            return dict(ran=bool(closed), closed=closed, skip_reason="disabled")
+        if not closed:
+            _write_run(db, wall_seconds, closed)
+    return dict(ran=True, closed=closed, skip_reason="stopped" if stopped else None)
 
 
 def _newest_call(db, session_ids, cutoff):

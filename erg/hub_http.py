@@ -344,6 +344,7 @@ class Server(ThreadingHTTPServer):
         if stop is not None:
             stop.set()
         super().shutdown()
+        self._stop_closing()
 
     def server_close(self):
         self._stop_closing()

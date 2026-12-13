@@ -417,6 +417,56 @@ class DailyClosingStoreTest(unittest.TestCase):
         self.assertEqual(report["closing"]["last_run_at"], NOW)
         self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), before)
 
+    def test_future_dated_call_does_not_bypass_newest_call_gate(self):
+        """A future-dated call cannot hide a fast host clock from the 7-day newest-call gate."""
+        real_now = TS + 75 * 86400
+        fast_now = real_now + 20 * 86400
+        accept(
+            self.db,
+            batch(
+                [
+                    call("x:not-expired-yet", out=10),
+                    dict(call("x:real-recent", out=5), session=RECENT_SESSION, ts=real_now),
+                    dict(
+                        call("x:future-skewed", out=2),
+                        session=SECOND_SESSION,
+                        ts=real_now + 30 * 86400,
+                    ),
+                ]
+            ),
+        )
+        hub_store.accept_work(self.db, [job("j1")])
+        result = hub_store.run_daily_closing(
+            self.db,
+            now=fast_now,
+            monotonic=10.0,
+            start_wall=fast_now - 10.0,
+            start_monotonic=0.0,
+        )
+        self.assertEqual(result, dict(ran=False, closed=0, skip_reason="newest_call_too_old"))
+        self.assertEqual(count(self.db), 3)
+        self.assertEqual(count(self.db, "closed_jobs"), 0)
+        closing_state = hub_store.status(self.db, now=fast_now)["closing"]
+        self.assertIsNone(closing_state["last_run_at"])
+        self.assertEqual(closing_state["last_skip_reason"], "newest_call_too_old")
+
+        # When every call in the store is in the future, closing also refuses to run.
+        setup_hub(self)
+        accept(
+            self.db,
+            batch([dict(call("x:only-future", out=1), session=SECOND_SESSION, ts=NOW + 86400)]),
+        )
+        hub_store.accept_work(self.db, [job("j-future")])
+        result = hub_store.run_daily_closing(
+            self.db,
+            now=NOW,
+            monotonic=10.0,
+            start_wall=NOW - 10.0,
+            start_monotonic=0.0,
+        )
+        self.assertEqual(result, dict(ran=False, closed=0, skip_reason="no_calls"))
+        self.assertEqual(count(self.db, "closed_jobs"), 0)
+
 
 class DailyClosingServerTest(HubServerCase):
     def setUp(self):
@@ -594,3 +644,90 @@ class DailyClosingServerTest(HubServerCase):
         after_rows = self.dispatcher.request(f"/v1/scorecard?from={TS}&to={TS + 1}")["rows"]
         self.assertEqual(after_rows[0]["calls"], before_rows[0]["calls"] + 1)
         self.assertEqual(after_rows[0]["out"], before_rows[0]["out"] + 2)
+
+    def test_shutdown_waits_for_paused_closer_and_records_last_run(self):
+        """Server.shutdown returns only after the closer stops, and a partial close records last_run."""
+        self.append(
+            call("x:shut-a", out=10),
+            dict(call("x:shut-b", out=20), session=SECOND_SESSION),
+            dict(call("x:shut-recent", out=5), session=RECENT_SESSION, ts=NOW - 30),
+        )
+        self.send()
+        self.dispatcher.request(
+            "/v1/work",
+            data=delivery_protocol.encode(
+                {
+                    "records": [
+                        job("ja", sessions=[dict(tool="codex", session=SESSION)]),
+                        job("jb", sessions=[dict(tool="codex", session=SECOND_SESSION)]),
+                    ]
+                }
+            ),
+            expected=200,
+        )
+        before_rows = self.dispatcher.request(f"/v1/scorecard?from={TS}&to={TS + 1}")["rows"]
+
+        self.server.shutdown()
+        self.server.server_close()
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.cert, self.key)
+
+        class FastServer(hub_http.Server):
+            close_interval = 0.02
+
+        server = FastServer(
+            ("127.0.0.1", 0),
+            self.hub,
+            context,
+            {
+                self.send_token: hub_http.Grant("send", self.enrollment, self.machine, 1),
+                self.dispatcher_token: hub_http.Grant("dispatcher"),
+            },
+        )
+        self.addCleanup(server.server_close)
+
+        entered = threading.Event()
+        release = threading.Event()
+        original_close_one = hub_store._close_one
+        paused = False
+
+        def paused_close_one(db, job_ids, session_ids, cutoff, card):
+            nonlocal paused
+            if not paused:
+                paused = True
+                entered.set()
+                release.wait(timeout=5)
+            return original_close_one(db, job_ids, session_ids, cutoff, card)
+
+        shutdown_done = threading.Event()
+        with patch.object(hub_store, "_close_one", side_effect=paused_close_one):
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+            worker.start()
+            self.addCleanup(worker.join)
+            self.assertTrue(entered.wait(timeout=5))
+
+            def call_shutdown():
+                server.shutdown()
+                shutdown_done.set()
+
+            stopper = threading.Thread(target=call_shutdown)
+            stopper.start()
+            self.addCleanup(stopper.join)
+            # shutdown must not return while the closer is still paused mid-group.
+            self.assertFalse(shutdown_done.wait(0.2))
+            release.set()
+            self.assertTrue(shutdown_done.wait(timeout=5))
+
+        closer = server._closing_thread
+        self.assertIsNotNone(closer)
+        assert closer is not None
+        self.assertFalse(closer.is_alive())
+        with closing(store.open_readonly(str(self.hub))) as db:
+            # First group closed and deleted its call; second expired group and recent call remain.
+            self.assertEqual(count(db), 2)
+            self.assertEqual(count(db, "closed_jobs"), 1)
+            closing_state = hub_store.status(db, now=NOW)["closing"]
+            self.assertEqual(closing_state["last_run_at"], NOW)
+            self.assertEqual(closing_state["last_closed_groups"], 1)
+            self.assertIsNone(closing_state["last_skip_reason"])
+            self.assertEqual(hub_scorecard.scorecard(db, TS, TS + 1)["rows"], before_rows)
