@@ -201,8 +201,14 @@ class _Usage:
         return hub_prices.review(copy, seen, self.names.card, complete=False)
 
 
+def _decode(records):
+    """Decode many small records in one call, which is faster than one by one."""
+    return json.loads("[" + ",".join(records) + "]")
+
+
 def _report(db, start, end, card):
-    jobs = {key: json.loads(raw) for key, raw in db.execute("SELECT job_id,record FROM hub_jobs")}
+    records = _decode(raw for (raw,) in db.execute("SELECT record FROM hub_jobs"))
+    jobs = {job["job_id"]: job for job in records}
     selected = {
         key: (job["agent"], job["model"])
         for key, job in jobs.items()
@@ -210,9 +216,10 @@ def _report(db, start, end, card):
     }
     rows = {key: _row(*key) for key in set(selected.values())}
     reviews = defaultdict(dict)
-    for job_id, round_number, record in db.execute("SELECT job_id,round,record FROM hub_reviews"):
-        if job_id in selected:
-            reviews[job_id][round_number] = json.loads(record)["verdict"]
+    for review in _decode(
+        raw for job, raw in db.execute("SELECT job_id,record FROM hub_reviews") if job in selected
+    ):
+        reviews[review["job_id"]][review["round"]] = review["verdict"]
     direct = defaultdict(list)
     for job_id, job in jobs.items():
         if job_id in selected:

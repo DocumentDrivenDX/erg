@@ -1,4 +1,5 @@
 import concurrent.futures
+import io
 import select
 import sqlite3
 import subprocess
@@ -441,6 +442,38 @@ class HubStoreTest(unittest.TestCase):
             with self.subTest(setting=setting):
                 self.assertEqual(self.db.execute(f"PRAGMA {setting}").fetchone()[0], value)
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_moved_tiers_regroup_totals_only_at_a_server_start(self):
+        def card(boundary):
+            tier = dict(min_prompt_tokens=boundary, input=3)
+            entry = dict(model="gpt-5.5", as_of="2026-01-01", source="fixture", input=1, output=1)
+            return dict(entries=[dict(entry, cache_read=0, tiers=[tier])])
+
+        hub_store.accept_work(self.db, [job()])
+        raw = batch([dict(call(out=0), model="gpt-5.5", fresh_in=1_000_000)])
+        remote = wire_machine(MACHINE)
+        hub_store.accept_batch(
+            self.db,
+            raw,
+            delivery_protocol.digest(raw),
+            enrollment=remote,
+            machine=remote,
+            generation=1,
+            card=card(2_000_000),
+        )
+
+        def cost(prices):
+            result = hub_scorecard.scorecard(self.db, TS, TS + 1, prices)
+            return result["rows"][0]["cost_low_usd"]
+
+        self.assertEqual(cost(card(2_000_000)), 1.0)
+        with self.assertRaisesRegex(hub_fields.HubError, "unavailable"):
+            cost(card(500_000))
+        with patch("sys.stderr", new_callable=io.StringIO) as log:
+            hub_store.initialize(self.path, card(500_000))
+            hub_store.initialize(self.path, card(500_000))
+        self.assertEqual(log.getvalue(), "hub: price tiers moved, regrouped totals: gpt-5.5\n")
+        self.assertEqual(cost(card(500_000)), 3.0)
 
     def test_another_kind_of_database_is_refused(self):
         other = self.path.with_name("ledger.db")
