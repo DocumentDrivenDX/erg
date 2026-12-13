@@ -283,6 +283,10 @@ class Server(ThreadingHTTPServer):
         # The only writing connection stays open, so closing it never checkpoints a batch.
         self.writer = hub_store.connect(database)
 
+    def close_expired(self, now):
+        """Settle old groups at the price card this process loaded at start."""
+        return hub_store.close_expired(self.writer, now, self.card)
+
     def server_close(self):
         super().server_close()
         writer = getattr(self, "writer", None)

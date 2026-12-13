@@ -483,11 +483,11 @@ def _apply_sessions(db, statement, session_ids):
         db.execute(statement.format(marks=marks), chunk)
 
 
-def _settle(db, job_ids, session_ids):
+def _settle(db, job_ids, session_ids, card):
     """Save unsettled figures, then delete the calls they came from, in this transaction."""
     _check_disk(db)
     saving = tuple(sorted(_unsettled(db, job_ids)))
-    figures, ambiguous = hub_scorecard.job_usage(db, saving, session_ids, hub_prices.load())
+    figures, ambiguous = hub_scorecard.job_usage(db, saving, session_ids, card)
     db.executemany("INSERT INTO closed_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", figures)
     db.executemany(
         "INSERT INTO closed_ambiguous(jobs,calls) VALUES(?,?) "
@@ -510,24 +510,27 @@ def _settle(db, job_ids, session_ids):
     _apply_sessions(db, "DELETE FROM session_totals WHERE session IN ({marks})", session_ids)
 
 
-def _close_one(db, job_ids, session_ids, cutoff):
+def _close_one(db, job_ids, session_ids, cutoff, card):
     saved = False
     with _write(db):
         current = _containing(_groups(db), job_ids, session_ids)
         if current and _ready(db, current[0], current[1], cutoff):
-            _settle(db, current[0], current[1])
+            _settle(db, current[0], current[1], card)
             saved = True
     return saved
 
 
-def close_expired(db, now):
+def close_expired(db, now, card=None):
     """Delete calls kept for more than 90 days and keep the totals of their jobs.
 
     One ready group is one commit. A group stays while any job is open or any call
-    in it is newer than that. Returns how many groups were settled.
+    in it is newer than that. Prices use card, the one the running server loaded at
+    start, not whatever file is on disk now. Returns how many groups were settled.
     """
     if not hub_fields.whole(now, -(2**63)):
         raise HubError(400, "bad_request")
+    if card is None:
+        card = hub_prices.load()
     cutoff = now - RETENTION_SECONDS
     closed = 0
     while True:
@@ -536,7 +539,7 @@ def close_expired(db, now):
             return closed
         progressed = 0
         for job_ids, session_ids in pending:
-            progressed += _close_one(db, job_ids, session_ids, cutoff)
+            progressed += _close_one(db, job_ids, session_ids, cutoff, card)
         closed += progressed
         if not progressed:
             return closed

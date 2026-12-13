@@ -14,7 +14,7 @@ from unittest.mock import patch
 import hub_reference
 from test_hub_store import SESSION, TS, accept, batch, call, job, review, setup_hub, wire_machine
 
-from erg import delivery_protocol, hub_calls, hub_fields, hub_scorecard, hub_store
+from erg import delivery_protocol, hub_calls, hub_fields, hub_prices, hub_scorecard, hub_store
 
 OTHER = "00000000-0000-4000-8000-000000000002"
 ALONE = "00000000-0000-4000-8000-000000000003"
@@ -449,3 +449,34 @@ class HubClosingTest(unittest.TestCase):
         stored = sorted(int(row[0]) for row in self.db.execute("SELECT out FROM closed_jobs"))
         self.assertEqual(stored, [10, big * 2])
         self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), before)
+
+    def test_closing_prices_with_the_servers_card(self):
+        """A card file changed under a running server must not reprice a closing."""
+        path = self.card(
+            "server-prices.json",
+            dict(
+                entries=[
+                    dict(
+                        model="gpt-5.5",
+                        as_of="2026-01-01",
+                        source="fixture",
+                        input=0.1,
+                        cache_read=0.25,
+                        cache_write_5m=0.35,
+                        cache_write_1h=1.5,
+                        output=2.5,
+                        tiers=[],
+                    )
+                ]
+            ),
+        )
+        server_card = hub_prices.load()
+        accept(self.db, batch([dict(call(), model="gpt-5.5", fresh_in=0, out=10)]))
+        hub_store.accept_work(self.db, [job(model="gpt-5.5")])
+        before = hub_scorecard.scorecard(self.db, TS, TS + 1, server_card)
+        self.assertEqual(before["rows"][0]["cost_low_usd"], float(Decimal(25).scaleb(-6)))
+        path.write_text(path.read_text().replace('"output": 2.5', '"output": 5'))
+        hub_store.close_expired(self.db, NOW, server_card)
+        after = hub_scorecard.scorecard(self.db, TS, TS + 1, server_card)
+        self.assertEqual(after, before)
+        self.assertNotEqual(after["rows"][0]["cost_low_usd"], float(Decimal(50).scaleb(-6)))
