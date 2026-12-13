@@ -8,14 +8,14 @@ import socket
 import sqlite3
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import cast
 from urllib.parse import parse_qs, urlsplit
 
 from . import delivery_protocol as wire
-from . import hub_scorecard, hub_store, store
+from . import hub_prices, hub_scorecard, hub_store, store
 from .hub_fields import BEARER_TOKEN, HubError
 
 ROLES = {
@@ -24,6 +24,8 @@ ROLES = {
     ("POST", "/v1/work"): "dispatcher",
     ("GET", "/v1/scorecard"): "dispatcher",
 }
+CONNECTIONS = 16
+WAITING_BATCHES = 8  # The other connections stay free for scorecards and work.
 POST_LIMITS = {"/v1/batches": wire.MAX_BATCH, "/v1/work": 1024 * 1024}
 
 
@@ -135,7 +137,30 @@ class Handler(BaseHTTPRequestHandler):
             raise HubError(403, "forbidden")
         return grant
 
+    @contextmanager
+    def _batch_turn(self):
+        """Handle one batch at a time. Others wait with their bodies unread."""
+        if not self.server.waiting_batches.acquire(blocking=False):
+            raise HubError(503, "unavailable")
+        try:
+            # Keep half the deadline for the body, so waiting never looks like a bad request.
+            patience = self.deadline - self.server.request_timeout / 2 - time.monotonic()
+            if not self.server.batch_turn.acquire(timeout=max(0, patience)):
+                raise HubError(503, "unavailable")
+            try:
+                yield
+            finally:
+                self.server.batch_turn.release()
+        finally:
+            self.server.waiting_batches.release()
+
     def _post(self, path, length, grant):
+        if path == "/v1/batches":
+            with self._batch_turn():
+                return self._accept(path, length, grant)
+        return self._accept(path, length, grant)
+
+    def _accept(self, path, length, grant):
         if path == "/v1/batches":
             digest = self._header("X-Erg-Batch-SHA256")
             sent_at = self._header("X-Erg-Sent-At")
@@ -150,31 +175,31 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         if len(raw) != length or time.monotonic() > self.deadline:
             raise HubError(400, "bad_request")
-        with closing(hub_store.connect(self.server.database, initialize=False)) as db:
-            if path == "/v1/work":
-                work = wire.decode(raw)
-                if not isinstance(work, dict) or work.keys() != {"records"}:
-                    raise HubError(400, "bad_request")
-                return 200, hub_store.accept_work(db, work["records"])
-            try:
-                receipt = hub_store.accept_batch(
-                    db,
-                    raw,
-                    digest,
-                    enrollment=grant.enrollment,
-                    machine=grant.machine,
-                    generation=grant.generation,
-                )
-            except TypeError:
-                # The shared validator expects hashable item kinds.
-                raise HubError(400, "bad_request") from None
-            return 202, receipt
+        if path == "/v1/work":
+            work = wire.decode(raw)
+            if not isinstance(work, dict) or work.keys() != {"records"}:
+                raise HubError(400, "bad_request")
+            return 200, hub_store.accept_work(self.server.writer, work["records"])
+        try:
+            receipt = hub_store.accept_batch(
+                self.server.writer,
+                raw,
+                digest,
+                enrollment=grant.enrollment,
+                machine=grant.machine,
+                generation=grant.generation,
+                card=self.server.card,
+            )
+        except TypeError:
+            # The shared validator expects hashable item kinds.
+            raise HubError(400, "bad_request") from None
+        return 202, receipt
 
     def _get(self, path, query, grant):
         with closing(store.open_readonly(str(self.server.database))) as db:
             if path == "/v1/delivery/status":
                 row = db.execute(
-                    "SELECT delivered_through FROM hub_positions WHERE machine=? AND generation=?",
+                    "SELECT delivered_through FROM computers WHERE machine=? AND generation=?",
                     (grant.machine, grant.generation),
                 ).fetchone()
                 return 200, dict(
@@ -187,7 +212,9 @@ class Handler(BaseHTTPRequestHandler):
                 for values in params.values()
             ):
                 raise HubError(400, "bad_request")
-            return 200, hub_scorecard.scorecard(db, int(params["from"][0]), int(params["to"][0]))
+            return 200, hub_scorecard.scorecard(
+                db, int(params["from"][0]), int(params["to"][0]), self.server.card
+            )
 
     def _dispatch(self, method):
         try:
@@ -236,6 +263,7 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_timeout = 10.0
+    request_queue_size = 128  # Connections beyond our places wait here.
 
     def __init__(self, address, database, context, grants):
         ip = ipaddress.ip_address(address[0])
@@ -246,15 +274,23 @@ class Server(ThreadingHTTPServer):
         self.database = database
         self.context = context
         self.grants = {_token_hash(token): grant for token, grant in grants.items()}
-        self.slots = threading.BoundedSemaphore(8)
-        with closing(hub_store.connect(database)):
-            pass
+        self.slots = threading.BoundedSemaphore(CONNECTIONS)
+        self.waiting_batches = threading.BoundedSemaphore(WAITING_BATCHES)
+        self.batch_turn = threading.Lock()
+        self.card = hub_prices.load()
+        hub_store.initialize(database, self.card)
         super().__init__(address, Handler)
+        # The only writing connection stays open, so closing it never checkpoints a batch.
+        self.writer = hub_store.connect(database)
+
+    def server_close(self):
+        super().server_close()
+        writer = getattr(self, "writer", None)
+        if writer is not None:
+            hub_store.close(writer)
 
     def process_request(self, request, client_address):
-        if not self.slots.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
+        self.slots.acquire()  # Every place is freed within its request deadline.
         try:
             super().process_request(request, client_address)
         except BaseException:

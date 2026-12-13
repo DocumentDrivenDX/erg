@@ -1,5 +1,4 @@
 import concurrent.futures
-import json
 import select
 import sqlite3
 import subprocess
@@ -17,15 +16,7 @@ from erg import delivery_protocol, hub_fields, hub_scorecard, hub_store, store, 
 SESSION = "00000000-0000-4000-8000-000000000001"
 TS = 1796083200
 MACHINE = "A"
-TABLES = (
-    "hub_positions",
-    "hub_receipts",
-    "hub_revisions",
-    "observations",
-    "llm",
-    "call_winner_dirty",
-    "call_winner_rows",
-)
+TABLES = ("computers", "receipts", "sessions", "calls", "session_totals")
 
 
 def call(uid="x:resp_1", out=10):
@@ -144,13 +135,14 @@ def setup_hub(test):
     scratch = tempfile.TemporaryDirectory()
     test.addCleanup(scratch.cleanup)
     test.path = Path(scratch.name) / "hub.db"
-    test.db = hub_store.connect(test.path)
-    test.addCleanup(test.db.close)
     card = test.path.with_name("empty-prices.json")
     card.write_text('{"entries":[]}')
     override = patch.dict("os.environ", ERG_PRICE_LEDGER=str(card))
     override.start()
     test.addCleanup(override.stop)
+    hub_store.initialize(test.path)
+    test.db = hub_store.connect(test.path)
+    test.addCleanup(test.db.close)
 
 
 class HubStoreTest(unittest.TestCase):
@@ -160,17 +152,14 @@ class HubStoreTest(unittest.TestCase):
     def assert_counts(self, db, count):
         for table in TABLES:
             with self.subTest(table=table):
-                expected = 0 if table == "call_winner_dirty" else count
-                self.assertEqual(
-                    db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], expected
-                )
+                self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], count)
 
     def test_writes_happen_one_at_a_time(self):
         barrier = threading.Barrier(8, timeout=10)
 
         def send(number):
             machine = f"fixture-{number}"
-            with closing(hub_store.connect(self.path, initialize=False)) as db:
+            with closing(hub_store.connect(self.path)) as db:
                 session = f"00000000-0000-4000-8000-{number:012d}"
                 raw = batch(
                     [dict(call(f"x:resp_{number}", out=number), session=session)], machine=machine
@@ -201,12 +190,12 @@ class HubStoreTest(unittest.TestCase):
         raw = batch([call()])
         with closing(sqlite3.connect(self.path, factory=FaultConnection)) as db:
             for statement in (
-                "INSERT OR REPLACE INTO hub_revisions",
-                "INSERT INTO llm",
-                "INSERT OR REPLACE INTO observations",
-                "INSERT INTO call_winner_rows",
-                "INSERT OR REPLACE INTO hub_positions",
-                "INSERT INTO hub_receipts",
+                "INSERT INTO computers",
+                "INSERT INTO sessions",
+                "INSERT INTO models",
+                "INSERT INTO calls",
+                "INSERT INTO session_totals",
+                "INSERT INTO receipts",
             ):
                 with self.subTest(statement=statement):
                     db.after_sql = statement
@@ -257,11 +246,13 @@ class HubStoreTest(unittest.TestCase):
                             child.kill()
                         child.communicate(timeout=10)
                 self.assert_counts(self.db, int(committed))
-        original = json.loads(self.db.execute("SELECT receipt FROM hub_receipts").fetchone()[0])
+        stored = self.db.execute("SELECT first,last,digest FROM receipts").fetchone()
         hub_store.accept_work(self.db, [job()])
         before = hub_scorecard.scorecard(self.db, TS, TS + 1)
         self.assertEqual(before["rows"][0]["out"], 10)
-        self.assertEqual(accept(self.db, raw), original)
+        receipt = accept(self.db, raw)
+        self.assertEqual(receipt["accepted_delivery_seqs"], [1])
+        self.assertEqual((1, 1, bytes.fromhex(receipt["batch_sha256"])), stored)
         self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), before)
         self.assert_counts(self.db, 1)
 
@@ -275,9 +266,9 @@ class HubStoreTest(unittest.TestCase):
         self.assert_counts(self.db, 0)
         self.db.execute(f"PRAGMA max_page_count={pages + 1000}")
         accept(self.db, raw)
-        self.assertEqual(self.db.execute("SELECT count(*) FROM llm").fetchone()[0], 500)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM calls").fetchone()[0], 500)
         self.assertEqual(
-            self.db.execute("SELECT delivered_through FROM hub_positions").fetchone()[0], 500
+            self.db.execute("SELECT delivered_through FROM computers").fetchone()[0], 500
         )
 
     def test_replay_usage_batch(self):
@@ -314,10 +305,9 @@ class HubStoreTest(unittest.TestCase):
     def test_one_record_identity(self):
         accept(self.db, batch([call()]))
         accept(self.db, batch([call(out=21)], generation=2), generation=2)
-        (observation,) = self.db.execute("SELECT payload FROM observations").fetchall()
-        self.assertEqual(json.loads(observation[0])["out"], 21)
+        self.assertEqual(self.db.execute("SELECT out FROM calls").fetchall(), [(21,)])
         accept(self.db, batch([call()], machine="B"), machine="B")
-        self.assertEqual(self.db.execute("SELECT count(*) FROM observations").fetchone()[0], 2)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM calls").fetchone()[0], 2)
         hub_store.accept_work(self.db, [job()])
         (row,) = hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"]
         self.assertEqual((row["calls"], row["out"]), (1, 21))
@@ -327,17 +317,18 @@ class HubStoreTest(unittest.TestCase):
         with self.assertRaisesRegex(hub_fields.HubError, "resync_required"):
             accept(self.db, batch([call(out=99)], revision=12))
         accept(self.db, batch([call(out=22)], generation=2, first=2, revision=8), generation=2)
-        self.assertEqual(self.db.execute("SELECT out FROM llm").fetchone()[0], 10)
+        self.assertEqual(self.db.execute("SELECT out FROM calls").fetchone()[0], 10)
         self.assertEqual(
-            self.db.execute("SELECT generation,revision FROM hub_revisions").fetchone(), (2, 9)
+            self.db.execute("SELECT generation,revision FROM calls").fetchone(), (2, 9)
         )
 
     def test_new_revision_can_correct_output_downwards(self):
         accept(self.db, batch([call(out=100)]))
         accept(self.db, batch([call(out=3)], first=2, revision=2))
-        self.assertEqual(self.db.execute("SELECT out FROM llm").fetchone()[0], 3)
-        self.assertEqual(self.db.execute("SELECT out FROM call_winner_rows").fetchone()[0], 3)
-        self.assertEqual(self.db.execute("SELECT count(*) FROM observations").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT out FROM calls").fetchone()[0], 3)
+        self.assertEqual(
+            self.db.execute("SELECT calls,out FROM session_totals").fetchall(), [(1, 3)]
+        )
 
     def test_job_and_review_names_are_opaque_before_storage(self):
         name = "person-invented-project"
@@ -355,7 +346,7 @@ class HubStoreTest(unittest.TestCase):
         self.assertNotIn(host.encode(), raw)
         accept(self.db, raw, machine=host)
         self.assertEqual(
-            self.db.execute("SELECT machine FROM llm").fetchone()[0], wire_machine(host)
+            self.db.execute("SELECT machine FROM computers").fetchone()[0], wire_machine(host)
         )
 
     def test_newer_generation_wins_at_lower_revision(self):
@@ -364,7 +355,7 @@ class HubStoreTest(unittest.TestCase):
         hub_store.accept_work(self.db, [job()])
         (row,) = hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"]
         self.assertEqual((row["calls"], row["out"]), (1, 3))
-        revision = self.db.execute("SELECT generation,revision FROM hub_revisions").fetchone()
+        revision = self.db.execute("SELECT generation,revision FROM calls").fetchone()
         self.assertEqual(revision, (2, 1))
 
     def test_work_conflict_and_replay_precede_disk_guard(self):
@@ -381,7 +372,7 @@ class HubStoreTest(unittest.TestCase):
 
     def test_connection_opens_and_reads_during_write(self):
         def read():
-            with closing(hub_store.connect(self.path, initialize=False)) as db:
+            with closing(hub_store.connect(self.path)) as db:
                 return db.execute("SELECT count(*) FROM hub_jobs").fetchone()[0]
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
@@ -421,15 +412,15 @@ class HubStoreTest(unittest.TestCase):
         with self.assertRaisesRegex(hub_fields.HubError, "conflict"):
             accept(self.db, raw)
         self.assert_counts(self.db, 1)
-        self.assertEqual(self.db.execute("SELECT out FROM llm").fetchone()[0], 10)
+        self.assertEqual(self.db.execute("SELECT out FROM calls").fetchone()[0], 10)
 
     def test_same_record_twice_in_one_batch_projects_only_newest_revision(self):
         accept(self.db, batch([call(out=100), call(out=3)]))
         self.assert_counts(self.db, 1)
         self.assertEqual(
-            self.db.execute("SELECT delivered_through FROM hub_positions").fetchone()[0], 2
+            self.db.execute("SELECT delivered_through FROM computers").fetchone()[0], 2
         )
-        self.assertEqual(self.db.execute("SELECT out FROM llm").fetchone()[0], 3)
+        self.assertEqual(self.db.execute("SELECT out FROM calls").fetchone()[0], 3)
 
     def test_job_fixed_fields_reject_a_higher_revision(self):
         hub_store.accept_work(self.db, [job()])
@@ -440,16 +431,23 @@ class HubStoreTest(unittest.TestCase):
                 hub_store.accept_work(self.db, [job(revision=2, **changes)])
         self.assertEqual(self.db.execute("SELECT revision FROM hub_jobs").fetchone()[0], 1)
 
-    def test_hub_connection_sets_full_synchronous(self):
-        def weak_connection(*args, **kwargs):
-            db = store_connect(*args, **kwargs)
-            db.execute("PRAGMA synchronous=OFF")
-            return db
+    def test_writing_connection_settings(self):
+        for setting, value in (
+            ("synchronous", 2),
+            ("journal_mode", "wal"),
+            ("wal_autocheckpoint", 16384),
+            ("cache_size", -65536),
+        ):
+            with self.subTest(setting=setting):
+                self.assertEqual(self.db.execute(f"PRAGMA {setting}").fetchone()[0], value)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
 
-        store_connect = store.connect
-        with patch.object(store, "connect", side_effect=weak_connection):
-            with closing(hub_store.connect(self.path, initialize=False)) as db:
-                self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0], 2)
+    def test_another_kind_of_database_is_refused(self):
+        other = self.path.with_name("ledger.db")
+        with closing(store.connect(str(other))):
+            pass
+        with self.assertRaisesRegex(ValueError, "hub store"):
+            hub_store.initialize(other)
 
     def test_job_agent_must_be_supported(self):
         with self.assertRaisesRegex(hub_fields.HubError, "bad_request"):

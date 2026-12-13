@@ -1,36 +1,36 @@
 """Transactional usage delivery and Dispatcher work storage."""
 
 import json
+import os
 import re
 import shutil
 import sqlite3
+import sys
 import threading
-from contextlib import contextmanager, nullcontext
+import uuid
+from contextlib import closing, contextmanager
 from pathlib import Path
 
-from . import call_projection, delivery_protocol, hub_fields, hub_prices, session_usage, store
+from . import delivery_protocol, hub_calls, hub_fields, hub_prices
 from .hub_fields import HubError
 
 _WRITER = threading.Lock()
 MIN_FREE_BYTES = 5_000_000_000
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS hub_positions(
- machine TEXT PRIMARY KEY, generation INTEGER NOT NULL, delivered_through INTEGER NOT NULL
+CACHE_KIB = 64 * 1024
+CHECKPOINT_PAGES = 16384  # 64 MB
+LAYOUT = 1
+SCHEMA = (
+    hub_calls.SCHEMA
+    + """
+CREATE TABLE IF NOT EXISTS computers(
+ id INTEGER PRIMARY KEY, machine TEXT NOT NULL UNIQUE, generation INTEGER NOT NULL,
+ delivered_through INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS hub_receipts(
- machine TEXT NOT NULL, generation INTEGER NOT NULL, batch_id TEXT NOT NULL,
- digest TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(machine,generation,batch_id)
-);
-CREATE TABLE IF NOT EXISTS hub_revisions(
- record_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, revision INTEGER NOT NULL,
- content_hash TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS hub_review_prices(
- machine TEXT NOT NULL, uid TEXT NOT NULL, valuation TEXT NOT NULL, PRIMARY KEY(machine,uid)
-);
-CREATE TABLE IF NOT EXISTS hub_review_models(model TEXT PRIMARY KEY);
-CREATE INDEX IF NOT EXISTS hub_calls_by_session ON llm(tool,session,uid);
-CREATE INDEX IF NOT EXISTS hub_review_calls ON llm(machine,uid) WHERE model='codex-auto-review';
+CREATE TABLE IF NOT EXISTS receipts(
+ computer INTEGER NOT NULL, generation INTEGER NOT NULL, batch_id BLOB NOT NULL,
+ digest BLOB NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL,
+ PRIMARY KEY(computer,generation,batch_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS hub_jobs(
  job_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, record TEXT NOT NULL
 );
@@ -38,28 +38,53 @@ CREATE TABLE IF NOT EXISTS hub_reviews(
  job_id TEXT NOT NULL, round INTEGER NOT NULL, revision INTEGER NOT NULL,
  record TEXT NOT NULL, PRIMARY KEY(job_id,round)
 );
-CREATE INDEX IF NOT EXISTS hub_session_identity ON sessions(tool,session,parent_session);
-CREATE INDEX IF NOT EXISTS hub_session_children ON sessions(tool,parent_session,session);
 """
+)
 JOB_AGENTS = tuple(hub_fields.SESSION_SHAPES)
 JOB_FIELDS = set("type job_id revision agent model started_at finished_at outcome sessions".split())
 REVIEW_FIELDS = set("type job_id round revision verdict reviewed_at".split())
 
 
-def connect(path, initialize=True):
-    """Open a thread-owned connection. Initialize once before serving requests."""
-    with _WRITER if initialize else nullcontext():
-        db = store.connect(str(Path(path).resolve()), initialize=initialize)
-        try:
-            db.execute("PRAGMA synchronous=FULL")
-            if initialize:
-                db.executescript(SCHEMA)
-                with db:
-                    _save_review_prices(db)
-        except BaseException:
-            db.close()
-            raise
+def connect(path):
+    """Open a writing connection. Writers in this process take turns through one lock."""
+    path = os.path.abspath(path)
+    os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+    db = sqlite3.connect(path, timeout=30, check_same_thread=False)
+    try:
+        for setting in (
+            "journal_mode=WAL",
+            "synchronous=FULL",
+            f"cache_size=-{CACHE_KIB}",
+            f"wal_autocheckpoint={CHECKPOINT_PAGES}",
+        ):
+            db.execute("PRAGMA " + setting)
+    except BaseException:
+        db.close()
+        raise
     return db
+
+
+def close(db):
+    with _WRITER:
+        db.close()
+
+
+def initialize(path, card=None):
+    """Create the tables and bring totals and review prices in line with the price card.
+
+    Run this once before serving requests.
+    """
+    with closing(connect(path)) as db, _WRITER:
+        layout = db.execute("PRAGMA user_version").fetchone()[0]
+        if layout != LAYOUT and db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+            raise ValueError("this file does not hold a hub store of this version")
+        db.executescript(SCHEMA)
+        db.execute(f"PRAGMA user_version={LAYOUT}")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            moved = hub_calls.adopt_card(db, card or hub_prices.load())
+    if moved:
+        print("hub: price tiers moved, regrouped totals:", *sorted(moved), file=sys.stderr)
 
 
 @contextmanager
@@ -115,23 +140,19 @@ def _decode_batch(raw, digest, enrollment, machine, generation):
     return value
 
 
-def _position(db, machine, generation):
-    previous = db.execute(
-        "SELECT generation,delivered_through FROM hub_positions WHERE machine=?", (machine,)
+def _computer(db, machine, generation):
+    """Return this computer's number and how far this generation was delivered."""
+    row = db.execute(
+        "SELECT id,generation,delivered_through FROM computers WHERE machine=?", (machine,)
     ).fetchone()
-    if previous and previous[0] > generation:
+    if row is None:
+        return None, 0
+    if row[1] > generation:
         raise HubError(409, "resync_required")
-    return previous[1] if previous and previous[0] == generation else 0
+    return row[0], row[2] if row[1] == generation else 0
 
 
-def _revision(db, record_id):
-    return db.execute(
-        "SELECT generation,revision,content_hash FROM hub_revisions WHERE record_id=?",
-        (record_id,),
-    ).fetchone()
-
-
-def _stage_usage(db, items, machine, generation):
+def _stage_usage(db, items, machine, computer, generation):
     """Validate the entire batch before the disk guard and select revisions to write."""
     pending = {}
     for item in items:
@@ -146,118 +167,76 @@ def _stage_usage(db, items, machine, generation):
         event = hub_fields.validate_record(record, machine)
         record_id = record["record_id"]
         previous = pending.get(record_id)
-        before = previous[0] if previous else _revision(db, record_id)
-        current = (generation, record["record_revision"], record["body"]["content_hash"])
+        before = previous[0] if previous else hub_calls.previous_version(db, computer, event)
+        current = (
+            generation,
+            record["record_revision"],
+            bytes.fromhex(record["body"]["content_hash"]),
+        )
         if before and current[:2] <= before[:2]:
             if current[:2] == before[:2] and current[2] != before[2]:
                 raise HubError(409, "conflict")
             continue
         original = previous[2] if previous else before
         pending[record_id] = (current, event, original)
-    return pending
+    return list(pending.values())
 
 
-def _save_review_prices(db):
-    """Fix each review call's price once its own parent's models are known and priced."""
-    card = hub_prices.load()
-    if not hub_prices.compared_with_parents(hub_prices.REVIEWER, card):
-        return
-    fields = ",".join(session_usage.CALL_COLS)
-    for values in db.execute(
-        f"SELECT {fields} FROM llm WHERE model='codex-auto-review'"
-    ).fetchall():
-        call = dict(zip(session_usage.CALL_COLS, values))
-        models = [
-            model
-            for (model,) in db.execute(
-                "SELECT DISTINCT p.model FROM sessions s JOIN llm p ON p.machine=s.machine "
-                "AND p.tool=s.tool AND p.session=s.parent_session WHERE s.machine=? AND s.tool=? "
-                "AND s.session=? AND s.parent_session<>'' AND p.model<>'codex-auto-review' "
-                "ORDER BY p.model",
-                (call["machine"], call["tool"], call["session"]),
-            )
-        ]
-        db.executemany(
-            "INSERT OR IGNORE INTO hub_review_models VALUES(?)", ((model,) for model in models)
+def _apply_usage(db, machine, computer, generation, last, pending, card):
+    if computer is None:
+        computer = db.execute(
+            "INSERT INTO computers(machine,generation,delivered_through) VALUES(?,?,?)",
+            (machine, generation, last),
+        ).lastrowid
+    else:
+        db.execute(
+            "UPDATE computers SET generation=?,delivered_through=? WHERE id=?",
+            (generation, last, computer),
         )
-        price = hub_prices.review(call, models, card, complete=True)
-        if price is not None:
-            db.execute(
-                "INSERT OR IGNORE INTO hub_review_prices VALUES(?,?,?)",
-                (
-                    call["machine"],
-                    call["uid"],
-                    json.dumps(dict(low=str(price[0]), high=str(price[1]), models=models)),
-                ),
-            )
+    hub_calls.Writer(db, computer, card).apply(pending)
+    return computer
 
 
-def _apply_usage(db, machine, pending):
-    lines = []
-    for record_id, (current, event, before) in pending.items():
-        db.execute("INSERT OR REPLACE INTO hub_revisions VALUES(?,?,?,?)", (record_id, *current))
-        if before and before[2] == current[2]:
-            continue
-        if before:
-            # The ordinary local ledger merges streamed fragments and session metadata.
-            # An accepted hub revision is already a complete reduced observation.
-            table = "llm" if event["t"] == "llm" else "sessions"
-            db.execute(f"DELETE FROM {table} WHERE machine=? AND uid=?", (machine, event["uid"]))
-            db.execute("DELETE FROM observations WHERE event_id=?", (record_id,))
-            if event["t"] == "llm":
-                db.execute(
-                    "DELETE FROM hub_review_prices WHERE machine=? AND uid=?",
-                    (machine, event["uid"]),
-                )
-        lines.append(json.dumps(event))
-    if lines:
-        store.ingest(db, lines, machine=machine, transaction=False)
-        columns = call_projection.columns(db)
-        while call_projection.project_batch(db, columns, 256):
-            pass
-        _save_review_prices(db)
-
-
-def accept_batch(db, raw, digest, *, enrollment, machine, generation):
+def accept_batch(db, raw, digest, *, enrollment, machine, generation, card=None):
     """Apply one batch for a trusted sender identity and return its durable receipt."""
     value = _decode_batch(raw, digest, enrollment, machine, generation)
     batch_id, items = value["batch_id"], value["items"]
-    key = (machine, generation, batch_id)
+    sequences = [item["delivery_seq"] for item in items]
+    identity, stored_digest = uuid.UUID(batch_id).bytes, bytes.fromhex(digest)
+    # The digest covers everything below, so a repeated batch gets the same receipt.
+    receipt = dict(
+        protocol_version=value["protocol_version"],
+        batch_id=batch_id,
+        batch_sha256=digest,
+        enrollment_id=enrollment,
+        destination_generation=str(generation),
+        state="accepted",
+        accepted_delivery_seqs=sequences,
+        materialized_through=sequences[-1],
+        projected_through=sequences[-1],
+    )
     with _write(db):
-        through = _position(db, machine, generation)
+        computer, through = _computer(db, machine, generation)
         prior = db.execute(
-            "SELECT digest,receipt FROM hub_receipts WHERE machine=? AND generation=? AND batch_id=?",
-            key,
+            "SELECT digest FROM receipts WHERE computer=? AND generation=? AND batch_id=?",
+            (computer, generation, identity),
         ).fetchone()
         if prior:
-            if prior[0] != digest:
+            if prior[0] != stored_digest:
                 raise HubError(409, "conflict")
-            return json.loads(prior[1])
-        sequences = [item["delivery_seq"] for item in items]
+            return receipt
         if sequences != list(range(through + 1, through + 1 + len(items))):
             raise HubError(409, "resync_required")
-        pending = _stage_usage(db, items, machine, generation)
+        pending = _stage_usage(db, items, machine, computer, generation)
         _check_disk(db)
-        _apply_usage(db, machine, pending)
-        db.execute(
-            "INSERT OR REPLACE INTO hub_positions VALUES(?,?,?)",
-            (machine, generation, sequences[-1]),
-        )
-        receipt = dict(
-            protocol_version=value["protocol_version"],
-            batch_id=batch_id,
-            batch_sha256=digest,
-            enrollment_id=enrollment,
-            destination_generation=str(generation),
-            state="accepted",
-            accepted_delivery_seqs=sequences,
-            materialized_through=sequences[-1],
-            projected_through=sequences[-1],
+        computer = _apply_usage(
+            db, machine, computer, generation, sequences[-1], pending, card or hub_prices.load()
         )
         db.execute(
-            "INSERT INTO hub_receipts VALUES(?,?,?,?,?)", (*key, digest, json.dumps(receipt))
+            "INSERT INTO receipts VALUES(?,?,?,?,?,?)",
+            (computer, generation, identity, stored_digest, sequences[0], sequences[-1]),
         )
-        return receipt
+    return receipt
 
 
 def _work_sessions(sessions):

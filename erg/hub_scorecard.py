@@ -1,36 +1,33 @@
-"""Scorecard over a consistent snapshot of hub work and canonical calls."""
+"""Scorecard over a consistent snapshot of hub work, session totals and calls."""
 
 import json
-from collections import defaultdict, deque
+from collections import defaultdict
 from decimal import Decimal
 
-from . import hub_fields, hub_prices, report_sqlite, session_usage
+from . import hub_calls, hub_fields, hub_prices
 from .hub_fields import HubError
 
 TOKENS = hub_fields.MAIN_TOKENS
 
 
-def _linked_sessions(db, direct):
-    """Walk down from listed sessions, stopping at conflicting parent evidence."""
-    linked = dict(direct)
-    pending = deque(linked)
-    while pending:
-        key = pending.popleft()
-        tool, session = key
-        for (child,) in db.execute(
-            "SELECT DISTINCT session FROM sessions WHERE tool=? AND parent_session=?", key
-        ):
-            child_key = (tool, child)
-            if child_key in linked:
-                continue
-            parents = db.execute(
-                "SELECT DISTINCT parent_session FROM sessions WHERE tool=? AND session=? "
-                "AND parent_session<>'' LIMIT 2",
-                child_key,
-            ).fetchall()
-            if parents == [(session,)]:
-                linked[child_key] = linked[key]
-                pending.append(child_key)
+def _linked_sessions(db, direct, selected):
+    """Walk down from the sessions that selected jobs list, to the next listed session."""
+    linked = {}
+    for identity, jobs in direct.items():
+        if not any(job in selected for job in jobs):
+            continue
+        row = db.execute("SELECT id FROM sessions WHERE tool=? AND session=?", identity).fetchone()
+        pending = [row[0]] if row else []
+        while pending:
+            session = pending.pop()
+            linked[session] = jobs
+            pending.extend(
+                child
+                for child, *name in db.execute(
+                    "SELECT id,tool,session FROM sessions WHERE parent=?", (session,)
+                )
+                if tuple(name) not in direct and child not in linked
+            )
     return linked
 
 
@@ -91,86 +88,120 @@ def _finish_row(row, cost):
         )
 
 
-def _price(db, call, card):
-    if not hub_prices.compared_with_parents(call["model"], card):
-        return hub_prices.value(call, card)
-    saved = db.execute(
-        "SELECT valuation FROM hub_review_prices WHERE machine=? AND uid=?",
-        (call["machine"], call["uid"]),
-    ).fetchone()
-    if saved is not None:
-        price = json.loads(saved[0])
-        return Decimal(price["low"]), Decimal(price["high"])
-    models = [model for (model,) in db.execute("SELECT model FROM hub_review_models")]
-    return hub_prices.review(call, models, card, complete=False)
+class _Usage:
+    """Add up usage for the selected jobs."""
 
+    def __init__(self, db, names, direct, jobs, selected, rows):
+        self.db = db
+        self.names = names
+        self.direct = direct
+        self.jobs = jobs
+        self.selected = selected
+        self.rows = rows
+        self.costs = {key: hub_prices.Total() for key in rows}
+        self.sums = defaultdict(lambda: [0] * (1 + len(hub_calls.SUMS)))
+        self.with_usage = set()
+        self.ambiguous = 0
+        self.listed = {}
 
-def _attributed_copies(db, direct, linked, selected):
-    seen = set()
-    fields = ",".join(session_usage.CALL_COLS)
-    missing_tokens = " OR ".join(f"{field} IS NULL" for field in TOKENS)
-    eligible = f"({report_sqlite.eligible()} OR {missing_tokens})"
-    for key, jobs in sorted(linked.items()):
-        if not any(job in selected for job in jobs):
-            continue
-        for (uid,) in db.execute(
-            "SELECT DISTINCT uid FROM llm WHERE tool=? AND session=? AND " + eligible, key
-        ):
-            identity = (key[0], uid)
-            if identity in seen:
-                continue
-            seen.add(identity)
-            copies = (
-                dict(zip(session_usage.CALL_COLS, values))
-                for values in db.execute(
-                    f"SELECT {fields} FROM llm WHERE tool=? AND uid=? AND {eligible} "
-                    "ORDER BY out DESC,ts DESC,machine",
-                    identity,
-                )
-            )
-            by_session = {}
-            for copy in copies:
-                session = (copy["tool"], copy["session"])
-                if session in linked:
-                    by_session.setdefault(session, copy)
-            preferred = {session: copy for session, copy in by_session.items() if session in direct}
-            candidates = preferred or by_session
-            job_ids = set().union(*(linked[session] for session in candidates))
-            if len(candidates) > 1 and len(job_ids) > 1:
-                if any(job in selected for job in job_ids):
-                    yield None, ()
-                continue
+    def add(self, job, model, group, calls, sums):
+        self.with_usage.add(job)
+        totals = self.sums[self.selected[job], model, group]
+        for index, amount in enumerate((calls, *sums)):
+            totals[index] += amount
+
+    def finish(self):
+        for (key, model, group), (calls, *sums) in self.sums.items():
+            row = self.rows[key]
+            row["calls"] += calls
+            row["other_model_calls"] += calls * (model == "other")
+            row["unknown_token_calls"] += calls * (group == hub_calls.UNKNOWN)
+            for field, amount in zip(TOKENS, sums):
+                row[field] += amount
+            if not hub_prices.compared_with_parents(model, self.names.card):
+                price = hub_calls.group_price(model, group, sums, self.names.card)
+                self.costs[key].add(price, calls)
+        for job in self.selected.keys() - self.with_usage:
+            self.rows[self.selected[job]]["jobs_without_usage"] += 1
+        for key, row in self.rows.items():
+            _finish_row(row, self.costs[key])
+
+    def read(self, linked):
+        seen = set()
+        for session, jobs in linked.items():
+            alone = len(jobs) == 1
+            if alone:
+                for model, group, calls, *sums in self.db.execute(
+                    "SELECT model,price_group,calls,fresh_in,cache_read,cache_write,out,"
+                    "cache_write_5m,cache_write_1h FROM session_totals WHERE session=?",
+                    (session,),
+                ):
+                    self.add(jobs[0], self.names.models[model], group, calls, sums)
+            keys = self.db.execute(
+                "SELECT DISTINCT key FROM calls WHERE session=?" + " AND apart=1" * alone,
+                (session,),
+            ).fetchall()
+            for (key,) in keys:
+                if key in seen:
+                    continue
+                ranked = self.names.ranked(self.names.copies(key))
+                # A copy that does not count leaves the call to the sessions where one does.
+                if any(copy["session"] == session for copy in ranked):
+                    seen.add(key)
+                    self.read_call(ranked)
+
+    def claim(self, session):
+        """Return the nearest listed session's jobs, and whether this session is listed."""
+        if session not in self.listed:
+            jobs, seen, number = None, set(), session
+            while jobs is None and number is not None and number not in seen:
+                seen.add(number)
+                *name, number = self.db.execute(
+                    "SELECT tool,session,parent FROM sessions WHERE id=?", (number,)
+                ).fetchone()
+                jobs = self.direct.get(tuple(name))
+            self.listed[session] = jobs, len(seen) == 1
+        return self.listed[session]
+
+    def read_call(self, ranked):
+        """Choose the copy and the job of one call under work rule 6."""
+        by_session = {}
+        for copy in ranked:
+            if self.claim(copy["session"])[0] is not None:
+                by_session.setdefault(copy["session"], copy)
+        listed = {session: copy for session, copy in by_session.items() if self.claim(session)[1]}
+        candidates = listed or by_session
+        jobs = set().union(*(self.claim(session)[0] or () for session in candidates))
+        if not any(job in self.selected for job in jobs):
+            return
+        winner = None
+        if len(candidates) == 1 or len(jobs) == 1:
             session, copy = next(iter(candidates.items()))
-            if any(job in selected for job in linked[session]):
-                yield copy, linked[session]
-
-
-def _attribute(db, direct, linked, jobs, selected, rows, costs):
-    card = hub_prices.load()
-    with_usage = set()
-    ambiguous = 0
-    for call, candidates in _attributed_copies(db, direct, linked, selected):
-        winner = _owner(candidates, jobs, call["ts"]) if call else None
+            winner = _owner(self.claim(session)[0], self.jobs, copy["ts"])
         if winner is None:
-            ambiguous += 1
-        elif winner in selected and call is not None:
-            key = selected[winner]
-            with_usage.add(winner)
-            row = rows[key]
-            row["calls"] += 1
-            row["other_model_calls"] += call["model"] == "other"
-            if any(call[field] is None for field in TOKENS):
-                row["unknown_token_calls"] += 1
-            else:
-                for field in TOKENS:
-                    row[field] += call[field]
-            costs[key].add(_price(db, call, card))
-    for job_id in selected.keys() - with_usage:
-        rows[selected[job_id]]["jobs_without_usage"] += 1
-    return ambiguous
+            self.ambiguous += 1
+        elif winner in self.selected:
+            self.add_call(winner, copy)
+
+    def add_call(self, job, copy):
+        group, sums = self.names.group(copy)
+        self.add(job, copy["model"], group, 1, sums)
+        if hub_prices.compared_with_parents(copy["model"], self.names.card):
+            self.costs[self.selected[job]].add(self.review_price(copy))
+
+    def review_price(self, copy):
+        saved = self.db.execute(
+            "SELECT low,high FROM review_prices WHERE call=?", (copy["id"],)
+        ).fetchone()
+        if saved is not None:
+            return Decimal(saved[0]), Decimal(saved[1])
+        seen = [
+            self.names.models[model] for (model,) in self.db.execute("SELECT * FROM review_models")
+        ]
+        return hub_prices.review(copy, seen, self.names.card, complete=False)
 
 
-def _report(db, start, end):
+def _report(db, start, end, card):
     jobs = {key: json.loads(raw) for key, raw in db.execute("SELECT job_id,record FROM hub_jobs")}
     selected = {
         key: (job["agent"], job["model"])
@@ -178,7 +209,6 @@ def _report(db, start, end):
         if start <= job["started_at"] < end
     }
     rows = {key: _row(*key) for key in set(selected.values())}
-    costs = {key: hub_prices.Total() for key in rows}
     reviews = defaultdict(dict)
     for job_id, round_number, record in db.execute("SELECT job_id,round,record FROM hub_reviews"):
         if job_id in selected:
@@ -189,26 +219,26 @@ def _report(db, start, end):
             _record_job(rows[selected[job_id]], job, reviews[job_id])
         for link in job["sessions"]:
             direct[link["tool"], link["session"]].append(job_id)
-    linked = _linked_sessions(db, direct)
-    ambiguous = _attribute(db, direct, linked, jobs, selected, rows, costs)
-    for key, row in rows.items():
-        _finish_row(row, costs[key])
+    usage = _Usage(db, hub_calls.Names(db, card), direct, jobs, selected, rows)
+    usage.read(_linked_sessions(db, direct, selected))
+    usage.finish()
     return {
         "from": start,
         "to": end,
-        "ambiguous_calls": ambiguous,
+        "ambiguous_calls": usage.ambiguous,
         "rows": [rows[key] for key in sorted(rows)],
     }
 
 
-def scorecard(db, start, end):
+def scorecard(db, start, end, card=None):
     """Read all four inputs under one SQLite snapshot."""
     if not hub_fields.whole(start, -(2**63)) or not hub_fields.whole(end, -(2**63)) or start >= end:
         raise HubError(400, "bad_request")
+    card = card or hub_prices.load()
     if db.in_transaction:
-        return _report(db, start, end)
+        return _report(db, start, end, card)
     db.execute("BEGIN")
     try:
-        return _report(db, start, end)
+        return _report(db, start, end, card)
     finally:
         db.rollback()

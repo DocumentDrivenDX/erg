@@ -10,6 +10,8 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -29,7 +31,7 @@ from erg import (
 )
 
 
-class HubWireTest(unittest.TestCase):
+class HubServerCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory()
@@ -149,7 +151,7 @@ class HubWireTest(unittest.TestCase):
 
     def receipt_count(self):
         with closing(store.open_readonly(str(self.hub))) as db:
-            return db.execute("SELECT count(*) FROM hub_receipts").fetchone()[0]
+            return db.execute("SELECT count(*) FROM receipts").fetchone()[0]
 
     def connect(self):
         address = ("127.0.0.1", self.server.server_port)
@@ -184,6 +186,56 @@ class HubWireTest(unittest.TestCase):
         )
         return client.submit(raw, delivery_protocol.digest(raw), sent_at=TS, version="fixture")
 
+
+class HubAdmissionTest(HubServerCase):
+    def test_waiting_senders_leave_room_for_the_scorecard(self):
+        self.append(call())
+        self.work()
+        head = (
+            "POST /v1/batches HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+            f"Authorization: Bearer {self.send_token}\r\nContent-Length: 9\r\n"
+            f"X-Erg-Batch-SHA256: {'0' * 64}\r\nX-Erg-Sent-At: 1\r\nX-Erg-Version: 1\r\n\r\n"
+        ).encode()
+        with ExitStack() as sockets:
+            for _ in range(hub_http.WAITING_BATCHES):
+                sockets.enter_context(self.connect()).sendall(head)
+            limit = time.monotonic() + 5
+            while self.server.waiting_batches._value and time.monotonic() < limit:
+                time.sleep(0.01)
+            with self.assertRaises(delivery_client.DeliveryError) as raised:
+                self.send()
+            self.assertEqual((raised.exception.code, raised.exception.reason), (503, "unavailable"))
+            result = self.dispatcher.request(f"/v1/scorecard?from={TS}&to={TS + 1}")
+            self.assertEqual(result["rows"][0]["jobs"], 1)
+        limit = time.monotonic() + 5
+        while self.server.waiting_batches._value < hub_http.WAITING_BATCHES:
+            self.assertLess(time.monotonic(), limit, "a lost sender kept its place")
+            time.sleep(0.01)
+        self.send()
+        self.assertEqual(self.receipt_count(), 1)
+
+    def test_batch_that_waits_too_long_gets_unavailable_and_succeeds_later(self):
+        self.append(call())
+        self.server.request_timeout = 1.0
+        with self.server.batch_turn:
+            with self.assertRaises(delivery_client.DeliveryError) as raised:
+                self.send()
+        self.assertEqual((raised.exception.code, raised.exception.reason), (503, "unavailable"))
+        self.assertEqual(self.receipt_count(), 0)
+        self.send()
+        self.assertEqual(self.receipt_count(), 1)
+
+    def test_small_batches_do_not_checkpoint_the_ledger(self):
+        self.append(call())
+        self.send()
+        wal = Path(str(self.hub) + "-wal")
+        self.assertGreater(wal.stat().st_size, 0)
+        self.server.shutdown()
+        self.server.server_close()
+        self.assertFalse(wal.exists() and wal.stat().st_size)
+
+
+class HubWireTest(HubServerCase):
     def test_machine_in_record_must_match_token(self):
         items = []
         for sequence, machine in enumerate((self.machine, hub_fields.new_machine_id()), 1):
@@ -210,7 +262,7 @@ class HubWireTest(unittest.TestCase):
         self.assertEqual((raised.exception.code, raised.exception.reason), (403, "forbidden"))
         self.assertEqual(self.receipt_count(), 0)
         with closing(store.open_readonly(str(self.hub))) as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM observations").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM calls").fetchone()[0], 0)
 
     def test_chunked_request_refused(self):
         prefix = b"POST /v1/batches HTTP/1.1\r\nHost: 127.0.0.1\r\n"
@@ -452,16 +504,16 @@ class HubWireTest(unittest.TestCase):
                 self.assertIn(received, (b"", b"H"))
         self.assertIn(b" 200 ", self.raw_post(b"GET /healthz HTTP/1.0\r\n\r\n"))
 
-    def test_busy_slots_are_released_after_disconnect(self):
+    def test_further_connections_wait_for_a_free_place(self):
         with ExitStack() as sockets:
-            stalls = [sockets.enter_context(self.connect()) for _ in range(8)]
-            with self.assertRaises((OSError, ssl.SSLError)):
-                with self.connect():
-                    self.fail("TLS accepted a ninth connection")
-            stalls.pop().close()
-            self.assertTrue(self.server.slots.acquire(timeout=2), "disconnected slot not released")
-            self.server.slots.release()
-            self.assertIn(b" 200 ", self.raw_post(b"GET /healthz HTTP/1.0\r\n\r\n"))
+            stalls = [sockets.enter_context(self.connect()) for _ in range(hub_http.CONNECTIONS)]
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                reply = pool.submit(self.raw_post, b"GET /healthz HTTP/1.0\r\n\r\n")
+                with self.assertRaises(FutureTimeoutError):
+                    reply.result(timeout=0.3)
+                stalls.pop().close()
+                # The waiting connection was not refused. It is answered once a place is free.
+                self.assertIn(b" 200 ", reply.result(timeout=3))
 
     def test_deep_json_and_database_failure_have_safe_replies(self):
         # Nearby depths exercise both the JSON parser and the recursive finite-value check.
@@ -474,7 +526,7 @@ class HubWireTest(unittest.TestCase):
                     (raised.exception.code, raised.exception.reason), (400, "bad_request")
                 )
         for dependency, name, path, data in (
-            (hub_store, "connect", "/v1/work", b'{"records":[]}'),
+            (hub_store, "accept_work", "/v1/work", b'{"records":[]}'),
             (store, "open_readonly", f"/v1/scorecard?from={TS}&to={TS + 1}", None),
         ):
             with self.subTest(path=path), patch.object(
@@ -636,7 +688,7 @@ class HubWireTest(unittest.TestCase):
         ) as shutdown:
             self.assert_wrong_token_receipts(1, 700)
             with ExitStack() as slots:
-                for _ in range(8):
+                for _ in range(hub_http.CONNECTIONS):
                     self.assertTrue(self.server.slots.acquire(timeout=1))
                     slots.callback(self.server.slots.release)
         self.assertEqual(shutdown.call_count, 40)
