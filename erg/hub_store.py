@@ -89,6 +89,7 @@ def initialize(path, card=None):
         db.execute(f"PRAGMA user_version={LAYOUT}")
         with db:
             db.execute("BEGIN IMMEDIATE")
+            _fill_job_sessions(db)
             moved = hub_calls.adopt_card(db, card or hub_prices.load())
     if moved:
         print("hub: price tiers moved, regrouped totals:", *sorted(moved), file=sys.stderr)
@@ -368,6 +369,30 @@ def _replace_links(db, record):
     )
 
 
+def _fill_job_sessions(db):
+    """Jobs stored before the session index existed still need a link row."""
+    missing = db.execute(
+        "SELECT job_id,record FROM hub_jobs "
+        "WHERE job_id NOT IN (SELECT job_id FROM hub_job_sessions)"
+    )
+    rows = []
+    for job_id, raw in missing:
+        record = json.loads(raw)
+        sessions = record.get("sessions") if isinstance(record, dict) else None
+        if not isinstance(sessions, list):
+            continue
+        for link in sessions:
+            if not isinstance(link, dict):
+                continue
+            tool, session = link.get("tool"), link.get("session")
+            if isinstance(tool, str) and isinstance(session, str):
+                rows.append((job_id, tool, session))
+    db.executemany(
+        "INSERT OR IGNORE INTO hub_job_sessions(job_id,tool,session) VALUES(?,?,?)",
+        rows,
+    )
+
+
 def _job_settled(db, job_id):
     return db.execute("SELECT 1 FROM closed_jobs WHERE job_id=?", (job_id,)).fetchone() is not None
 
@@ -413,9 +438,13 @@ def _groups(db):
         record = json.loads(raw)
         add(("j", record["job_id"]))
         for link in record["sessions"]:
-            number = sessions.get((link["tool"], link["session"]))
+            name = (link["tool"], link["session"])
+            number = sessions.get(name)
             if number is not None:
                 union(("j", record["job_id"]), ("s", number))
+            else:
+                # The session may arrive later. Jobs that name it are already one group.
+                union(("j", record["job_id"]), ("n", name))
     for session, ancestor in db.execute("SELECT id,parent FROM sessions WHERE parent IS NOT NULL"):
         union(("s", session), ("s", ancestor))
     previous = None
@@ -580,6 +609,23 @@ def _other_job(db, job_ids, session_ids):
     return False
 
 
+def _named_with_other(db, job_ids):
+    """Another job names a session these jobs name, even when that session has no row."""
+    if not job_ids:
+        return False
+    known = set(job_ids)
+    statement = (
+        "SELECT o.job_id FROM hub_job_sessions mine JOIN hub_job_sessions o "
+        "ON o.tool=mine.tool AND o.session=mine.session WHERE mine.job_id IN ({marks})"
+    )
+    for chunk in _chunks(job_ids):
+        marks = ",".join("?" * len(chunk))
+        rows = db.execute(statement.format(marks=marks), chunk)
+        if any(job_id not in known for (job_id,) in rows):
+            return True
+    return False
+
+
 def _family_outside(db, sessions):
     for chunk in _chunks(sessions):
         marks = ",".join("?" * len(chunk))
@@ -613,6 +659,7 @@ def _grew(db, job_ids, session_ids):
     return (
         _job_reaches_outside(db, job_ids, sessions)
         or _other_job(db, job_ids, session_ids)
+        or _named_with_other(db, job_ids)
         or _family_outside(db, sessions)
         or _shared_outside(db, sessions)
     )
@@ -628,12 +675,32 @@ def _close_one(db, job_ids, session_ids, cutoff, card):
     return saved
 
 
+@contextmanager
+def _read_snapshot(db):
+    """Last committed rows on their own connection. An open write on db stays invisible."""
+    filename = next(
+        path for _seq, name, path in db.execute("PRAGMA database_list") if name == "main"
+    )
+    snap = sqlite3.connect(Path(filename).resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+    try:
+        snap.execute("PRAGMA query_only=ON")
+        snap.execute("BEGIN")
+        try:
+            yield snap
+        finally:
+            snap.rollback()
+    finally:
+        snap.close()
+
+
 def close_expired(db, now, card=None):
     """Delete calls kept for more than 90 days and keep the totals of their jobs.
 
     One ready group is one commit. A group stays while any job is open or any call
-    in it is newer than that. Prices use card, the one the running server loaded at
-    start, not whatever file is on disk now. Returns how many groups were settled.
+    in it is newer than that. The scan reads a snapshot, not this connection, so a
+    write that later rolls back cannot change which groups close. Prices use card,
+    the one the running server loaded at start, not whatever file is on disk now.
+    Returns how many groups were settled.
     """
     if not hub_fields.whole(now, -(2**63)):
         raise HubError(400, "bad_request")
@@ -642,7 +709,8 @@ def close_expired(db, now, card=None):
     cutoff = now - RETENTION_SECONDS
     closed = 0
     while True:
-        pending = [group for group in _groups(db) if _ready(db, group[0], group[1], cutoff)]
+        with _read_snapshot(db) as snap:
+            pending = [group for group in _groups(snap) if _ready(snap, group[0], group[1], cutoff)]
         if not pending:
             return closed
         progressed = 0

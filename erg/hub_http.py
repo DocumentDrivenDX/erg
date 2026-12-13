@@ -284,7 +284,10 @@ class Server(ThreadingHTTPServer):
         self.writer = hub_store.connect(database)
 
     def close_expired(self, now):
-        """Settle old groups at the price card this process loaded at start."""
+        """Settle old groups at the price card this process loaded at start.
+
+        The group scan reads its own snapshot. This writer stays behind the write lock.
+        """
         return hub_store.close_expired(self.writer, now, self.card)
 
     def server_close(self):

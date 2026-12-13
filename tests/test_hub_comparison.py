@@ -426,7 +426,7 @@ class Sequence:
                     session for session in SESSIONS[event["tool"]] if session != event["session"]
                 )
                 self.send_new(computer, [dict(event, ts=event["ts"] + 1, session=moved)])
-                self.send_new(computer, [dict(event, out=(event.get("out") or 0) + 1)], revision=1)
+                self.send_new(computer, [dict(event, out=changed_out(event))], revision=1)
                 self.closed_event = event
                 return
 
@@ -471,8 +471,21 @@ class Sequence:
                 self.test.assertEqual(row["calls"], 0)
 
 
+def changed_out(event):
+    """A different legal token count. The wire stops at 2^63-1."""
+    out = event.get("out") or 0
+    return out - 1 if out == 2**63 - 1 else out + 1
+
+
 class HubComparisonTest(unittest.TestCase):
     maxDiff = None
+
+    def test_disturbing_a_closed_call_stays_under_the_wire_limit(self):
+        limit = 2**63 - 1
+        self.assertEqual(changed_out(dict(out=limit)), limit - 1)
+        self.assertTrue(hub_fields.whole(changed_out(dict(out=limit)), 0))
+        self.assertEqual(changed_out(dict(out=0)), 1)
+        self.assertEqual(changed_out({}), 1)
 
     def test_random_histories_give_identical_results(self):
         seen = Counter()

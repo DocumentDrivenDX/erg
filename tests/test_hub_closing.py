@@ -551,7 +551,7 @@ class HubClosingTest(unittest.TestCase):
         )
 
     def test_closing_does_not_reread_every_job(self):
-        """Ready groups are settled without reading the whole job table once per group."""
+        """The writer is not asked for every job or call. The scan reads a snapshot."""
         events, jobs = [], []
         for number in range(3):
             session = f"00000000-0000-4000-8000-{number:012d}"
@@ -562,7 +562,7 @@ class HubClosingTest(unittest.TestCase):
         scans = []
 
         def trace(sql):
-            if sql and "FROM hub_jobs" in sql and "WHERE" not in sql:
+            if sql and (("FROM hub_jobs" in sql and "WHERE" not in sql) or "ORDER BY key" in sql):
                 scans.append(sql)
 
         self.db.set_trace_callback(trace)
@@ -571,8 +571,7 @@ class HubClosingTest(unittest.TestCase):
         finally:
             self.db.set_trace_callback(None)
         self.assertEqual(count(self.db), 0)
-        self.assertGreaterEqual(len(scans), 1)
-        self.assertLessEqual(len(scans), 2)
+        self.assertEqual(scans, [])
 
     def test_a_changed_group_is_left_for_the_next_pass(self):
         """A link that appeared after the group was chosen keeps that snapshot from closing."""
@@ -633,3 +632,86 @@ class HubClosingTest(unittest.TestCase):
                 accept(self.db, batch([call("x:more")], first=2, revision=2))
             self.assertEqual(caught.exception.status, 503)
         self.assertEqual(count(self.db), 0)
+
+    def test_open_job_holds_a_session_before_it_exists(self):
+        """Jobs that name the same missing session are one group, and a late open job holds it."""
+        finished = job(finished_at=TS + 100)
+        opened = job("open", outcome="open", finished_at=None, started_at=TS + 50)
+        now = TS + 100 + hub_store.RETENTION_SECONDS + 1
+        with self.subTest(when="both known"):
+            setup_hub(self)
+            hub_store.accept_work(self.db, [finished, opened])
+            groups = hub_store._groups(self.db)
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(len(groups[0][0]), 2)
+            self.assertEqual(hub_store.close_expired(self.db, now), 0)
+            self.assertEqual(count(self.db, "closed_jobs"), 0)
+            accept(
+                self.db,
+                batch(
+                    [
+                        dict(call("x:for-j1", out=11), ts=TS + 10),
+                        dict(call("x:for-j2", out=22), ts=TS + 200),
+                    ]
+                ),
+            )
+            row = hub_scorecard.scorecard(self.db, TS, TS + 300)["rows"][0]
+            self.assertEqual(row["calls"], 2)
+            self.assertEqual(row["out"], 33)
+            self.assertEqual(row["jobs_without_usage"], 0)
+            self.assertEqual(hub_store.close_expired(self.db, now), 0)
+            self.assertEqual(count(self.db), 2)
+            self.assertEqual(hub_store.status(self.db)["late_calls"], 0)
+        with self.subTest(when="open job arrives before close"):
+            setup_hub(self)
+            hub_store.accept_work(self.db, [finished])
+            groups = hub_store._groups(self.db)
+            hub_store.accept_work(self.db, [opened])
+            saved = hub_store._close_one(
+                self.db, groups[0][0], groups[0][1], TS + 101, hub_prices.load()
+            )
+            self.assertFalse(saved)
+            self.assertEqual(count(self.db, "closed_jobs"), 0)
+
+    def test_initialize_restores_job_session_links(self):
+        """A layout 1 file that predates the session index gets those links on startup."""
+        opened = job("open-pre", outcome="open", finished_at=None)
+        self.db.execute(
+            "INSERT INTO hub_jobs(job_id,revision,record) VALUES(?,1,?)",
+            (opened["job_id"], json.dumps(opened)),
+        )
+        self.db.execute(
+            "INSERT INTO hub_jobs(job_id,revision,record) VALUES(?,1,?)",
+            ("sha256:" + "ab" * 32, "{}"),
+        )
+        self.db.execute("DROP TABLE hub_job_sessions")
+        self.db.commit()
+        hub_store.initialize(self.path)
+        self.assertEqual(hub_store.LAYOUT, 1)
+        self.assertEqual(self.db.execute("PRAGMA user_version").fetchone()[0], 1)
+        links = self.db.execute("SELECT job_id,tool,session FROM hub_job_sessions").fetchall()
+        self.assertEqual(links, [(opened["job_id"], "codex", SESSION)])
+        accept(self.db, batch([call("x:lost", out=42)]))
+        sid = self.db.execute("SELECT id FROM sessions WHERE session=?", (SESSION,)).fetchone()[0]
+        saved = hub_store._close_one(
+            self.db, (), (sid,), NOW - hub_store.RETENTION_SECONDS, hub_prices.load()
+        )
+        self.assertFalse(saved)
+        self.assertEqual(count(self.db), 1)
+
+    def test_group_scan_does_not_see_an_uncommitted_job(self):
+        """A job inserted in a write that rolls back is invisible to the group scan."""
+        ghost = job("ghost")
+        with self.assertRaises(hub_fields.HubError):
+            with hub_store._write(self.db):
+                self.db.execute(
+                    "INSERT INTO hub_jobs(job_id,revision,record) VALUES(?,?,?)",
+                    (ghost["job_id"], 1, json.dumps(ghost)),
+                )
+                with hub_store._read_snapshot(self.db) as snap:
+                    seen = {row[0] for row in snap.execute("SELECT job_id FROM hub_jobs")}
+                self.assertNotIn(ghost["job_id"], seen)
+                raise hub_fields.HubError(503, "unavailable")
+        self.assertIsNone(
+            self.db.execute("SELECT 1 FROM hub_jobs WHERE job_id=?", (ghost["job_id"],)).fetchone()
+        )
