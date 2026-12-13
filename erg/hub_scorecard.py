@@ -108,6 +108,7 @@ class _Usage:
         self.ambiguous = 0
         self.ambiguous_sets = defaultdict(int)
         self.listed = {}
+        self.late = [0, 0, 0, 0, 0]
 
     def add(self, job, model, group, calls, sums):
         self.with_usage.add(job)
@@ -144,6 +145,14 @@ class _Usage:
                     (session,),
                 ):
                     self.add(jobs[0], self.names.models[model], group, calls, sums)
+            elif alone and self.per_job and jobs[0] in self.settled:
+                # Already saved. A later call in this session is dropped, so count it now.
+                for calls, fresh_in, cache_read, cache_write, out in self.db.execute(
+                    "SELECT calls,fresh_in,cache_read,cache_write,out FROM session_totals "
+                    "WHERE session=?",
+                    (session,),
+                ):
+                    self.add_late(calls, fresh_in, cache_read, cache_write, out)
             keys = self.db.execute(
                 "SELECT DISTINCT key FROM calls WHERE session=?" + " AND apart=1" * alone,
                 (session,),
@@ -179,6 +188,10 @@ class _Usage:
         listed = {session: copy for session, copy in by_session.items() if self.claim(session)[1]}
         candidates = listed or by_session
         jobs = set().union(*(self.claim(session)[0] or () for session in candidates))
+        if not jobs:
+            if self.per_job and ranked:
+                self.add_late_call(ranked[0])
+            return
         if not any(job in self.selected for job in jobs):
             return
         winner = None
@@ -192,6 +205,19 @@ class _Usage:
                 self.ambiguous += 1
         elif winner not in self.settled and winner in self.selected:
             self.add_call(winner, copy)
+        elif self.per_job and winner in self.settled:
+            self.add_late_call(copy)
+
+    def add_late(self, calls, fresh_in, cache_read, cache_write, out):
+        self.late[0] += calls
+        self.late[1] += fresh_in
+        self.late[2] += cache_read
+        self.late[3] += cache_write
+        self.late[4] += out
+
+    def add_late_call(self, copy):
+        amounts = [copy[field] if type(copy[field]) is int else 0 for field in TOKENS]
+        self.add_late(1, *amounts)
 
     def add_call(self, job, copy):
         group, sums = self.names.group(copy)
@@ -339,8 +365,11 @@ def job_usage(db, saving, sessions, card):
         per_job=True,
     )
     linked = _linked_sessions(db, direct, selected)
-    usage.read({number: claimants for number, claimants in linked.items() if number in chosen})
-    return usage._figures(saving)
+    visible = {number: claimants for number, claimants in linked.items() if number in chosen}
+    for number in chosen:
+        visible.setdefault(number, [])
+    usage.read(visible)
+    return (*usage._figures(saving), tuple(usage.late))
 
 
 def _report(db, start, end, card):

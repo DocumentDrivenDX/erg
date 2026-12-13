@@ -169,6 +169,7 @@ def _stage_usage(db, items, machine, computer, generation):
         event = hub_fields.validate_record(record, machine)
         # Before the version check: a missing row would otherwise be stored as new.
         if hub_calls.closed_call(db, event):
+            _add_late(db, 1, *(_token(event, field) for field in hub_fields.MAIN_TOKENS))
             continue
         record_id = record["record_id"]
         previous = pending.get(record_id)
@@ -483,11 +484,42 @@ def _apply_sessions(db, statement, session_ids):
         db.execute(statement.format(marks=marks), chunk)
 
 
+def _token(event, field):
+    value = event.get(field)
+    return value if type(value) is int else 0
+
+
+def _add_late(db, calls, fresh_in, cache_read, cache_write, out):
+    """Add calls dropped at this moment. Token sums are text so they can pass 2^63."""
+    if not calls:
+        return
+    row = db.execute(
+        "SELECT calls,fresh_in,cache_read,cache_write,out FROM late_calls WHERE id=1"
+    ).fetchone()
+    if row is None:
+        db.execute(
+            "INSERT INTO late_calls VALUES(1,?,?,?,?,?)",
+            (calls, str(fresh_in), str(cache_read), str(cache_write), str(out)),
+        )
+        return
+    db.execute(
+        "UPDATE late_calls SET calls=?,fresh_in=?,cache_read=?,cache_write=?,out=? WHERE id=1",
+        (
+            row[0] + calls,
+            str(int(row[1]) + fresh_in),
+            str(int(row[2]) + cache_read),
+            str(int(row[3]) + cache_write),
+            str(int(row[4]) + out),
+        ),
+    )
+
+
 def _settle(db, job_ids, session_ids, card):
     """Save unsettled figures, then delete the calls they came from, in this transaction."""
     _check_disk(db)
     saving = tuple(sorted(_unsettled(db, job_ids)))
-    figures, ambiguous = hub_scorecard.job_usage(db, saving, session_ids, card)
+    figures, ambiguous, late = hub_scorecard.job_usage(db, saving, session_ids, card)
+    _add_late(db, *late)
     db.executemany("INSERT INTO closed_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", figures)
     db.executemany(
         "INSERT INTO closed_ambiguous(jobs,calls) VALUES(?,?) "
@@ -543,3 +575,14 @@ def close_expired(db, now, card=None):
         closed += progressed
         if not progressed:
             return closed
+
+
+def status(db):
+    """Calls and tokens dropped because they arrived after a job was settled."""
+    row = db.execute(
+        "SELECT calls,fresh_in,cache_read,cache_write,out FROM late_calls WHERE id=1"
+    ).fetchone()
+    names = ("late_calls", "late_fresh_in", "late_cache_read", "late_cache_write", "late_out")
+    if row is None:
+        return dict.fromkeys(names, 0)
+    return dict(zip(names, (row[0], *(int(value) for value in row[1:]))))

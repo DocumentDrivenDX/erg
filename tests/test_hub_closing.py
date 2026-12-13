@@ -1,5 +1,6 @@
 """Closing deletes calls older than 90 days and keeps their scorecard totals."""
 
+import io
 import json
 import os
 import select
@@ -7,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import unittest
+from contextlib import redirect_stdout
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
@@ -14,7 +16,7 @@ from unittest.mock import patch
 import hub_reference
 from test_hub_store import SESSION, TS, accept, batch, call, job, review, setup_hub, wire_machine
 
-from erg import delivery_protocol, hub_calls, hub_fields, hub_prices, hub_scorecard, hub_store
+from erg import cli, delivery_protocol, hub_calls, hub_fields, hub_prices, hub_scorecard, hub_store
 
 OTHER = "00000000-0000-4000-8000-000000000002"
 ALONE = "00000000-0000-4000-8000-000000000003"
@@ -480,3 +482,70 @@ class HubClosingTest(unittest.TestCase):
         after = hub_scorecard.scorecard(self.db, TS, TS + 1, server_card)
         self.assertEqual(after, before)
         self.assertNotEqual(after["rows"][0]["cost_low_usd"], float(Decimal(50).scaleb(-6)))
+
+    def test_dropped_late_calls_are_counted_in_status(self):
+        """Count each dropped call and its tokens when it is dropped, and show that in status.
+
+        An unclaimed session, a later call inside a settled job's window, a call outside
+        that window, a session that arrives only after its job closed, and a newer copy of
+        a closed key are all dropped. The scorecard does not gain them.
+        """
+        saved = call("x:saved", 10)
+        accept(
+            self.db,
+            batch([dict(call("x:other", 4), session=OTHER), saved]),
+        )
+        hub_store.accept_work(
+            self.db,
+            [job(), job("early", sessions=[dict(tool="codex", session=ALONE)])],
+        )
+        before = hub_scorecard.scorecard(self.db, TS, TS + 1)
+        self.assertEqual(before["rows"][0]["jobs_without_usage"], 1)
+        self.assertEqual(hub_store.status(self.db)["late_calls"], 0)
+        hub_store.close_expired(self.db, NOW)
+        self.assertEqual(count(self.db), 0)
+        self.assertEqual(count(self.db, "closed_jobs"), 2)
+        self.assertEqual(hub_store.status(self.db), self.late(1, 4))
+        self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), before)
+        accept(
+            self.db,
+            batch(
+                [
+                    dict(call("x:inside", 7), ts=TS + 5),
+                    dict(call("x:outside", 1), ts=TS - 1),
+                    dict(call("x:alone", 3), session=ALONE),
+                ],
+                first=3,
+                revision=3,
+            ),
+        )
+        self.assertEqual(count(self.db), 3)
+        self.assertEqual(hub_store.status(self.db), self.late(1, 4))
+        hub_store.close_expired(self.db, NOW)
+        self.assertEqual(count(self.db), 0)
+        self.assertEqual(hub_store.status(self.db), self.late(4, 15))
+        self.assertEqual(
+            sorted(int(value) for (value,) in self.db.execute("SELECT out FROM closed_jobs")),
+            [0, 10],
+        )
+        self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), before)
+        resent = batch([dict(call("x:saved", 9), ts=TS + 2)], first=6, revision=6)
+        accept(self.db, resent)
+        self.assertEqual(count(self.db), 0)
+        self.assertEqual(hub_store.status(self.db), self.late(5, 24))
+        accept(self.db, resent)
+        self.assertEqual(hub_store.status(self.db), self.late(5, 24))
+        self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), before)
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            cli.main(["hub", "status", "--database", str(self.path)])
+        self.assertEqual(json.loads(buffer.getvalue()), hub_store.status(self.db))
+
+    def late(self, calls, out):
+        return dict(
+            late_calls=calls,
+            late_fresh_in=calls * 2,
+            late_cache_read=0,
+            late_cache_write=0,
+            late_out=out,
+        )

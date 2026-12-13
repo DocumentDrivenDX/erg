@@ -224,7 +224,22 @@ def _hub_cli(argv):
     actions = parser.add_subparsers(dest="action", required=True)
     sender = actions.add_parser("send")
     sender.add_argument("--config", required=True)
+    report = actions.add_parser("status")
+    report.add_argument("--database", required=True)
     args = parser.parse_args(argv)
+    if args.action == "status":
+        from . import hub_store
+
+        db = None
+        try:
+            db = hub_store.connect(args.database)
+            print(json.dumps(hub_store.status(db)))
+        except sqlite3.Error:
+            parser.error("hub database is invalid")
+        finally:
+            if db is not None:
+                db.close()
+        return
     try:
         result = hub_send.send(args.config)
     except delivery_client.DeliveryError as error:

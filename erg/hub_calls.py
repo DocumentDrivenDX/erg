@@ -63,6 +63,14 @@ CREATE TABLE IF NOT EXISTS closed_ambiguous(
  jobs TEXT PRIMARY KEY,
  calls INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS late_calls(
+ id INTEGER PRIMARY KEY CHECK (id=1),
+ calls INTEGER NOT NULL,
+ fresh_in TEXT NOT NULL,
+ cache_read TEXT NOT NULL,
+ cache_write TEXT NOT NULL,
+ out TEXT NOT NULL
+);
 """
 KINDS = ("main", "subagent", "review", "compaction")
 USAGE_KINDS = ("observed", "unknown", "summary_only")
