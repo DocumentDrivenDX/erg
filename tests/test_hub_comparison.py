@@ -35,7 +35,7 @@ CASES = """
 repeat resync older conflict gap correction moved_session copy shared_call changed_parent
 two_parents shared_session two_sessions null missing uncounted no_price no_cache_price
 split_write huge review_call review_saved review_without_parent review_provisional ambiguous
-tier_moved price_changed model_priced compaction
+tier_moved price_changed model_priced compaction closed
 """.split()
 
 
@@ -357,6 +357,89 @@ class Sequence:
         self.seen["review_provisional"] += waiting[0]
         self.seen["review_without_parent"] += waiting[1] or 0
 
+    def settle(self):
+        """Close far in the future, then show that closed calls cannot change the totals."""
+        windows = ((TS, TS + 60), (TS, TS + 25), (TS + 25, TS + 60))
+        before = [hub_scorecard.scorecard(self.new, *window) for window in windows]
+        now = TS + 1000 + hub_store.RETENTION_SECONDS
+        closed = hub_store.close_expired(self.new, now)
+        self.seen["closed"] += closed > 0
+        for window, snapshot in zip(windows, before):
+            old = hub_reference.scorecard(self.old, *window)
+            new = hub_scorecard.scorecard(self.new, *window)
+            self.test.assertEqual(new, old)
+            self.test.assertEqual(json.dumps(new), json.dumps(old))
+            self.test.assertEqual(new, snapshot)
+        if not closed:
+            return
+        kept = self.new.execute("SELECT count(*) FROM calls").fetchone()[0]
+        if self.sent:
+            raw, computer, generation = self.sent[-1]
+            accept(self.new, raw, machine=computer, generation=generation)
+        self.disturb_closed()
+        self.test.assertEqual(self.new.execute("SELECT count(*) FROM calls").fetchone()[0], kept)
+        for window, snapshot in zip(windows, before):
+            self.test.assertEqual(hub_scorecard.scorecard(self.new, *window), snapshot)
+        self.link_settled_session(before, windows)
+
+    def disturb_closed(self):
+        closed = {row[0] for row in self.new.execute("SELECT key FROM closed_calls")}
+        for copies in self.calls.values():
+            for computer, event in copies.items():
+                prefix = "x" if event["tool"] == "codex" else "c"
+                head, _, tail = event["uid"].partition(":")
+                body = tail if head == prefix else event["uid"]
+                uid = prefix + ":" + hub_fields.opaque_id(body)
+                if hub_calls.call_key(event["tool"], uid) not in closed:
+                    continue
+                moved = next(
+                    session for session in SESSIONS[event["tool"]] if session != event["session"]
+                )
+                self.send_new(computer, [dict(event, ts=event["ts"] + 1, session=moved)])
+                self.send_new(computer, [dict(event, out=(event.get("out") or 0) + 1)], revision=1)
+                self.closed_event = event
+                return
+
+    def send_new(self, computer, events, revision=None):
+        generation = self.generation[computer]
+        first = self.delivered[computer] + 1
+        if revision is None:
+            revision = self.revision[computer] + 1
+        raw = batch(events, machine=computer, generation=generation, first=first, revision=revision)
+        accept(self.new, raw, machine=computer, generation=generation)
+        self.delivered[computer] += len(events)
+        self.revision[computer] = max(self.revision[computer], revision + len(events) - 1)
+
+    def link_settled_session(self, before, windows):
+        event = getattr(self, "closed_event", None)
+        if event is None or event["tool"] not in SESSIONS:
+            return
+        hub_store.accept_work(
+            self.new,
+            [
+                job(
+                    "later",
+                    agent=event["tool"],
+                    model="gpt-5.5-pro",
+                    sessions=[dict(tool=event["tool"], session=event["session"])],
+                )
+            ],
+        )
+        for window, snapshot in zip(windows, before):
+            after = hub_scorecard.scorecard(self.new, *window)
+            self.test.assertEqual(after["ambiguous_calls"], snapshot["ambiguous_calls"])
+            later = {(row["agent"], row["model"]): row for row in after["rows"]}
+            for row in snapshot["rows"]:
+                self.test.assertEqual(later[row["agent"], row["model"]], row)
+            extra = [
+                row
+                for row in after["rows"]
+                if (row["agent"], row["model"])
+                not in {(item["agent"], item["model"]) for item in snapshot["rows"]}
+            ]
+            for row in extra:
+                self.test.assertEqual(row["calls"], 0)
+
 
 class HubComparisonTest(unittest.TestCase):
     maxDiff = None
@@ -492,6 +575,7 @@ class HubComparisonTest(unittest.TestCase):
         with self.settings(directory), closing(Sequence(self, number, directory)) as sequence:
             for _ in range(STEPS):
                 sequence.step()
+            sequence.settle()
             return sequence.seen
 
     @contextmanager

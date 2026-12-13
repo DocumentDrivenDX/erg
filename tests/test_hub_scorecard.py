@@ -89,6 +89,14 @@ class HubScorecardTest(unittest.TestCase):
         hub_store.accept_work(self.db, fixture["work"][::-1])
         self.assert_periods(fixture)
 
+    def test_totals_survive_deletion(self):
+        """Check 5: at 101 days both scorecards stand and every stored call is gone."""
+        fixture, _ = self.setUp_fixture()
+        hub_store.accept_work(self.db, fixture["work"])
+        hub_store.close_expired(self.db, 1804809600)
+        self.assert_periods(fixture)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM calls").fetchone()[0], 0)
+
     def test_fixture_empty_period(self):
         fixture, _ = self.setUp_fixture()
         hub_store.accept_work(self.db, fixture["work"])

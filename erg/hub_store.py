@@ -11,7 +11,7 @@ import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from . import delivery_protocol, hub_calls, hub_fields, hub_prices
+from . import delivery_protocol, hub_calls, hub_fields, hub_prices, hub_scorecard
 from .hub_fields import HubError
 
 _WRITER = threading.Lock()
@@ -19,6 +19,8 @@ MIN_FREE_BYTES = 5_000_000_000
 CACHE_KIB = 64 * 1024
 CHECKPOINT_PAGES = 16384  # 64 MB
 LAYOUT = 1
+RETENTION_SECONDS = 90 * 86400
+_TERMINAL = ("finished", "failed", "cancelled")
 SCHEMA = (
     hub_calls.SCHEMA
     + """
@@ -165,6 +167,9 @@ def _stage_usage(db, items, machine, computer, generation):
         if not isinstance(record, dict):
             raise HubError(400, "bad_request")
         event = hub_fields.validate_record(record, machine)
+        # Before the version check: a missing row would otherwise be stored as new.
+        if hub_calls.closed_call(db, event):
+            continue
         record_id = record["record_id"]
         previous = pending.get(record_id)
         before = previous[0] if previous else hub_calls.previous_version(db, computer, event)
@@ -316,6 +321,8 @@ def _stage_work(db, record, pending):
             return "older"
         if record == old:
             return "unchanged"
+        if record["type"] == "job" and _job_settled(db, job_id):
+            raise HubError(409, "conflict")
         if old["revision"] == revision or (
             record["type"] == "job"
             and any(record[field] != old[field] for field in ("agent", "model", "started_at"))
@@ -342,3 +349,194 @@ def accept_work(db, records):
             for key, (insert, record) in pending.items():
                 db.execute(insert, (*key, record["revision"], json.dumps(record)))
     return counts
+
+
+def _job_settled(db, job_id):
+    return db.execute("SELECT 1 FROM closed_jobs WHERE job_id=?", (job_id,)).fetchone() is not None
+
+
+def _chunks(values, size=500):
+    items = tuple(values)
+    return (items[index : index + size] for index in range(0, len(items), size))
+
+
+def _in_clause(db, statement, values):
+    for chunk in _chunks(values):
+        marks = ",".join("?" * len(chunk))
+        yield from db.execute(statement.format(marks=marks), chunk)
+
+
+def _groups(db):
+    """Jobs and sessions joined by links, parents or shared call keys."""
+    parent = {}
+
+    def add(node):
+        parent.setdefault(node, node)
+
+    def find(node):
+        root = node
+        while parent[root] != root:
+            root = parent[root]
+        while parent[node] != root:
+            parent[node], node = root, parent[node]
+        return root
+
+    def union(left, right):
+        add(left)
+        add(right)
+        left, right = find(left), find(right)
+        if left != right:
+            parent[right] = left
+
+    sessions = {
+        (tool, session): number
+        for number, tool, session in db.execute("SELECT id,tool,session FROM sessions")
+    }
+    for (raw,) in db.execute("SELECT record FROM hub_jobs"):
+        record = json.loads(raw)
+        add(("j", record["job_id"]))
+        for link in record["sessions"]:
+            number = sessions.get((link["tool"], link["session"]))
+            if number is not None:
+                union(("j", record["job_id"]), ("s", number))
+    for session, ancestor in db.execute("SELECT id,parent FROM sessions WHERE parent IS NOT NULL"):
+        union(("s", session), ("s", ancestor))
+    previous = None
+    for key, session in db.execute("SELECT key,session FROM calls ORDER BY key"):
+        if previous is not None and previous[0] == key:
+            union(("s", session), ("s", previous[1]))
+        else:
+            add(("s", session))
+        previous = key, session
+    grouped = {}
+    for node in list(parent):
+        grouped.setdefault(find(node), []).append(node)
+    groups = []
+    for nodes in grouped.values():
+        jobs = tuple(sorted(node[1] for node in nodes if node[0] == "j"))
+        linked = tuple(sorted({node[1] for node in nodes if node[0] == "s"}))
+        groups.append((jobs, linked))
+    return groups
+
+
+def _open(job, cutoff):
+    return (
+        job["outcome"] not in _TERMINAL
+        or job["finished_at"] is None
+        or job["finished_at"] >= cutoff
+    )
+
+
+def _holds(db, job_ids, cutoff):
+    records = [
+        json.loads(raw)
+        for (raw,) in _in_clause(
+            db, "SELECT record FROM hub_jobs WHERE job_id IN ({marks})", job_ids
+        )
+    ]
+    if len(records) != len(job_ids):
+        return True
+    return any(_open(job, cutoff) for job in records)
+
+
+def _has_call(db, session_ids, clause, params):
+    statement = "SELECT 1 FROM calls WHERE session IN ({marks})" + clause
+    for chunk in _chunks(session_ids):
+        marks = ",".join("?" * len(chunk))
+        if db.execute(statement.format(marks=marks), (*chunk, *params)).fetchone():
+            return True
+    return False
+
+
+def _unsettled(db, job_ids):
+    if not job_ids:
+        return []
+    settled = {
+        row[0]
+        for row in _in_clause(
+            db, "SELECT job_id FROM closed_jobs WHERE job_id IN ({marks})", job_ids
+        )
+    }
+    return [job_id for job_id in job_ids if job_id not in settled]
+
+
+def _ready(db, job_ids, session_ids, cutoff):
+    if job_ids and _holds(db, job_ids, cutoff):
+        return False
+    if session_ids and _has_call(db, session_ids, " AND ts>=? LIMIT 1", (cutoff,)):
+        return False
+    has_calls = bool(session_ids) and _has_call(db, session_ids, " LIMIT 1", ())
+    return bool(_unsettled(db, job_ids) or has_calls)
+
+
+def _containing(groups, job_ids, session_ids):
+    jobs, sessions = set(job_ids), set(session_ids)
+    for group_jobs, group_sessions in groups:
+        if jobs.intersection(group_jobs) or sessions.intersection(group_sessions):
+            return group_jobs, group_sessions
+    return None
+
+
+def _apply_sessions(db, statement, session_ids):
+    for chunk in _chunks(session_ids):
+        marks = ",".join("?" * len(chunk))
+        db.execute(statement.format(marks=marks), chunk)
+
+
+def _settle(db, job_ids, session_ids):
+    """Save unsettled figures, then delete the calls they came from, in this transaction."""
+    _check_disk(db)
+    saving = tuple(sorted(_unsettled(db, job_ids)))
+    figures, ambiguous = hub_scorecard.job_usage(db, saving, session_ids, hub_prices.load())
+    db.executemany("INSERT INTO closed_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", figures)
+    db.executemany(
+        "INSERT INTO closed_ambiguous(jobs,calls) VALUES(?,?) "
+        "ON CONFLICT(jobs) DO UPDATE SET calls=calls+excluded.calls",
+        ambiguous,
+    )
+    # Review prices share the call's row number, which SQLite may reuse after deletion.
+    _apply_sessions(
+        db,
+        "INSERT OR IGNORE INTO closed_calls(key) "
+        "SELECT DISTINCT key FROM calls WHERE session IN ({marks})",
+        session_ids,
+    )
+    _apply_sessions(
+        db,
+        "DELETE FROM review_prices WHERE call IN (SELECT id FROM calls WHERE session IN ({marks}))",
+        session_ids,
+    )
+    _apply_sessions(db, "DELETE FROM calls WHERE session IN ({marks})", session_ids)
+    _apply_sessions(db, "DELETE FROM session_totals WHERE session IN ({marks})", session_ids)
+
+
+def _close_one(db, job_ids, session_ids, cutoff):
+    saved = False
+    with _write(db):
+        current = _containing(_groups(db), job_ids, session_ids)
+        if current and _ready(db, current[0], current[1], cutoff):
+            _settle(db, current[0], current[1])
+            saved = True
+    return saved
+
+
+def close_expired(db, now):
+    """Delete calls kept for more than 90 days and keep the totals of their jobs.
+
+    One ready group is one commit. A group stays while any job is open or any call
+    in it is newer than that. Returns how many groups were settled.
+    """
+    if not hub_fields.whole(now, -(2**63)):
+        raise HubError(400, "bad_request")
+    cutoff = now - RETENTION_SECONDS
+    closed = 0
+    while True:
+        pending = [group for group in _groups(db) if _ready(db, group[0], group[1], cutoff)]
+        if not pending:
+            return closed
+        progressed = 0
+        for job_ids, session_ids in pending:
+            progressed += _close_one(db, job_ids, session_ids, cutoff)
+        closed += progressed
+        if not progressed:
+            return closed

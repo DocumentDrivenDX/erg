@@ -91,22 +91,28 @@ def _finish_row(row, cost):
 class _Usage:
     """Add up usage for the selected jobs."""
 
-    def __init__(self, db, names, direct, jobs, selected, rows):
+    def __init__(self, db, names, direct, jobs, selected, rows, settled=(), per_job=False):
         self.db = db
         self.names = names
         self.direct = direct
         self.jobs = jobs
         self.selected = selected
         self.rows = rows
-        self.costs = {key: hub_prices.Total() for key in rows}
+        self.settled = set(settled)
+        self.per_job = per_job
+        self.costs = (
+            defaultdict(hub_prices.Total) if per_job else {key: hub_prices.Total() for key in rows}
+        )
         self.sums = defaultdict(lambda: [0] * (1 + len(hub_calls.SUMS)))
         self.with_usage = set()
         self.ambiguous = 0
+        self.ambiguous_sets = defaultdict(int)
         self.listed = {}
 
     def add(self, job, model, group, calls, sums):
         self.with_usage.add(job)
-        totals = self.sums[self.selected[job], model, group]
+        key = (job, model, group) if self.per_job else (self.selected[job], model, group)
+        totals = self.sums[key]
         for index, amount in enumerate((calls, *sums)):
             totals[index] += amount
 
@@ -130,7 +136,8 @@ class _Usage:
         seen = set()
         for session, jobs in linked.items():
             alone = len(jobs) == 1
-            if alone:
+            # A settled job keeps the figures saved when it closed.
+            if alone and jobs[0] not in self.settled:
                 for model, group, calls, *sums in self.db.execute(
                     "SELECT model,price_group,calls,fresh_in,cache_read,cache_write,out,"
                     "cache_write_5m,cache_write_1h FROM session_totals WHERE session=?",
@@ -179,15 +186,73 @@ class _Usage:
             session, copy = next(iter(candidates.items()))
             winner = _owner(self.claim(session)[0], self.jobs, copy["ts"])
         if winner is None:
-            self.ambiguous += 1
-        elif winner in self.selected:
+            if self.per_job:
+                self.ambiguous_sets[frozenset(jobs)] += 1
+            else:
+                self.ambiguous += 1
+        elif winner not in self.settled and winner in self.selected:
             self.add_call(winner, copy)
 
     def add_call(self, job, copy):
         group, sums = self.names.group(copy)
         self.add(job, copy["model"], group, 1, sums)
         if hub_prices.compared_with_parents(copy["model"], self.names.card):
-            self.costs[self.selected[job]].add(self.review_price(copy))
+            bucket = job if self.per_job else self.selected[job]
+            self.costs[bucket].add(self.review_price(copy))
+
+    def _figures(self, saving):
+        """Exact unrounded figures for the jobs closing is allowed to save."""
+        costs = {job: hub_prices.Total() for job in saving}
+        blank = dict(
+            calls=0, unknown_token_calls=0, other_model_calls=0, **dict.fromkeys(TOKENS, 0)
+        )
+        usage = {job: dict(blank) for job in saving}
+        for (job, model, group), (calls, *sums) in self.sums.items():
+            if job not in usage:
+                continue
+            slot = usage[job]
+            slot["calls"] += calls
+            slot["other_model_calls"] += calls * (model == "other")
+            slot["unknown_token_calls"] += calls * (group == hub_calls.UNKNOWN)
+            for field, amount in zip(TOKENS, sums):
+                slot[field] += amount
+            if not hub_prices.compared_with_parents(model, self.names.card):
+                price = hub_calls.group_price(model, group, sums, self.names.card)
+                costs[job].add(price, calls)
+        rows = []
+        for job in saving:
+            extra = self.costs.get(job)
+            if extra is not None and extra.priced:
+                costs[job].add((extra.low, extra.high), extra.priced)
+            if extra is not None and extra.unpriced:
+                costs[job].add(None, extra.unpriced)
+            cost, slot = costs[job], usage[job]
+            low = high = None
+            if cost.priced:
+                low, high = format(cost.low, "f"), format(cost.high, "f")
+            rows.append(
+                (
+                    job,
+                    slot["calls"],
+                    slot["fresh_in"],
+                    slot["cache_read"],
+                    slot["cache_write"],
+                    slot["out"],
+                    slot["unknown_token_calls"],
+                    slot["other_model_calls"],
+                    cost.priced,
+                    cost.unpriced,
+                    low,
+                    high,
+                )
+            )
+        ambiguous = [
+            (json.dumps(sorted(names), separators=(",", ":")), count)
+            for names, count in sorted(
+                self.ambiguous_sets.items(), key=lambda item: sorted(item[0])
+            )
+        ]
+        return rows, ambiguous
 
     def review_price(self, copy):
         saved = self.db.execute(
@@ -204,6 +269,77 @@ class _Usage:
 def _decode(records):
     """Decode many small records in one call, which is faster than one by one."""
     return json.loads("[" + ",".join(records) + "]")
+
+
+def _apply_saved(usage, row):
+    job_id, calls, fresh_in, cache_read, cache_write, out = row[:6]
+    unknown, other, priced, unpriced, low, high = row[6:]
+    if calls:
+        usage.with_usage.add(job_id)
+    record = usage.rows[usage.selected[job_id]]
+    record["calls"] += calls
+    record["unknown_token_calls"] += unknown
+    record["other_model_calls"] += other
+    for field, amount in zip(TOKENS, (fresh_in, cache_read, cache_write, out)):
+        record[field] += amount
+    cost = usage.costs[usage.selected[job_id]]
+    if low is not None:
+        cost.add((Decimal(low), Decimal(high)), priced)
+    if unpriced:
+        cost.add(None, unpriced)
+
+
+def _add_saved(db, usage):
+    chosen = tuple(usage.selected)
+    for start in range(0, len(chosen), 500):
+        chunk = chosen[start : start + 500]
+        marks = ",".join("?" * len(chunk))
+        rows = db.execute(
+            "SELECT job_id,calls,fresh_in,cache_read,cache_write,out,unknown_token_calls,"
+            "other_model_calls,priced,unpriced,low,high FROM closed_jobs "
+            f"WHERE job_id IN ({marks})",
+            chunk,
+        )
+        for row in rows:
+            _apply_saved(usage, row)
+
+
+def _add_ambiguous(db, usage):
+    if not usage.selected:
+        return
+    for jobs, calls in db.execute("SELECT jobs,calls FROM closed_ambiguous"):
+        if any(job in usage.selected for job in json.loads(jobs)):
+            usage.ambiguous += calls
+
+
+def job_usage(db, saving, sessions, card):
+    """Figures for unsettled jobs from the calls still stored.
+
+    Settled jobs stay competitors. A session claimed by several jobs is read from
+    its calls: the session totals mix those jobs, so they cannot be split.
+    """
+    chosen = set(sessions)
+    records = _decode(raw for (raw,) in db.execute("SELECT record FROM hub_jobs"))
+    jobs = {job["job_id"]: job for job in records}
+    selected = {job_id: (job["agent"], job["model"]) for job_id, job in jobs.items()}
+    direct = defaultdict(list)
+    for job_id, job in jobs.items():
+        for link in job["sessions"]:
+            direct[link["tool"], link["session"]].append(job_id)
+    settled = {job_id for (job_id,) in db.execute("SELECT job_id FROM closed_jobs")}
+    usage = _Usage(
+        db,
+        hub_calls.Names(db, card),
+        direct,
+        jobs,
+        selected,
+        {},
+        settled=settled,
+        per_job=True,
+    )
+    linked = _linked_sessions(db, direct, selected)
+    usage.read({number: claimants for number, claimants in linked.items() if number in chosen})
+    return usage._figures(saving)
 
 
 def _report(db, start, end, card):
@@ -226,8 +362,11 @@ def _report(db, start, end, card):
             _record_job(rows[selected[job_id]], job, reviews[job_id])
         for link in job["sessions"]:
             direct[link["tool"], link["session"]].append(job_id)
-    usage = _Usage(db, hub_calls.Names(db, card), direct, jobs, selected, rows)
+    settled = {job_id for (job_id,) in db.execute("SELECT job_id FROM closed_jobs")}
+    usage = _Usage(db, hub_calls.Names(db, card), direct, jobs, selected, rows, settled=settled)
+    _add_saved(db, usage)
     usage.read(_linked_sessions(db, direct, selected))
+    _add_ambiguous(db, usage)
     usage.finish()
     return {
         "from": start,

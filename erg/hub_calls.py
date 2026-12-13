@@ -44,6 +44,25 @@ CREATE TABLE IF NOT EXISTS review_prices(
  call INTEGER PRIMARY KEY, low TEXT NOT NULL, high TEXT NOT NULL, models TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS review_models(model INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS closed_calls(key BLOB PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS closed_jobs(
+ job_id TEXT PRIMARY KEY,
+ calls INTEGER NOT NULL,
+ fresh_in INTEGER NOT NULL,
+ cache_read INTEGER NOT NULL,
+ cache_write INTEGER NOT NULL,
+ out INTEGER NOT NULL,
+ unknown_token_calls INTEGER NOT NULL,
+ other_model_calls INTEGER NOT NULL,
+ priced INTEGER NOT NULL,
+ unpriced INTEGER NOT NULL,
+ low TEXT,
+ high TEXT
+);
+CREATE TABLE IF NOT EXISTS closed_ambiguous(
+ jobs TEXT PRIMARY KEY,
+ calls INTEGER NOT NULL
+);
 """
 KINDS = ("main", "subagent", "review", "compaction")
 USAGE_KINDS = ("observed", "unknown", "summary_only")
@@ -150,6 +169,19 @@ def group_price(model, group, sums, card):
     if group == UNKNOWN:
         return None
     return hub_prices.amounts(model, group // 4, dict(zip(SUMS, sums)), card)
+
+
+def closed_call(db, event):
+    """A deleted call is acknowledged from any computer, date, session or version."""
+    if event["t"] != "llm":
+        return False
+    return (
+        db.execute(
+            "SELECT 1 FROM closed_calls WHERE key=?",
+            (call_key(event["tool"], event["uid"]),),
+        ).fetchone()
+        is not None
+    )
 
 
 def previous_version(db, computer, event):

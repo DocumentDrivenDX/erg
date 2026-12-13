@@ -1,0 +1,286 @@
+"""Closing deletes calls older than 90 days and keeps their scorecard totals."""
+
+import json
+import os
+import unittest
+from decimal import Decimal
+from unittest.mock import patch
+
+import hub_reference
+from test_hub_store import SESSION, TS, accept, batch, call, job, review, setup_hub, wire_machine
+
+from erg import delivery_protocol, hub_calls, hub_fields, hub_scorecard, hub_store
+
+OTHER = "00000000-0000-4000-8000-000000000002"
+ALONE = "00000000-0000-4000-8000-000000000003"
+NOW = TS + 10 + hub_store.RETENTION_SECONDS + 1
+
+
+def count(db, table="calls"):
+    return db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+
+
+def codex_key(uid):
+    return hub_calls.call_key("codex", "x:" + hub_fields.opaque_id(uid.partition(":")[2]))
+
+
+class HubClosingTest(unittest.TestCase):
+    def setUp(self):
+        setup_hub(self)
+
+    def card(self, name, payload):
+        path = self.path.with_name(name)
+        path.write_text(json.dumps(payload))
+        override = patch.dict(os.environ, ERG_PRICE_LEDGER=str(path))
+        override.start()
+        self.addCleanup(override.stop)
+        hub_store.initialize(self.path)
+        return path
+
+    def test_deleted_calls_do_not_return(self):
+        raw = batch([call()])
+        accept(self.db, raw)
+        hub_store.accept_work(self.db, [job()])
+        before = hub_scorecard.scorecard(self.db, TS, TS + 1)
+        self.assertGreater(hub_store.close_expired(self.db, NOW), 0)
+        self.assertEqual(count(self.db), 0)
+        self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), before)
+        self.assertEqual(hub_store.close_expired(self.db, NOW), 0)
+        accept(self.db, raw)
+        moved = dict(call(), ts=TS + 1, session=OTHER)
+        accept(self.db, batch([moved], first=2, revision=2))
+        # Same generation and revision as the stored copy, with a different hash.
+        accept(self.db, batch([dict(call(), out=99)], first=3, revision=1))
+        self.assertEqual(count(self.db), 0)
+        self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), before)
+        fresh = dict(call(uid="x:resp_2"), ts=TS + 1)
+        accept(self.db, batch([dict(call(), ts=TS + 2), fresh], first=4, revision=4))
+        accept(self.db, batch([dict(call(), out=4)], machine="B"), machine="B")
+        self.assertEqual(count(self.db), 1)
+        self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), before)
+
+    def test_open_job_keeps_its_calls(self):
+        for link in ("shared call", "parent"):
+            with self.subTest(link=link):
+                setup_hub(self)
+                if link == "shared call":
+                    self.shared_call_holds()
+                else:
+                    self.parent_holds()
+
+    def shared_call_holds(self):
+        accept(self.db, batch([call()]))
+        accept(self.db, batch([dict(call(), session=OTHER)], machine="B"), machine="B")
+        accept(self.db, batch([dict(call("x:resp_2"), session=ALONE)], first=2, revision=2))
+        hub_store.accept_work(
+            self.db,
+            [
+                job(),
+                job(
+                    "open",
+                    outcome="open",
+                    finished_at=None,
+                    sessions=[dict(tool="codex", session=OTHER)],
+                ),
+                job("alone", sessions=[dict(tool="codex", session=ALONE)]),
+            ],
+        )
+        hub_store.close_expired(self.db, NOW)
+        self.assertEqual(count(self.db), 2)
+        closed = "SELECT 1 FROM closed_calls WHERE key=?"
+        self.assertIsNone(self.db.execute(closed, (codex_key("x:resp_1"),)).fetchone())
+        self.assertIsNotNone(self.db.execute(closed, (codex_key("x:resp_2"),)).fetchone())
+
+    def parent_holds(self):
+        child = dict(
+            t="session",
+            uid=f"codex:{OTHER}",
+            ts=TS,
+            tool="codex",
+            session=OTHER,
+            parent_session=SESSION,
+        )
+        accept(self.db, batch([call(), child]))
+        accept(self.db, batch([dict(call("x:resp_2"), session=ALONE)], first=3, revision=3))
+        hub_store.accept_work(
+            self.db,
+            [
+                job(),
+                job(
+                    "open",
+                    outcome="open",
+                    finished_at=None,
+                    sessions=[dict(tool="codex", session=OTHER)],
+                ),
+                job("alone", sessions=[dict(tool="codex", session=ALONE)]),
+            ],
+        )
+        hub_store.close_expired(self.db, NOW)
+        self.assertEqual(count(self.db), 1)
+        remaining = self.db.execute(
+            "SELECT s.session FROM calls c JOIN sessions s ON s.id=c.session"
+        ).fetchone()
+        self.assertEqual(remaining[0], SESSION)
+
+    def test_settled_job_rejects_a_later_revision(self):
+        stored = job(revision=2)
+        accept(self.db, batch([call()]))
+        hub_store.accept_work(self.db, [stored, review()])
+        hub_store.close_expired(self.db, NOW)
+        before = hub_scorecard.scorecard(self.db, TS, TS + 1)
+        self.assertEqual(hub_store.accept_work(self.db, [stored])["unchanged"], 1)
+        self.assertEqual(hub_store.accept_work(self.db, [job()])["older"], 1)
+        with self.assertRaisesRegex(hub_fields.HubError, "conflict"):
+            hub_store.accept_work(self.db, [job(revision=3, outcome="failed")])
+        self.assertEqual(self.db.execute("SELECT revision FROM hub_jobs").fetchone()[0], 2)
+        self.assertEqual(hub_store.accept_work(self.db, [review(2, verdict="pass")])["stored"], 1)
+        after = hub_scorecard.scorecard(self.db, TS, TS + 1)
+        self.assertEqual(after["rows"][0]["calls"], before["rows"][0]["calls"])
+        self.assertEqual(after["rows"][0]["passed_first"], 1)
+        self.assertEqual(before["rows"][0]["passed_first"], 0)
+
+    def test_review_names_and_rowid_are_kept_apart(self):
+        self.card(
+            "review.json",
+            dict(
+                reviewer_valuation="observed_parent_model_range.v1",
+                entries=[
+                    dict(
+                        model="gpt-5.5",
+                        as_of="2026-01-01",
+                        source="fixture",
+                        input=1,
+                        cache_read=0,
+                        output=1,
+                    )
+                ],
+            ),
+        )
+        child = dict(
+            t="session",
+            uid=f"codex:{OTHER}",
+            ts=TS,
+            tool="codex",
+            session=OTHER,
+            parent_session=SESSION,
+        )
+        review_call = dict(
+            call(), model="codex-auto-review", session=OTHER, fresh_in=1_000_000, out=0
+        )
+        parent = dict(call(uid="x:parent"), model="gpt-5.5")
+        accept(self.db, batch([child, review_call]))
+        accept(self.db, batch([parent], first=3, revision=3))
+        hub_store.accept_work(self.db, [job(sessions=[dict(tool="codex", session=OTHER)])])
+        old_id, old_price = self.db.execute("SELECT call,low FROM review_prices").fetchone()
+        self.assertEqual(old_id, 1)
+        names = "SELECT name FROM review_models JOIN models ON id=model ORDER BY name"
+        self.assertEqual(self.db.execute(names).fetchall(), [("gpt-5.5",)])
+        hub_store.close_expired(self.db, NOW)
+        self.assertEqual(count(self.db), 0)
+        self.assertEqual(count(self.db, "review_prices"), 0)
+        self.assertEqual(self.db.execute(names).fetchall(), [("gpt-5.5",)])
+        again = dict(review_call, uid="x:resp_9", fresh_in=2_000_000)
+        accept(self.db, batch([again], first=4, revision=4))
+        accept(self.db, batch([dict(parent, uid="x:parent-2")], first=5, revision=5))
+        new_id, new_price = self.db.execute(
+            "SELECT c.id,p.low FROM calls c JOIN review_prices p ON p.call=c.id WHERE c.session="
+            "(SELECT id FROM sessions WHERE session=?)",
+            (OTHER,),
+        ).fetchone()
+        self.assertEqual(new_id, old_id)
+        self.assertNotEqual(new_price, old_price)
+
+    def test_new_job_gets_only_calls_that_fall_to_it(self):
+        owned = job(model="gpt-5.5", finished_at=TS + 100)
+        first = dict(call(out=10), model="gpt-5.5", ts=TS + 10, fresh_in=0)
+        accept(self.db, batch([first]))
+        hub_store.accept_work(self.db, [owned])
+        hub_store.close_expired(self.db, TS + 100 + hub_store.RETENTION_SECONDS + 1)
+        late = dict(call("x:resp_2", out=3), model="gpt-5.5", ts=TS + 20, fresh_in=0)
+        accept(self.db, batch([late], first=2, revision=2))
+        held = hub_scorecard.scorecard(self.db, TS, TS + 300)
+        self.assertEqual(held["ambiguous_calls"], 0)
+        self.assertEqual((held["rows"][0]["calls"], held["rows"][0]["out"]), (1, 10))
+        hub_store.accept_work(
+            self.db,
+            [
+                job(
+                    "b",
+                    model="gpt-5.5-pro",
+                    started_at=TS + 50,
+                    finished_at=TS + 200,
+                )
+            ],
+        )
+        overlap = dict(call("x:resp_3", out=4), model="gpt-5.5", ts=TS + 60, fresh_in=0)
+        added = dict(call("x:resp_4", out=7), model="gpt-5.5", ts=TS + 150, fresh_in=0)
+        accept(self.db, batch([overlap, added], first=3, revision=3))
+        result = hub_scorecard.scorecard(self.db, TS, TS + 300)
+        rows = {row["model"]: row for row in result["rows"]}
+        self.assertEqual(result["ambiguous_calls"], 1)
+        self.assertEqual((rows["gpt-5.5"]["calls"], rows["gpt-5.5"]["out"]), (1, 10))
+        self.assertEqual((rows["gpt-5.5-pro"]["calls"], rows["gpt-5.5-pro"]["out"]), (1, 7))
+
+    def test_ninety_days_is_the_minimum(self):
+        retention = hub_store.RETENTION_SECONDS
+        self.assertEqual(retention, 90 * 86400)
+        cases = (
+            ("exactly the retention", TS, TS - 2, TS - 1, TS + retention, 1),
+            ("one second past it", TS, TS - 2, TS - 1, TS + retention + 1, 0),
+            ("finished on the boundary", TS, TS, TS + retention, TS + 2 * retention, 1),
+        )
+        for name, call_ts, started, finished, now, kept in cases:
+            with self.subTest(name=name):
+                setup_hub(self)
+                accept(self.db, batch([dict(call(), ts=call_ts)]))
+                hub_store.accept_work(self.db, [job(started_at=started, finished_at=finished)])
+                before = hub_scorecard.scorecard(self.db, started, started + 1)
+                closed = hub_store.close_expired(self.db, now)
+                self.assertEqual(count(self.db), kept)
+                self.assertEqual(closed, 0 if kept else 1)
+                self.assertEqual(hub_scorecard.scorecard(self.db, started, started + 1), before)
+
+    def test_closed_price_stays_when_the_card_changes(self):
+        def prices(output):
+            return dict(
+                entries=[
+                    dict(
+                        model="gpt-5.5",
+                        as_of="2026-01-01",
+                        source="fixture",
+                        input=0.1,
+                        cache_read=0.25,
+                        cache_write_5m=0.35,
+                        cache_write_1h=1.5,
+                        output=output,
+                        tiers=[],
+                    )
+                ]
+            )
+
+        path = self.card("prices.json", prices(2.5))
+        event = dict(call(), model="gpt-5.5", fresh_in=0, cache_read=0, cache_write=0, out=10)
+        owned = job(model="gpt-5.5")
+        raw = batch([event])
+        old = hub_reference.connect(self.path.with_name("old.db"))
+        self.addCleanup(old.close)
+        digest = delivery_protocol.digest(raw)
+        machine = wire_machine("A")
+        hub_reference.accept_batch(
+            old, raw, digest, enrollment=machine, machine=machine, generation=1
+        )
+        hub_reference.accept_work(old, [owned])
+        accept(self.db, raw)
+        hub_store.accept_work(self.db, [owned])
+        hand = float(Decimal(25).scaleb(-6))
+        before = hub_scorecard.scorecard(self.db, TS, TS + 1)
+        self.assertEqual(before, hub_reference.scorecard(old, TS, TS + 1))
+        self.assertEqual(before["rows"][0]["cost_low_usd"], hand)
+        hub_store.close_expired(self.db, NOW)
+        closed = hub_scorecard.scorecard(self.db, TS, TS + 1)
+        self.assertEqual(closed, hub_reference.scorecard(old, TS, TS + 1))
+        path.write_text(json.dumps(prices(5)))
+        hub_store.initialize(self.path)
+        after = hub_scorecard.scorecard(self.db, TS, TS + 1)
+        self.assertEqual(after, closed)
+        self.assertNotEqual(after["rows"][0]["cost_low_usd"], float(Decimal(50).scaleb(-6)))
