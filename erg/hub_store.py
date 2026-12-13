@@ -40,6 +40,11 @@ CREATE TABLE IF NOT EXISTS hub_reviews(
  job_id TEXT NOT NULL, round INTEGER NOT NULL, revision INTEGER NOT NULL,
  record TEXT NOT NULL, PRIMARY KEY(job_id,round)
 );
+CREATE TABLE IF NOT EXISTS hub_job_sessions(
+ job_id TEXT NOT NULL, tool TEXT NOT NULL, session TEXT NOT NULL,
+ PRIMARY KEY(job_id, tool, session)
+);
+CREATE INDEX IF NOT EXISTS hub_job_sessions_by_session ON hub_job_sessions(tool, session);
 """
 )
 JOB_AGENTS = tuple(hub_fields.SESSION_SHAPES)
@@ -349,7 +354,18 @@ def accept_work(db, records):
             _check_disk(db)
             for key, (insert, record) in pending.items():
                 db.execute(insert, (*key, record["revision"], json.dumps(record)))
+                if record["type"] == "job":
+                    _replace_links(db, record)
     return counts
+
+
+def _replace_links(db, record):
+    """Keep the session index in the same transaction as the job record."""
+    db.execute("DELETE FROM hub_job_sessions WHERE job_id=?", (record["job_id"],))
+    db.executemany(
+        "INSERT INTO hub_job_sessions(job_id,tool,session) VALUES(?,?,?)",
+        [(record["job_id"], link["tool"], link["session"]) for link in record["sessions"]],
+    )
 
 
 def _job_settled(db, job_id):
@@ -470,14 +486,6 @@ def _ready(db, job_ids, session_ids, cutoff):
     return bool(_unsettled(db, job_ids) or has_calls)
 
 
-def _containing(groups, job_ids, session_ids):
-    jobs, sessions = set(job_ids), set(session_ids)
-    for group_jobs, group_sessions in groups:
-        if jobs.intersection(group_jobs) or sessions.intersection(group_sessions):
-            return group_jobs, group_sessions
-    return None
-
-
 def _apply_sessions(db, statement, session_ids):
     for chunk in _chunks(session_ids):
         marks = ",".join("?" * len(chunk))
@@ -518,7 +526,7 @@ def _settle(db, job_ids, session_ids, card):
     """Save unsettled figures, then delete the calls they came from, in this transaction."""
     _check_disk(db)
     saving = tuple(sorted(_unsettled(db, job_ids)))
-    figures, ambiguous, late = hub_scorecard.job_usage(db, saving, session_ids, card)
+    figures, ambiguous, late = hub_scorecard.job_usage(db, saving, session_ids, card, job_ids)
     _add_late(db, *late)
     db.executemany("INSERT INTO closed_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", figures)
     db.executemany(
@@ -542,12 +550,77 @@ def _settle(db, job_ids, session_ids, card):
     _apply_sessions(db, "DELETE FROM session_totals WHERE session IN ({marks})", session_ids)
 
 
+def _job_reaches_outside(db, job_ids, sessions):
+    for (raw,) in _in_clause(db, "SELECT record FROM hub_jobs WHERE job_id IN ({marks})", job_ids):
+        for link in json.loads(raw)["sessions"]:
+            row = db.execute(
+                "SELECT id FROM sessions WHERE tool=? AND session=?",
+                (link["tool"], link["session"]),
+            ).fetchone()
+            if row is not None and row[0] not in sessions:
+                return True
+    return False
+
+
+def _other_job(db, job_ids, session_ids):
+    """A job stored after the group was chosen links one of its sessions."""
+    known = set(job_ids)
+    for chunk in _chunks(session_ids):
+        marks = ",".join("?" * len(chunk))
+        rows = db.execute(
+            "SELECT j.job_id FROM sessions s JOIN hub_job_sessions j "
+            "ON j.tool=s.tool AND j.session=s.session WHERE s.id IN ({marks})".format(marks=marks),
+            chunk,
+        )
+        if any(job_id not in known for (job_id,) in rows):
+            return True
+    return False
+
+
+def _family_outside(db, sessions):
+    for chunk in _chunks(sessions):
+        marks = ",".join("?" * len(chunk))
+        parents = db.execute(
+            f"SELECT parent FROM sessions WHERE id IN ({marks}) AND parent IS NOT NULL", chunk
+        )
+        if any(parent not in sessions for (parent,) in parents):
+            return True
+        children = db.execute(f"SELECT id FROM sessions WHERE parent IN ({marks})", chunk)
+        if any(child not in sessions for (child,) in children):
+            return True
+    return False
+
+
+def _shared_outside(db, sessions):
+    for chunk in _chunks(sessions):
+        marks = ",".join("?" * len(chunk))
+        rows = db.execute(
+            "SELECT o.session FROM calls c JOIN calls o ON o.key=c.key "
+            f"WHERE c.session IN ({marks}) AND o.session!=c.session",
+            chunk,
+        )
+        if any(session not in sessions for (session,) in rows):
+            return True
+    return False
+
+
+def _grew(db, job_ids, session_ids):
+    """True when a link, parent or shared call now reaches outside this group."""
+    sessions = set(session_ids)
+    return (
+        _job_reaches_outside(db, job_ids, sessions)
+        or _other_job(db, job_ids, session_ids)
+        or _family_outside(db, sessions)
+        or _shared_outside(db, sessions)
+    )
+
+
 def _close_one(db, job_ids, session_ids, cutoff, card):
+    """Settle this group, unless something linked since it was chosen now holds it."""
     saved = False
     with _write(db):
-        current = _containing(_groups(db), job_ids, session_ids)
-        if current and _ready(db, current[0], current[1], cutoff):
-            _settle(db, current[0], current[1], card)
+        if _ready(db, job_ids, session_ids, cutoff) and not _grew(db, job_ids, session_ids):
+            _settle(db, job_ids, session_ids, card)
             saved = True
     return saved
 

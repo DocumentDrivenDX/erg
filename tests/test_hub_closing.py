@@ -549,3 +549,72 @@ class HubClosingTest(unittest.TestCase):
             late_cache_write=0,
             late_out=out,
         )
+
+    def test_closing_does_not_reread_every_job(self):
+        """Ready groups are settled without reading the whole job table once per group."""
+        events, jobs = [], []
+        for number in range(3):
+            session = f"00000000-0000-4000-8000-{number:012d}"
+            events.append(dict(call(f"x:n{number}"), session=session))
+            jobs.append(job(f"j{number}", sessions=[dict(tool="codex", session=session)]))
+        accept(self.db, batch(events))
+        hub_store.accept_work(self.db, jobs)
+        scans = []
+
+        def trace(sql):
+            if sql and "FROM hub_jobs" in sql and "WHERE" not in sql:
+                scans.append(sql)
+
+        self.db.set_trace_callback(trace)
+        try:
+            self.assertEqual(hub_store.close_expired(self.db, NOW), 3)
+        finally:
+            self.db.set_trace_callback(None)
+        self.assertEqual(count(self.db), 0)
+        self.assertGreaterEqual(len(scans), 1)
+        self.assertLessEqual(len(scans), 2)
+
+    def test_a_changed_group_is_left_for_the_next_pass(self):
+        """A link that appeared after the group was chosen keeps that snapshot from closing."""
+        cutoff = NOW - hub_store.RETENTION_SECONDS
+
+        def refuse(job_ids, names):
+            numbers = tuple(
+                self.db.execute("SELECT id FROM sessions WHERE session=?", (name,)).fetchone()[0]
+                for name in names
+            )
+            self.assertFalse(
+                hub_store._close_one(self.db, job_ids, numbers, cutoff, hub_prices.load())
+            )
+
+        with self.subTest(link="open job"):
+            setup_hub(self)
+            accept(self.db, batch([call()]))
+            hub_store.accept_work(self.db, [job()])
+            hub_store.accept_work(self.db, [job("open", outcome="open", finished_at=None)])
+            refuse((hub_fields.opaque_id("j1"),), (SESSION,))
+            self.assertEqual(count(self.db), 1)
+            self.assertEqual(count(self.db, "closed_jobs"), 0)
+        with self.subTest(link="shared call"):
+            setup_hub(self)
+            accept(self.db, batch([call()]))
+            accept(self.db, batch([dict(call(), session=OTHER)], machine="B"), machine="B")
+            refuse((), (SESSION,))
+            self.assertEqual(count(self.db), 2)
+        with self.subTest(link="parent"):
+            setup_hub(self)
+            accept(self.db, batch([call()]))
+            child = dict(
+                t="session",
+                uid=f"codex:{OTHER}",
+                ts=TS,
+                tool="codex",
+                session=OTHER,
+                parent_session=SESSION,
+            )
+            accept(
+                self.db,
+                batch([child, dict(call("x:child"), session=OTHER)], first=2, revision=2),
+            )
+            refuse((), (SESSION,))
+            self.assertEqual(count(self.db), 2)

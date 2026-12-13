@@ -339,21 +339,51 @@ def _add_ambiguous(db, usage):
             usage.ambiguous += calls
 
 
-def job_usage(db, saving, sessions, card):
+def _records_for(db, job_ids):
+    """Job records for this group only. An empty group reads no job table."""
+    raw = []
+    chosen = tuple(job_ids)
+    for start in range(0, len(chosen), 500):
+        chunk = chosen[start : start + 500]
+        marks = ",".join("?" * len(chunk))
+        raw.extend(
+            row[0]
+            for row in db.execute(f"SELECT record FROM hub_jobs WHERE job_id IN ({marks})", chunk)
+        )
+    return _decode(raw)
+
+
+def _settled_in(db, job_ids):
+    found = set()
+    chosen = tuple(job_ids)
+    for start in range(0, len(chosen), 500):
+        chunk = chosen[start : start + 500]
+        marks = ",".join("?" * len(chunk))
+        found.update(
+            row[0]
+            for row in db.execute(
+                f"SELECT job_id FROM closed_jobs WHERE job_id IN ({marks})", chunk
+            )
+        )
+    return found
+
+
+def job_usage(db, saving, sessions, card, group):
     """Figures for unsettled jobs from the calls still stored.
 
     Settled jobs stay competitors. A session claimed by several jobs is read from
     its calls: the session totals mix those jobs, so they cannot be split.
+    Only the jobs in this group are loaded. Sessions with none are still read,
+    so a call that nobody claims is counted as late.
     """
     chosen = set(sessions)
-    records = _decode(raw for (raw,) in db.execute("SELECT record FROM hub_jobs"))
-    jobs = {job["job_id"]: job for job in records}
+    jobs = {job["job_id"]: job for job in _records_for(db, group)}
     selected = {job_id: (job["agent"], job["model"]) for job_id, job in jobs.items()}
     direct = defaultdict(list)
     for job_id, job in jobs.items():
         for link in job["sessions"]:
             direct[link["tool"], link["session"]].append(job_id)
-    settled = {job_id for (job_id,) in db.execute("SELECT job_id FROM closed_jobs")}
+    settled = _settled_in(db, group)
     usage = _Usage(
         db,
         hub_calls.Names(db, card),
