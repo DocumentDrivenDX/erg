@@ -421,7 +421,12 @@ def _in_clause(db, statement, values):
 
 
 def _groups(db):
-    """Jobs and sessions joined by links, parents or shared call keys."""
+    """Jobs and sessions joined by links, parents or shared call keys.
+
+    This reads every job, session and call key; status reporting uses it as the
+    complete picture. Closing does not: see ``_closing_groups``, which grows the
+    same groups outward only from data that can actually close.
+    """
     parent = {}
 
     def add(node):
@@ -474,6 +479,127 @@ def _groups(db):
         jobs = tuple(sorted(node[1] for node in nodes if node[0] == "j"))
         linked = tuple(sorted({node[1] for node in nodes if node[0] == "s"}))
         groups.append((jobs, linked))
+    return groups
+
+
+def _closing_groups(db, cutoff):
+    """Groups shaped like ``_groups`` returns, grown only from what can close.
+
+    Closing deletes a group only when every job in it is past the retention window
+    and every call in it is older than ``cutoff``. Instead of reading the whole
+    ledger, this walk seeds from the sessions holding calls older than ``cutoff``
+    and the unsettled jobs already past it, then follows job links, session
+    parents and shared call keys outward with indexed lookups. A component is
+    atomic: once any walk finds an open or recent job or a call newer than
+    ``cutoff`` inside it, every later walk reaching any piece of it stops too,
+    so no fragment of a held group can ever be closed on its own. Returned groups
+    carry the shapes ``_groups`` returns — sorted job ids and linked session
+    numbers — and may still hold nothing closable; ``close_expired`` confirms each
+    one with the same readiness rule the full scan feeds it. Read-only and
+    snapshot-safe: one consistent view produces one set of groups.
+    """
+    done = set()
+    dead = set()
+    groups = []
+
+    def walk(seed):
+        stack = [seed]
+        done.add(seed)
+        claimed = {seed}
+        jobs = set()
+        sessions = set()
+        blocked = False
+
+        def push(node):
+            if node in dead:
+                # Popping it ends this walk; the group it belongs to stays shut.
+                stack.append(node)
+            elif node not in done:
+                done.add(node)
+                claimed.add(node)
+                stack.append(node)
+
+        while stack and not blocked:
+            node = stack.pop()
+            if node in dead:
+                blocked = True
+                break
+            kind, value = node
+            if kind == "j":
+                row = db.execute("SELECT record FROM hub_jobs WHERE job_id=?", (value,)).fetchone()
+                if row is None:
+                    blocked = True
+                else:
+                    record = json.loads(row[0])
+                    if _open(record, cutoff):
+                        blocked = True
+                    else:
+                        jobs.add(value)
+                        for link in record["sessions"]:
+                            name = (link["tool"], link["session"])
+                            found = db.execute(
+                                "SELECT id FROM sessions WHERE tool=? AND session=?", name
+                            ).fetchone()
+                            push(("s", found[0]) if found else ("n", name))
+            elif kind == "n":
+                # The session may arrive later. Jobs naming it are already one group.
+                for (job_id,) in db.execute(
+                    "SELECT job_id FROM hub_job_sessions WHERE tool=? AND session=?", value
+                ):
+                    push(("j", job_id))
+            else:
+                if db.execute(
+                    "SELECT 1 FROM calls WHERE session=? AND ts>=? LIMIT 1", (value, cutoff)
+                ).fetchone():
+                    blocked = True
+                    continue
+                sessions.add(value)
+                tool, session = db.execute(
+                    "SELECT tool,session FROM sessions WHERE id=?", (value,)
+                ).fetchone()
+                for (job_id,) in db.execute(
+                    "SELECT job_id FROM hub_job_sessions WHERE tool=? AND session=?",
+                    (tool, session),
+                ):
+                    push(("j", job_id))
+                parent = db.execute("SELECT parent FROM sessions WHERE id=?", (value,)).fetchone()[
+                    0
+                ]
+                if parent is not None:
+                    push(("s", parent))
+                for (child,) in db.execute("SELECT id FROM sessions WHERE parent=?", (value,)):
+                    push(("s", child))
+                for (other,) in db.execute(
+                    "SELECT o.session FROM calls c JOIN calls o ON o.key=c.key "
+                    "WHERE c.session=? AND o.session!=?",
+                    (value, value),
+                ):
+                    push(("s", other))
+        if blocked:
+            # Everything this walk claimed belongs to the held group now, so a
+            # later seed reaching any of it stops here instead of closing a piece.
+            dead.update(claimed)
+            done.difference_update(claimed)
+        else:
+            groups.append((tuple(sorted(jobs)), tuple(sorted(sessions))))
+
+    # Sessions with expired calls seed their whole group; ORDER BY keeps the walk
+    # deterministic and lets SQLite sort outside memory.
+    for (session,) in db.execute(
+        "SELECT DISTINCT session FROM calls WHERE ts<? ORDER BY session", (cutoff,)
+    ):
+        seed = ("s", session)
+        if seed not in done and seed not in dead:
+            walk(seed)
+    # Groups holding nothing but old unsettled jobs still close, so settled jobs
+    # never re-seed and held ones hold whatever they reach.
+    for job_id, raw in db.execute(
+        "SELECT job_id,record FROM hub_jobs "
+        "WHERE job_id NOT IN (SELECT job_id FROM closed_jobs) ORDER BY job_id"
+    ):
+        node = ("j", job_id)
+        if node not in done and node not in dead and not _open(json.loads(raw), cutoff):
+            walk(node)
     return groups
 
 
@@ -818,7 +944,9 @@ def close_expired(db, now, card=None, *, stop=None):
 
     One ready group is one commit. A group stays while any job is open or any call
     in it is newer than that. The scan reads a snapshot, not this connection, so a
-    write that later rolls back cannot change which groups close. Prices use card,
+    write that later rolls back cannot change which groups close. Only sessions
+    holding expired calls and unsettled jobs past the window seed the scan, so its
+    work follows what can close instead of the whole ledger. Prices use card,
     the one the running server loaded at start, not whatever file is on disk now.
     Returns how many groups were settled.
     """
@@ -834,7 +962,11 @@ def close_expired(db, now, card=None, *, stop=None):
         with _read_snapshot(db) as snap:
             if not closing_enabled(snap):
                 return closed
-            pending = [group for group in _groups(snap) if _ready(snap, group[0], group[1], cutoff)]
+            pending = [
+                group
+                for group in _closing_groups(snap, cutoff)
+                if _ready(snap, group[0], group[1], cutoff)
+            ]
         if not pending:
             return closed
         progressed = 0
