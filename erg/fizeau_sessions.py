@@ -16,6 +16,18 @@ against (github.com/easel/fizeau @ d0203ff1, origin/master):
   (``status``, ``output``, ``tokens``, ``duration_ms``).
 * ``internal/core/stream.go`` -- ``StreamDelta``, the ``llm.delta`` payload.
 * ``internal/session/logger.go`` -- one marshalled event per JSONL line.
+* ``internal/sdk/openaicompat/client.go`` -- ``tokenUsage`` passes
+  ``prompt_tokens`` through unchanged while reporting
+  ``prompt_tokens_details.cached_tokens`` separately; OpenAI-style servers
+  count cached tokens inside ``prompt_tokens``, so every provider built on
+  this SDK reports cached-inclusive input.
+* ``internal/harnesses/usage.go`` -- ``ParseUsageJSON`` normalizes the
+  Claude/Codex/OpenAI-style usage objects the codex and grok harness streams
+  carry; their input totals include cached reads.
+* ``internal/provider/anthropic/anthropic.go`` -- the native Anthropic API
+  reports uncached ``input_tokens`` beside ``CacheReadInputTokens``.
+* ``internal/serviceimpl/session_log_runtime.go`` -- ``finalUsageToCoreTokens``
+  copies harness usage counts into ``session.end`` ``tokens`` unchanged.
 
 ``session_row`` keeps routing metadata and the token counts reported by
 ``session.end``. Prompt text, system prompts, message history, tool
@@ -24,8 +36,25 @@ that is absent stays ``None`` instead of becoming zero. The row uses the
 field names and types of erg's other session readers (see
 ``erg.session_sources``): ``collect.session_record`` supplies ``uid``,
 ``ts``, ``tool``, ``project`` and ``provenance``, and the summary counters
-land on the ``summary_*`` session columns. ``session.end``'s ``total`` is
-not stored separately; it is the sum of the preserved counters.
+land on the ``summary_*`` session columns.
+
+erg's ``summary_in`` holds fresh (uncached) input only. Sources that report
+cached-inclusive input (the openaicompat providers and the codex and grok
+harnesses) get ``input - cache_read``; an absent ``cache_read`` means zero
+because fizeau's ``TokenUsage`` omits zero counters when marshalling, so
+those logs keep their reported input. Sources that report uncached input
+only (anthropic, the claude and claude-tui and opencode harnesses) keep
+``input`` as reported. When nothing recorded settles the question and
+cached tokens are above zero, ``summary_in`` stays ``None`` rather than
+guessing; no path may produce a negative count. ``usage_status`` follows
+``collect``: ``summary_only`` once any counter was stored, otherwise
+``unknown`` (a missing ``session.end`` or tokens block).
+
+``session.end``'s ``total`` is fizeau's own grand total under each source's
+accounting -- for cached-inclusive providers the cached tokens sit inside
+``input`` -- so it does not equal the sum of erg's separated ``summary_*``
+counters and is deliberately not stored; erg derives totals downstream from
+call and summary evidence.
 """
 
 from typing import Any, Dict, Iterable, Optional, Tuple
@@ -45,6 +74,36 @@ TOKEN_FIELDS = (
 # Portable ISO range and SQLite's integer domain, as in session_sources.
 TS_MAX = 253402300799
 
+# Providers whose reported input already includes cached tokens: each of
+# these registers its ProviderName on fizeau's shared openaicompat base
+# (internal/provider/<name>), which passes prompt_tokens through with the
+# cached subset reported separately (internal/sdk/openaicompat/client.go).
+CACHED_INPUT_PROVIDERS = frozenset(
+    {
+        "ds4",
+        "llama-server",
+        "lmstudio",
+        "lucebox",
+        "ollama",
+        "omlx",
+        "openai",
+        "openrouter",
+        "rapid-mlx",
+        "vllm",
+    }
+)
+# Harnesses whose parsed usage carries cached reads inside the input total
+# (internal/harnesses/usage.go ParseUsageJSON over the codex and grok
+# stream payloads).
+CACHED_INPUT_HARNESSES = frozenset({"codex", "grok"})
+# Providers reporting uncached input beside separate cache counters
+# (internal/provider/anthropic/anthropic.go).
+UNCACHED_INPUT_PROVIDERS = frozenset({"anthropic"})
+# Harnesses emitting Anthropic-style usage (separate input_tokens and
+# cache_read_input_tokens, internal/harnesses/claude-tui/stream.go) or
+# opencode's separately counted input; their input needs no correction.
+UNCACHED_INPUT_HARNESSES = frozenset({"claude", "claude-tui", "opencode"})
+
 
 def _payload(event: Any) -> str:
     """Validate one decoded log line and return its event type."""
@@ -60,11 +119,19 @@ def _identity(event: Any) -> str:
     sid = event.get("session_id")
     if not isinstance(sid, str) or not sid:
         raise ValueError("missing session identity")
+    try:
+        sid.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("invalid session identity encoding") from exc
     return sid
 
 
 def _stamp(event: Any) -> Optional[int]:
-    stamp = collect.parse_ts(event.get("ts"))
+    raw = event.get("ts")
+    if isinstance(raw, bool):
+        # bool is an int subclass; a true/false timestamp is corrupt, not epoch 0 or 1.
+        return None
+    stamp = collect.parse_ts(raw)
     return stamp if stamp is not None and 0 < stamp <= TS_MAX else None
 
 
@@ -125,6 +192,66 @@ def token_counts(end: Optional[Dict[str, Any]]) -> Dict[str, Optional[int]]:
     return {field: _count(tokens.get(key)) for key, field in TOKEN_FIELDS}
 
 
+def _cached_in_input(start: Dict[str, Any], end: Dict[str, Any]) -> Optional[bool]:
+    """Whether the recorded source counts cached tokens inside its input.
+
+    True for a known cached-inclusive provider or harness, False for a known
+    uncached-only one, None when nothing recorded settles it. Provider names
+    are consulted before harness names (``session.end``'s ``selected_provider``
+    first, then the start payload), and within each group the first name
+    appearing in either set decides.
+    """
+    groups = (
+        (
+            UNCACHED_INPUT_PROVIDERS,
+            CACHED_INPUT_PROVIDERS,
+            (end.get("selected_provider"), start.get("provider"), start.get("selected_provider")),
+        ),
+        (
+            UNCACHED_INPUT_HARNESSES,
+            CACHED_INPUT_HARNESSES,
+            (
+                end.get("resolved_harness"),
+                start.get("resolved_harness"),
+                end.get("requested_harness"),
+                start.get("requested_harness"),
+            ),
+        ),
+    )
+    for uncached, cached_set, names in groups:
+        for raw in names:
+            name = _text(raw)
+            if not name:
+                continue
+            lowered = name.lower()
+            if lowered in uncached:
+                return False
+            if lowered in cached_set:
+                return True
+    return None
+
+
+def _fresh_input(counts: Dict[str, Optional[int]], cached: Optional[bool]) -> Optional[int]:
+    """Fresh (uncached) input tokens for erg's summary_in, never negative.
+
+    Cached-inclusive sources fold cached tokens into input, so their fresh
+    input is ``input - cache_read``; an absent cache_read means zero. Sources
+    that report uncached input keep it as reported. An unknown source with
+    cached tokens above zero cannot be resolved, so summary_in stays None
+    instead of guessing.
+    """
+    reported = counts["summary_in"]
+    cache_read = counts["summary_cache_read"] or 0
+    if cached is True:
+        if reported is None:
+            return None
+        fresh = reported - cache_read
+        return fresh if fresh >= 0 else None
+    if cached is None and cache_read > 0:
+        return None
+    return reported
+
+
 def session_row(events: Iterable[Any]) -> Dict[str, Any]:
     """Turn the events of one fizeau session log into one erg session row.
 
@@ -132,7 +259,8 @@ def session_row(events: Iterable[Any]) -> Dict[str, Any]:
     ``session.start`` and ``session.end`` payloads are read; every other
     event, including ``llm.request``, ``llm.delta``, ``llm.response`` and
     ``tool.call``, contributes timestamps only. Raises ``ValueError`` on an
-    empty log, mixed session identities or malformed records.
+    empty log, mixed session identities, non-UTF-8 session identities or
+    malformed records.
     """
     session, ts, last_ts, start_data, end_data = _scan(events)
     if session is None:
@@ -140,9 +268,16 @@ def session_row(events: Iterable[Any]) -> Dict[str, Any]:
     if ts is None:
         raise ValueError("missing session time")
     start = start_data or {}
-    provider = _text(start.get("provider")) or _text(start.get("selected_provider"))
-    parent = _text((end_data or {}).get("parent_session_id")) or _text(
-        start.get("parent_session_id")
+    end = end_data or {}
+    parent = _text(end.get("parent_session_id")) or _text(start.get("parent_session_id"))
+    provider = (
+        _text(end.get("selected_provider"))
+        or _text(start.get("provider"))
+        or _text(start.get("selected_provider"))
+    )
+    counts = token_counts(end_data)
+    usage_status = (
+        "summary_only" if any(value is not None for value in counts.values()) else "unknown"
     )
     row: Dict[str, Any] = collect.session_record(
         TOOL,
@@ -153,7 +288,8 @@ def session_row(events: Iterable[Any]) -> Dict[str, Any]:
         surface="cli",
         parent_session=parent or "",
         provider=provider,
-        usage_status="summary_only",
+        usage_status=usage_status,
     )
-    row.update(token_counts(end_data))
+    row.update(counts)
+    row["summary_in"] = _fresh_input(counts, _cached_in_input(start, end))
     return row

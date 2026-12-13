@@ -7,10 +7,12 @@ private-text sentinel must never appear in any stored field of a row.
 """
 
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from erg import collect, fizeau_sessions
+from erg import collect, fizeau_sessions, store
 
 SESSION_ID = "fixture-session-0001"
 PARENT_ID = "fixture-parent-session-0002"
@@ -40,8 +42,8 @@ PRIVATE_SENTINELS = (
 )
 
 
-def event(seq, kind, data, ts):
-    return {"session_id": SESSION_ID, "seq": seq, "type": kind, "ts": ts, "data": data}
+def event(seq, kind, data, ts, sid=SESSION_ID):
+    return {"session_id": sid, "seq": seq, "type": kind, "ts": ts, "data": data}
 
 
 def start_event():
@@ -51,9 +53,9 @@ def start_event():
         "session.start",
         {
             "parent_session_id": PARENT_ID,
-            "provider": "fixture-provider",
+            # A known cached-inclusive openaicompat provider; see the module docstring.
+            "provider": "openai",
             "model": "fixture-model",
-            "selected_provider": "fixture-selected-provider",
             "work_dir": WORK_DIR,
             "max_iterations": 8,
             "prompt": PROMPT_SENTINEL,
@@ -145,9 +147,26 @@ def end_event(tokens=None):
         "cost_source": "reported",
         "duration_ms": 8321,
         "model": "fixture-model",
-        "selected_provider": "fixture-selected-provider",
     }
     return event(6, "session.end", data, END_TS)
+
+
+def minimal_log(provider=None, harness=None, end_provider=None, tokens=None, sid=SESSION_ID):
+    """A start/end-only log carrying just the fields under test."""
+    start_data = {"work_dir": WORK_DIR}
+    if provider is not None:
+        start_data["provider"] = provider
+    if harness is not None:
+        start_data["resolved_harness"] = harness
+    end_data = {"status": "success"}
+    if end_provider is not None:
+        end_data["selected_provider"] = end_provider
+    if tokens is not None:
+        end_data["tokens"] = tokens
+    return [
+        event(0, "session.start", start_data, START_TS, sid=sid),
+        event(1, "session.end", end_data, END_TS, sid=sid),
+    ]
 
 
 def fixture_events(**end_kwargs):
@@ -185,8 +204,9 @@ class FizeauSessions(unittest.TestCase):
         self.assertEqual(row["usage_status"], "summary_only")
         self.assertEqual(row["provenance"], "reconstructed")
         self.assertEqual(row["parent_session"], PARENT_ID)
-        self.assertEqual(row["provider"], "fixture-provider")
-        self.assertEqual(row["summary_in"], 120)
+        self.assertEqual(row["provider"], "openai")
+        # Reported input 120 includes 30 cached tokens for this inclusive provider.
+        self.assertEqual(row["summary_in"], 90)
         self.assertEqual(row["summary_out"], 45)
         self.assertEqual(row["summary_cache_read"], 30)
         self.assertEqual(row["summary_cache_write"], 12)
@@ -215,10 +235,12 @@ class FizeauSessions(unittest.TestCase):
 
     def test_missing_token_counts_stay_null_not_zero(self):
         row = self.row(fixture_events(tokens={"input": 7}))
+        # Absent cache_read means zero counters, so nothing is subtracted.
         self.assertEqual(row["summary_in"], 7)
         self.assertIsNone(row["summary_out"])
         self.assertIsNone(row["summary_cache_read"])
         self.assertIsNone(row["summary_cache_write"])
+        self.assertEqual(row["usage_status"], "summary_only")
 
     def test_absent_tokens_block_leaves_every_count_null(self):
         del_end = end_event()
@@ -226,23 +248,27 @@ class FizeauSessions(unittest.TestCase):
         row = self.row(fixture_events()[:5] + [del_end])
         for field in ("summary_in", "summary_out", "summary_cache_read", "summary_cache_write"):
             self.assertIsNone(row[field])
+        self.assertEqual(row["usage_status"], "unknown")
 
     def test_reported_zero_count_is_preserved_as_zero(self):
         row = self.row(fixture_events(tokens={"input": 0, "output": 0, "total": 0}))
         self.assertEqual(row["summary_in"], 0)
         self.assertEqual(row["summary_out"], 0)
         self.assertIsNone(row["summary_cache_read"])
+        # Stored zeros still count as summary evidence.
+        self.assertEqual(row["usage_status"], "summary_only")
 
     def test_truncated_log_without_session_end_still_projects(self):
         row = self.row([start_event(), request_event(), response_event()])
         self.assertEqual(row["ts"], 1778822683)
         self.assertEqual(row["last_ts"], 1778822687)
-        self.assertEqual(row["provider"], "fixture-provider")
+        self.assertEqual(row["provider"], "openai")
         self.assertIsNone(row["summary_in"])
         self.assertIsNone(row["summary_out"])
+        self.assertEqual(row["usage_status"], "unknown")
 
     def test_unparseable_timestamps_are_skipped(self):
-        bad = event(0, "session.start", {"provider": "fixture-provider"}, "not-a-time")
+        bad = event(0, "session.start", {"provider": "openai"}, "not-a-time")
         row = self.row([bad, response_event()])
         self.assertEqual(row["ts"], 1778822687)
         self.assertEqual(row["last_ts"], 1778822687)
@@ -280,6 +306,163 @@ class FizeauSessions(unittest.TestCase):
         broken["data"]["provider"] = 5
         with self.assertRaises(ValueError):
             self.row([broken])
+
+    def test_cached_inclusive_providers_subtract_cache_from_summary_in(self):
+        for name in sorted(fizeau_sessions.CACHED_INPUT_PROVIDERS):
+            with self.subTest(provider=name):
+                row = self.row(
+                    minimal_log(
+                        provider=name, tokens={"input": 200, "output": 30, "cache_read": 50}
+                    )
+                )
+                self.assertEqual(row["summary_in"], 150)
+                self.assertEqual(row["summary_out"], 30)
+                self.assertEqual(row["summary_cache_read"], 50)
+
+    def test_exclusive_provider_keeps_reported_input(self):
+        for name in sorted(fizeau_sessions.UNCACHED_INPUT_PROVIDERS):
+            with self.subTest(provider=name):
+                row = self.row(
+                    minimal_log(
+                        provider=name, tokens={"input": 200, "output": 30, "cache_read": 50}
+                    )
+                )
+                self.assertEqual(row["summary_in"], 200)
+
+    def test_cached_inclusive_harnesses_subtract_cache_from_summary_in(self):
+        for name in sorted(fizeau_sessions.CACHED_INPUT_HARNESSES):
+            with self.subTest(harness=name):
+                row = self.row(
+                    minimal_log(harness=name, tokens={"input": 200, "output": 30, "cache_read": 50})
+                )
+                self.assertEqual(row["summary_in"], 150)
+
+    def test_exclusive_harnesses_keep_reported_input(self):
+        for name in sorted(fizeau_sessions.UNCACHED_INPUT_HARNESSES):
+            with self.subTest(harness=name):
+                row = self.row(
+                    minimal_log(harness=name, tokens={"input": 200, "output": 30, "cache_read": 50})
+                )
+                self.assertEqual(row["summary_in"], 200)
+
+    def test_unknown_provider_falls_back_to_recorded_harness(self):
+        row = self.row(
+            minimal_log(
+                provider="mystery-llm",
+                harness="grok",
+                tokens={"input": 200, "output": 30, "cache_read": 50},
+            )
+        )
+        self.assertEqual(row["summary_in"], 150)
+
+    def test_unknown_provider_with_cached_tokens_leaves_summary_in_null(self):
+        row = self.row(
+            minimal_log(
+                provider="mystery-llm", tokens={"input": 200, "output": 30, "cache_read": 50}
+            )
+        )
+        self.assertIsNone(row["summary_in"])
+        self.assertEqual(row["summary_out"], 30)
+        self.assertEqual(row["usage_status"], "summary_only")
+
+    def test_unknown_provider_without_cache_keeps_reported_input(self):
+        row = self.row(minimal_log(provider="mystery-llm", tokens={"input": 200, "output": 30}))
+        self.assertEqual(row["summary_in"], 200)
+
+    def test_inclusive_provider_missing_input_leaves_summary_in_null(self):
+        row = self.row(minimal_log(provider="openai", tokens={"output": 30, "cache_read": 50}))
+        self.assertIsNone(row["summary_in"])
+        self.assertEqual(row["summary_out"], 30)
+
+    def test_negative_fresh_input_stays_null_never_negative(self):
+        row = self.row(
+            minimal_log(provider="openai", tokens={"input": 40, "output": 30, "cache_read": 50})
+        )
+        self.assertIsNone(row["summary_in"])
+
+    def test_end_selected_provider_wins_over_start_provider(self):
+        # The end event flips an inclusive start to uncached-only semantics.
+        row = self.row(
+            minimal_log(
+                provider="openai",
+                end_provider="anthropic",
+                tokens={"input": 200, "output": 30, "cache_read": 50},
+            )
+        )
+        self.assertEqual(row["provider"], "anthropic")
+        self.assertEqual(row["summary_in"], 200)
+        # And an uncached-only start to cached-inclusive semantics.
+        row = self.row(
+            minimal_log(
+                provider="anthropic",
+                end_provider="ollama",
+                tokens={"input": 200, "output": 30, "cache_read": 50},
+            )
+        )
+        self.assertEqual(row["provider"], "ollama")
+        self.assertEqual(row["summary_in"], 150)
+
+    def test_boolean_timestamps_are_ignored(self):
+        bool_start = {
+            "session_id": SESSION_ID,
+            "seq": 0,
+            "type": "session.start",
+            "ts": True,
+            "data": {"provider": "openai"},
+        }
+        row = self.row([bool_start, response_event()])
+        self.assertEqual(row["ts"], 1778822687)
+        false_end = {
+            "session_id": SESSION_ID,
+            "seq": 6,
+            "type": "session.end",
+            "ts": False,
+            "data": {"tokens": {"input": 5}},
+        }
+        with self.assertRaises(ValueError):
+            self.row([bool_start, false_end])
+
+    def test_surrogate_session_id_is_rejected(self):
+        corrupt = {
+            "session_id": "fixture\ud800-session",
+            "seq": 0,
+            "type": "session.start",
+            "ts": START_TS,
+            "data": {},
+        }
+        with self.assertRaises(ValueError):
+            self.row([corrupt])
+        with self.assertRaises(ValueError):
+            self.row(fixture_events()[:2] + [dict(corrupt, seq=2)])
+
+    def test_two_logs_get_distinct_uids(self):
+        other = [{**entry, "session_id": "fixture-session-9999"} for entry in fixture_events()]
+        first, second = self.row(fixture_events()), self.row(other)
+        self.assertEqual(first["uid"], "fizeau:" + SESSION_ID)
+        self.assertEqual(second["uid"], "fizeau:fixture-session-9999")
+        self.assertNotEqual(first["uid"], second["uid"])
+        self.assertEqual(second["session"], "fixture-session-9999")
+
+    def test_store_ingest_round_trip_keeps_every_session_column(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = store.connect(str(Path(tmp.name) / "db"))
+        self.addCleanup(db.close)
+        row = self.row(fixture_events())
+        store.ingest(db, [json.dumps(row)], machine="host")
+        cursor = db.execute(
+            "SELECT * FROM sessions WHERE machine='host' AND uid=?",
+            (row["uid"],),
+        )
+        columns = [field[0] for field in cursor.description]
+        stored = dict(zip(columns, cursor.fetchone()))
+        for column in store.SESSION_COLS:
+            self.assertIn(column, stored)
+            self.assertEqual(stored[column], row.get(column), column)
+        for value in stored.values():
+            if isinstance(value, str):
+                for sentinel in PRIVATE_SENTINELS:
+                    self.assertNotIn(sentinel, value)
 
 
 if __name__ == "__main__":
