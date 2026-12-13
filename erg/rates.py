@@ -116,6 +116,44 @@ def parent_models(call, card):
     return cache[key]
 
 
+def compiled(model, card):
+    """Return a model's tier thresholds, the price card for each tier, and its entry."""
+    model = card.get("aliases", {}).get(model, model)
+    if "_prices" not in card:
+        grouped = {}
+        for entry in card["entries"]:
+            grouped.setdefault(entry["model"], []).append(entry)
+        prepared = {}
+        for name, entries in grouped.items():
+            entry = max(entries, key=lambda e: e.get("as_of", ""))
+            tiers = entry.get("tiers", [])
+            thresholds = sorted({tier["min_prompt_tokens"] for tier in tiers})
+            prices = [dict(entry)]
+            for threshold in thresholds:
+                price = dict(entry)
+                # Preserve authored order, including overlapping partial tiers.
+                for tier in tiers:
+                    if tier["min_prompt_tokens"] <= threshold:
+                        price.update(tier)
+                        if "cache_write" in tier:
+                            price["cache_write_5m"] = tier["cache_write"]
+                            price["cache_write_1h"] = tier["cache_write"]
+                prices.append(price)
+            prepared[name] = (thresholds, prices, entry)
+        card["_prices"] = prepared
+    selected = card["_prices"].get(model)
+    if selected is None and isinstance(model, str) and model.startswith("system.ai."):
+        suffix = model[len("system.ai.") :]
+
+        def normalize(v):
+            return re.sub("[^a-z0-9]", "", v.lower())
+
+        candidates = [name for name in card["_prices"] if normalize(name) == normalize(suffix)]
+        if len(candidates) == 1:
+            selected = card["_prices"][candidates[0]]
+    return selected
+
+
 def value(call, card):
     if (
         call.get("model") == "codex-auto-review"
@@ -159,39 +197,7 @@ def value(call, card):
             comparison_scope=scope,
         )
 
-    model = card.get("aliases", {}).get(call.get("model"), call.get("model"))
-    if "_prices" not in card:
-        grouped = {}
-        for entry in card["entries"]:
-            grouped.setdefault(entry["model"], []).append(entry)
-        compiled = {}
-        for name, entries in grouped.items():
-            entry = max(entries, key=lambda e: e.get("as_of", ""))
-            tiers = entry.get("tiers", [])
-            thresholds = sorted({tier["min_prompt_tokens"] for tier in tiers})
-            prices = [dict(entry)]
-            for threshold in thresholds:
-                price = dict(entry)
-                # Preserve authored order, including overlapping partial tiers.
-                for tier in tiers:
-                    if tier["min_prompt_tokens"] <= threshold:
-                        price.update(tier)
-                        if "cache_write" in tier:
-                            price["cache_write_5m"] = tier["cache_write"]
-                            price["cache_write_1h"] = tier["cache_write"]
-                prices.append(price)
-            compiled[name] = (thresholds, prices, entry)
-        card["_prices"] = compiled
-    selected = card["_prices"].get(model)
-    if selected is None and isinstance(model, str) and model.startswith("system.ai."):
-        suffix = model[len("system.ai.") :]
-
-        def normalize(v):
-            return re.sub("[^a-z0-9]", "", v.lower())
-
-        candidates = [name for name in card["_prices"] if normalize(name) == normalize(suffix)]
-        if len(candidates) == 1:
-            selected = card["_prices"][candidates[0]]
+    selected = compiled(call.get("model"), card)
     if selected is None:
         return None
     thresholds, prices, e = selected

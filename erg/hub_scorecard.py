@@ -2,8 +2,9 @@
 
 import json
 from collections import defaultdict, deque
+from decimal import Decimal
 
-from . import hub_fields, rates, report_sqlite, session_usage
+from . import hub_fields, hub_prices, report_sqlite, session_usage
 from .hub_fields import HubError
 
 TOKENS = hub_fields.MAIN_TOKENS
@@ -78,32 +79,30 @@ def _record_job(row, job, reviews):
     row["rework_jobs"] += bool(rework)
 
 
-def _finish_row(row, valuation):
-    valuation = rates.finish(valuation)
-    row["unpriced_calls"] = valuation["unpriced_calls"]
+def _finish_row(row, cost):
+    row["unpriced_calls"] = cost.unpriced
     if not row["calls"] or row["unknown_token_calls"]:
         row.update(dict.fromkeys(TOKENS))
     for side in ("low", "high"):
-        known = (
-            round(valuation[f"known_value_{side}_usd"], 6) if valuation["priced_calls"] else None
-        )
+        known = cost.dollars(side)
         row[f"known_cost_{side}_usd"] = known
         row[f"cost_{side}_usd"] = (
             known if not row["jobs_without_usage"] and not row["unpriced_calls"] else None
         )
 
 
-def _valuation(db, call, card):
-    if call["model"] == "other":
-        return None
-    if call["model"] == "codex-auto-review":
-        price = db.execute(
-            "SELECT valuation FROM hub_review_prices WHERE machine=? AND uid=?",
-            (call["machine"], call["uid"]),
-        ).fetchone()
-        if price is not None:
-            return json.loads(price[0])
-    return rates.value(call, card)
+def _price(db, call, card):
+    if not hub_prices.compared_with_parents(call["model"], card):
+        return hub_prices.value(call, card)
+    saved = db.execute(
+        "SELECT valuation FROM hub_review_prices WHERE machine=? AND uid=?",
+        (call["machine"], call["uid"]),
+    ).fetchone()
+    if saved is not None:
+        price = json.loads(saved[0])
+        return Decimal(price["low"]), Decimal(price["high"])
+    models = [model for (model,) in db.execute("SELECT model FROM hub_review_models")]
+    return hub_prices.review(call, models, card, complete=False)
 
 
 def _attributed_copies(db, direct, linked, selected):
@@ -146,8 +145,8 @@ def _attributed_copies(db, direct, linked, selected):
                 yield copy, linked[session]
 
 
-def _attribute(db, direct, linked, jobs, selected, rows, valuations):
-    card = rates.load(db)
+def _attribute(db, direct, linked, jobs, selected, rows, costs):
+    card = hub_prices.load()
     with_usage = set()
     ambiguous = 0
     for call, candidates in _attributed_copies(db, direct, linked, selected):
@@ -162,11 +161,10 @@ def _attribute(db, direct, linked, jobs, selected, rows, valuations):
             row["other_model_calls"] += call["model"] == "other"
             if any(call[field] is None for field in TOKENS):
                 row["unknown_token_calls"] += 1
-                rates.add(valuations[key], None)
             else:
                 for field in TOKENS:
                     row[field] += call[field]
-                rates.add(valuations[key], _valuation(db, call, card))
+            costs[key].add(_price(db, call, card))
     for job_id in selected.keys() - with_usage:
         rows[selected[job_id]]["jobs_without_usage"] += 1
     return ambiguous
@@ -180,7 +178,7 @@ def _report(db, start, end):
         if start <= job["started_at"] < end
     }
     rows = {key: _row(*key) for key in set(selected.values())}
-    valuations = {key: rates.empty() for key in rows}
+    costs = {key: hub_prices.Total() for key in rows}
     reviews = defaultdict(dict)
     for job_id, round_number, record in db.execute("SELECT job_id,round,record FROM hub_reviews"):
         if job_id in selected:
@@ -192,9 +190,9 @@ def _report(db, start, end):
         for link in job["sessions"]:
             direct[link["tool"], link["session"]].append(job_id)
     linked = _linked_sessions(db, direct)
-    ambiguous = _attribute(db, direct, linked, jobs, selected, rows, valuations)
+    ambiguous = _attribute(db, direct, linked, jobs, selected, rows, costs)
     for key, row in rows.items():
-        _finish_row(row, valuations[key])
+        _finish_row(row, costs[key])
     return {
         "from": start,
         "to": end,

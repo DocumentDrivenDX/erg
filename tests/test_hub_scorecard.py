@@ -248,17 +248,15 @@ class HubScorecardTest(unittest.TestCase):
     def test_scorecard_uses_one_snapshot_while_usage_is_committed(self):
         from contextlib import closing
 
-        from erg import rates
-
         hub_store.accept_work(self.db, [job()])
-        original_load = rates.load
+        linked_sessions = hub_scorecard._linked_sessions
 
-        def commit_usage(db):
+        def commit_usage(*args):
             with closing(hub_store.connect(self.path, initialize=False)) as writer:
                 accept(writer, batch([call()]))
-            return original_load(db)
+            return linked_sessions(*args)
 
-        with patch.object(rates, "load", side_effect=commit_usage):
+        with patch.object(hub_scorecard, "_linked_sessions", side_effect=commit_usage):
             result = hub_scorecard.scorecard(self.db, TS, TS + 1)
         self.assertEqual(result["rows"][0]["calls"], 0)
         self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"][0]["calls"], 1)
@@ -355,7 +353,7 @@ class HubScorecardTest(unittest.TestCase):
 
         def saved_prices():
             return sorted(
-                json.loads(raw)["low_usd"]
+                float(json.loads(raw)["low"]) / 1e6
                 for (raw,) in self.db.execute("SELECT valuation FROM hub_review_prices")
             )
 

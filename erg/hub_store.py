@@ -8,7 +8,7 @@ import threading
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from . import call_projection, delivery_protocol, hub_fields, rates, session_usage, store
+from . import call_projection, delivery_protocol, hub_fields, hub_prices, session_usage, store
 from .hub_fields import HubError
 
 _WRITER = threading.Lock()
@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS hub_revisions(
 CREATE TABLE IF NOT EXISTS hub_review_prices(
  machine TEXT NOT NULL, uid TEXT NOT NULL, valuation TEXT NOT NULL, PRIMARY KEY(machine,uid)
 );
+CREATE TABLE IF NOT EXISTS hub_review_models(model TEXT PRIMARY KEY);
 CREATE INDEX IF NOT EXISTS hub_calls_by_session ON llm(tool,session,uid);
 CREATE INDEX IF NOT EXISTS hub_review_calls ON llm(machine,uid) WHERE model='codex-auto-review';
 CREATE TABLE IF NOT EXISTS hub_jobs(
@@ -53,6 +54,8 @@ def connect(path, initialize=True):
             db.execute("PRAGMA synchronous=FULL")
             if initialize:
                 db.executescript(SCHEMA)
+                with db:
+                    _save_review_prices(db)
         except BaseException:
             db.close()
             raise
@@ -155,23 +158,37 @@ def _stage_usage(db, items, machine, generation):
 
 
 def _save_review_prices(db):
-    fields = ",".join("l." + field for field in session_usage.CALL_COLS)
-    cursor = db.execute(
-        f"SELECT {fields} FROM llm l WHERE l.model='codex-auto-review' AND NOT EXISTS("
-        "SELECT 1 FROM hub_review_prices p WHERE p.machine=l.machine AND p.uid=l.uid)"
-    )
-    card = None
-    for values in cursor:
+    """Fix each review call's price once its own parent's models are known and priced."""
+    card = hub_prices.load()
+    if not hub_prices.compared_with_parents(hub_prices.REVIEWER, card):
+        return
+    fields = ",".join(session_usage.CALL_COLS)
+    for values in db.execute(
+        f"SELECT {fields} FROM llm WHERE model='codex-auto-review'"
+    ).fetchall():
         call = dict(zip(session_usage.CALL_COLS, values))
-        if any(call[field] is None for field in hub_fields.MAIN_TOKENS):
-            continue
-        if card is None:
-            card = rates.load(db)
-        valuation = rates.value(call, card)
-        if valuation is not None and valuation.get("comparison_scope") == "own_parent_session":
+        models = [
+            model
+            for (model,) in db.execute(
+                "SELECT DISTINCT p.model FROM sessions s JOIN llm p ON p.machine=s.machine "
+                "AND p.tool=s.tool AND p.session=s.parent_session WHERE s.machine=? AND s.tool=? "
+                "AND s.session=? AND s.parent_session<>'' AND p.model<>'codex-auto-review' "
+                "ORDER BY p.model",
+                (call["machine"], call["tool"], call["session"]),
+            )
+        ]
+        db.executemany(
+            "INSERT OR IGNORE INTO hub_review_models VALUES(?)", ((model,) for model in models)
+        )
+        price = hub_prices.review(call, models, card, complete=True)
+        if price is not None:
             db.execute(
-                "INSERT INTO hub_review_prices VALUES(?,?,?)",
-                (call["machine"], call["uid"], json.dumps(valuation)),
+                "INSERT OR IGNORE INTO hub_review_prices VALUES(?,?,?)",
+                (
+                    call["machine"],
+                    call["uid"],
+                    json.dumps(dict(low=str(price[0]), high=str(price[1]), models=models)),
+                ),
             )
 
 
