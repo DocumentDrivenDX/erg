@@ -59,8 +59,10 @@ OLD_SESSIONS = 40
 OLD_SESSION_BASE = 500_000_000
 OLD_CALL_BASE = 900_000_000_000
 # Seconds an unfinished backup or closing pass may outlive the request to end serving.
+# A full-ledger closing scan keeps racing host writeback throttling for minutes, so the
+# grace must cover it or the report dies with a killed server instead of reaching disk.
 BACKUP_GRACE = 240
-CLOSING_GRACE = 120
+CLOSING_GRACE = 600
 SHUTDOWN_WAIT = BACKUP_GRACE + CLOSING_GRACE + 60
 SEED_MACHINE = str(uuid.UUID(int=1, version=4))
 TOKENS = dict(fresh_in=12, cache_read=3, cache_write=0, out=5, reasoning=0)
@@ -534,7 +536,9 @@ def serve(directory, seconds, shared, with_backup):
         )
         if with_backup:
             start_backup.start()
-        start_closing = threading.Timer(seconds * 0.6, closing_pass)
+        # Start the closing well before halfway so a slow scan still finishes inside the
+        # measured window, leaving the backup's own half-window uncontended by both.
+        start_closing = threading.Timer(seconds * 0.35, closing_pass)
         start_closing.start()
         (directory / "ready.json").write_text(
             json.dumps({"port": http.server_port, "pid": os.getpid()})
