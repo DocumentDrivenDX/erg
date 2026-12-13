@@ -215,6 +215,27 @@ def run_collection(a, ap):
                 sampler.join(20)
 
 
+def _hub_service_cli(args):
+    import sqlite3
+
+    from . import hub_service
+
+    try:
+        if args.action == "backup":
+            result = hub_service.backup(args.database, args.backup_dir)
+        elif args.action == "restore":
+            result = hub_service.restore(args.database, args.file, discard_newer=args.discard_newer)
+        else:
+            result = hub_service.enable_closing(args.database)
+    except hub_service.HubServiceError as error:
+        print(f"erg hub {args.action}: {error}", file=sys.stderr)
+        raise SystemExit(1) from None
+    except (OSError, sqlite3.Error, ValueError):
+        print(f"erg hub {args.action}: hub operation failed", file=sys.stderr)
+        raise SystemExit(1) from None
+    print(json.dumps(result))
+
+
 def _hub_cli(argv):
     import sqlite3
 
@@ -226,6 +247,17 @@ def _hub_cli(argv):
     sender.add_argument("--config", required=True)
     report = actions.add_parser("status")
     report.add_argument("--database", required=True)
+    backup_cmd = actions.add_parser("backup")
+    backup_cmd.add_argument("--database", required=True)
+    backup_cmd.add_argument("--backup-dir")
+    restore_cmd = actions.add_parser("restore")
+    restore_cmd.add_argument("file")
+    restore_cmd.add_argument("--database", required=True)
+    restore_cmd.add_argument("--discard-newer", action="store_true")
+    closing_cmd = actions.add_parser("closing")
+    closing_actions = closing_cmd.add_subparsers(dest="closing_action", required=True)
+    closing_on = closing_actions.add_parser("on")
+    closing_on.add_argument("--database", required=True)
     args = parser.parse_args(argv)
     if args.action == "status":
         from . import hub_store
@@ -240,6 +272,8 @@ def _hub_cli(argv):
             if db is not None:
                 db.close()
         return
+    if args.action in ("backup", "restore", "closing"):
+        return _hub_service_cli(args)
     try:
         result = hub_send.send(args.config)
     except delivery_client.DeliveryError as error:

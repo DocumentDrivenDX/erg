@@ -322,8 +322,11 @@ Slices, tests and status are in the
 
 ## 9. Storage layout
 
-Accepted by the owner on 2026-12-12. Built so far: the tables, writing, prices and scorecard.
-Closing, restore and the release gate come next, and their sections below are the plan for them.
+Accepted by the owner on 2026-12-12. Built so far: the tables, writing, prices, scorecard,
+daily closing with clock checks and held-open status, and `hub.db` backup/restore (`erg hub backup`,
+`erg hub restore`, `erg hub closing on`). Not yet built: `access.db` (`erg/hub_access.py`) for
+resync marking and token revocations, host install/upgrade/uninstall and systemd units, and the
+release load gate.
 
 ### Identities
 
@@ -437,10 +440,16 @@ Status lists groups held open for more than 90 days, and the job or call that ho
 
 A restored backup may lack closings, corrections and jobs made since. Restoring turns closing
 off. Every computer resyncs, and Dispatcher resends jobs and reviews changed since the backup.
-The owner turns closing on again when all have caught up, so that no group closes with calls
-missing. Jobs settled after the backup are then settled again from the resent calls. Their usage
-is the same. Their cost is too, unless the price card changed in between. Calls that only a
-retired computer held, and that are newer than the backup, are lost.
+The owner turns closing on again (`erg hub closing on --database PATH`) when all have caught up,
+so that no group closes with calls missing. Jobs settled after the backup are then settled again
+from the resent calls. Their usage is the same. Their cost is too, unless the price card changed
+in between. Calls that only a retired computer held, and that are newer than the backup, are lost.
+
+Current status of this slice: `erg/hub_service.py` implements `hub.db` backup, restore (keeping a
+copy of any replaced store and leaving daily closing off), and turning closing back on, with a
+`before_swap` hook where `access.db` will run before `hub.db` is swapped. `access.db` itself —
+marking every computer as needing a resync on restore, keeping revoked tokens revoked across
+restore, and rebuilding a lost `access.db` — is not done yet and belongs to the `hub_access` slice.
 
 ### Proof that results are the same
 
