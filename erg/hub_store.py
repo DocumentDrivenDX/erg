@@ -523,8 +523,11 @@ def _add_late(db, calls, fresh_in, cache_read, cache_write, out):
 
 
 def _settle(db, job_ids, session_ids, card):
-    """Save unsettled figures, then delete the calls they came from, in this transaction."""
-    _check_disk(db)
+    """Save unsettled figures, then delete the calls they came from, in this transaction.
+
+    The free-space guard is for new data. Closing is what makes room, and a full
+    disk still rolls this transaction back.
+    """
     saving = tuple(sorted(_unsettled(db, job_ids)))
     figures, ambiguous, late = hub_scorecard.job_usage(db, saving, session_ids, card, job_ids)
     _add_late(db, *late)

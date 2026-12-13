@@ -618,3 +618,18 @@ class HubClosingTest(unittest.TestCase):
             )
             refuse((), (SESSION,))
             self.assertEqual(count(self.db), 2)
+
+    def test_closing_runs_below_the_free_space_guard(self):
+        """The 5 GB guard is for new data. Closing still runs, and a new batch does not."""
+        accept(self.db, batch([call()]))
+        hub_store.accept_work(self.db, [job()])
+        before = hub_scorecard.scorecard(self.db, TS, TS + 1)
+        with patch.object(hub_store.shutil, "disk_usage") as disk:
+            disk.return_value.free = hub_store.MIN_FREE_BYTES - 1
+            self.assertEqual(hub_store.close_expired(self.db, NOW), 1)
+            self.assertEqual(count(self.db), 0)
+            self.assertEqual(hub_scorecard.scorecard(self.db, TS, TS + 1), before)
+            with self.assertRaises(hub_fields.HubError) as caught:
+                accept(self.db, batch([call("x:more")], first=2, revision=2))
+            self.assertEqual(caught.exception.status, 503)
+        self.assertEqual(count(self.db), 0)
