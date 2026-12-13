@@ -703,9 +703,21 @@ def restore(
                 backup_file=source,
                 highest_generation=highest_generation,
             )
-        _unlink_quiet(Path(str(target) + "-wal"))
-        _unlink_quiet(Path(str(target) + "-shm"))
-        os.replace(staged_path, target)
+        if lock_conn is not None:
+            # Restore into the existing database file while holding the exclusive SQLite lock,
+            # so any waiting process sees the restored pages on the same inode rather than
+            # replaying an old-inode WAL onto a replaced file.
+            with closing(_open_readonly(staged_path)) as staged_src:
+                staged_src.backup(lock_conn)
+            lock_conn.execute("PRAGMA main.wal_checkpoint(TRUNCATE)")
+            _validate_open_hub_db(lock_conn)
+            _unlink_quiet(staged_path)
+            os.chmod(target, 0o600)
+            _fsync_file(target)
+        else:
+            _unlink_quiet(Path(str(target) + "-wal"))
+            _unlink_quiet(Path(str(target) + "-shm"))
+            os.replace(staged_path, target)
         _fsync_dir(target.parent)
     except BaseException:
         _unlink_quiet(staged_path)

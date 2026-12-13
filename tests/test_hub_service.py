@@ -6,7 +6,10 @@ import os
 import sqlite3
 import ssl
 import stat
+import subprocess
+import sys
 import threading
+import time
 import unittest
 from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -357,6 +360,93 @@ class HubServiceTest(unittest.TestCase):
             self.assertEqual(hub_scorecard.scorecard(old_db, TS, TS + 1)["rows"][0]["out"], 30)
         with closing(store.open_readonly(str(self.path))) as new_db:
             self.assertEqual(hub_scorecard.scorecard(new_db, TS, TS + 1)["rows"][0]["out"], 10)
+
+    def test_restore_second_process_writer_cannot_resurrect_discarded_wal(self):
+        """A second process blocked longer than restore never replays discarded WAL onto the backup."""
+        paths = os.pathsep.join(
+            (
+                str(Path(__file__).resolve().parent),
+                str(Path(hub_store.__file__).resolve().parent.parent),
+            )
+        )
+        env = dict(os.environ, PYTHONPATH=paths)
+
+        for mode in ("stale_batch", "valid_work"):
+            with self.subTest(mode=mode):
+                setup_hub(self)
+                self.backup_dir = self.path.parent / "backups"
+                with disk_free(20 * 1024**3):
+                    self.seed_basic()
+                    backup_file = Path(
+                        hub_service.backup(self.path, self.backup_dir, now=TS)["path"]
+                    )
+                accept(self.db, batch([call("x:c2", out=20)], first=2, revision=2))
+                self.close_live()
+
+                if mode == "stale_batch":
+                    code = (
+                        "import sys; from erg import hub_store; "
+                        "from test_hub_store import accept, batch, call; "
+                        "hub_store.MIN_FREE_BYTES = 0; "
+                        "db = hub_store.connect(sys.argv[1]); "
+                        "accept(db, batch([call('x:c3', out=50)], first=3, revision=3)); "
+                        "hub_store.close(db)"
+                    )
+                else:
+                    code = (
+                        "import sqlite3, sys; from erg import hub_store; "
+                        "from test_hub_store import TS, job; "
+                        "hub_store.MIN_FREE_BYTES = 0; "
+                        "db = sqlite3.connect(sys.argv[1], timeout=10); "
+                        "hub_store.accept_work(db, [job('j2', started_at=TS, finished_at=TS + 5)]); "
+                        "db.close()"
+                    )
+
+                procs = []
+
+                def launch_writer(**_kwargs):
+                    proc = subprocess.Popen(
+                        [sys.executable, "-c", code, str(self.path)],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        env=env,
+                    )
+                    procs.append(proc)
+                    # Let the second process open hub.db and block on the restore lock.
+                    time.sleep(0.3)
+
+                result = hub_service.restore(
+                    self.path,
+                    backup_file,
+                    discard_newer=True,
+                    before_swap=launch_writer,
+                    now=TS + 10,
+                )
+                _out, err = procs[0].communicate(timeout=15)
+                if mode == "stale_batch":
+                    self.assertNotEqual(procs[0].returncode, 0, "stale batch should not commit")
+                    self.assertIn("resync_required", err)
+                else:
+                    self.assertEqual(procs[0].returncode, 0, err)
+
+                with closing(store.open_readonly(str(self.path))) as new_db:
+                    self.assertEqual(new_db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                    self.assertEqual(
+                        new_db.execute("SELECT count(*), SUM(out) FROM calls").fetchall(), [(1, 10)]
+                    )
+                    self.assertEqual(
+                        new_db.execute("SELECT delivered_through FROM computers").fetchall(), [(1,)]
+                    )
+                    self.assertEqual(
+                        new_db.execute("SELECT count(*) FROM hub_jobs").fetchone()[0],
+                        1 if mode == "stale_batch" else 2,
+                    )
+                    self.assertFalse(hub_store.closing_enabled(new_db))
+                with closing(store.open_readonly(result["replaced_copy"])) as old_db:
+                    self.assertEqual(
+                        old_db.execute("SELECT count(*), SUM(out) FROM calls").fetchall(), [(2, 30)]
+                    )
 
     def test_backup_clock_set_back_keeps_new_backup_and_newest_real_data(self):
         """A clock set backward never prunes the backup just made and keeps newest real data."""
