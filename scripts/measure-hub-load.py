@@ -48,6 +48,8 @@ DISK_STOP = DISK_LIMIT - 1_000_000_000
 FREE_FLOOR = 40_000_000_000
 MEMORY_LIMIT = 512_000_000
 SEED_TIME_LIMIT = 45 * 60
+# Consecutive failed resource probes tolerated before the monitor gives up.
+PROBE_RETRIES = 3
 SEED_MACHINE = str(uuid.UUID(int=1, version=4))
 TOKENS = dict(fresh_in=12, cache_read=3, cache_write=0, out=5, reasoning=0)
 MODEL = "gpt-5.5"
@@ -59,13 +61,33 @@ class Workload:
     jobs: int = 20_000
     selected: int = 5_000
     seconds: int = 1800
-    senders: int = 8
+    # ADR-004's release gate: ten computers offer 100 calls a second between them,
+    # eight in large resend-shaped batches and two in small ones.
+    senders: int = 10
     batch: int = 500
-    pairs_per_minute: int = 50
-    score_interval: float = 5
-    rate: float = 0  # Calls offered per second by all senders, or 0 for as fast as possible.
+    pairs_per_minute: int = 10
+    score_interval: float = 10
+    rate: float = 100  # Calls offered per second by all senders, or 0 for as fast as possible.
     backup: bool = True
     free_at_start: int = START_FREE
+    small_senders: int = 2
+    small_batch: int = 50
+
+
+def sender_batches(profile):
+    """Batch size per computer: the last ``small_senders`` send the small batches."""
+    small = min(profile.small_senders, profile.senders)
+    return [
+        profile.small_batch if index >= profile.senders - small else profile.batch
+        for index in range(profile.senders)
+    ]
+
+
+def sender_interval(profile, sender_number):
+    """Seconds between this computer's batches so all senders offer profile.rate together."""
+    if not profile.rate:
+        return 0.0
+    return sender_batches(profile)[sender_number] * profile.senders / profile.rate
 
 
 CALLS_PER_JOB = 50
@@ -74,6 +96,8 @@ SPEED_CHECK = (
     Workload(
         2_700_000,
         seconds=600,
+        senders=8,
+        small_senders=0,
         batch=50,
         pairs_per_minute=0,
         score_interval=60,
@@ -84,6 +108,8 @@ SPEED_CHECK = (
     Workload(
         2_700_000,
         seconds=300,
+        senders=8,
+        small_senders=0,
         batch=50,
         pairs_per_minute=0,
         score_interval=60,
@@ -442,7 +468,8 @@ def request(action):
 def usage(client, enrollment, profile, sender_number, deadline, stop):
     samples = []
     first = 1
-    interval = profile.senders * profile.batch / profile.rate if profile.rate else 0
+    size = sender_batches(profile)[sender_number]
+    interval = sender_interval(profile, sender_number)
     due = time.monotonic() + sender_number * interval / profile.senders
     while time.monotonic() < deadline and not stop.is_set():
         if interval:
@@ -450,7 +477,7 @@ def usage(client, enrollment, profile, sender_number, deadline, stop):
                 break
             due += interval
         items = []
-        for offset in range(profile.batch):
+        for offset in range(size):
             seq = first + offset
             number = profile.calls + 1 + (seq - 1) * profile.senders + sender_number
             event = call(number, new_session(number, profile))
@@ -477,13 +504,13 @@ def usage(client, enrollment, profile, sender_number, deadline, stop):
             )
             samples.append(sample)
             if sample.result is not None:
-                sequences = list(range(first, first + profile.batch))
+                sequences = list(range(first, first + size))
                 if (
                     sample.result.get("batch_sha256") != digest
                     or sample.result.get("accepted_delivery_seqs") != sequences
                 ):
                     raise RuntimeError("invalid batch receipt")
-                first += profile.batch
+                first += size
                 break
             stop.wait(0.05)
     return samples, first - 1
@@ -611,6 +638,7 @@ def monitor(directory, scratch, shared, process, pid, until, stop, samples):
     peak_disk, min_free = occupied, free
     next_disk_sample = 0
     reason = None
+    failures = []
     while time.monotonic() < until:
         try:
             free = free_space(scratch)
@@ -634,13 +662,18 @@ def monitor(directory, scratch, shared, process, pid, until, stop, samples):
             min_free = min(min_free, error.free)
             reason = "disk safety stop"
             break
-        except (OSError, StopIteration, subprocess.SubprocessError):
-            reason = (
-                "hub exited during load"
-                if process.poll() is not None
-                else "resource monitor failed"
-            )
-            break
+        except (OSError, ValueError, KeyError, StopIteration, subprocess.SubprocessError) as error:
+            detail = f"{type(error).__name__}: {error}"
+            if process.poll() is not None:
+                reason = f"hub exited during load ({detail})"
+                break
+            # A single transient probe failure must not end the run; only repeated ones do.
+            failures.append(detail)
+            if len(failures) >= PROBE_RETRIES:
+                reason = "resource monitor failed: " + "; ".join(failures)
+                break
+        else:
+            failures.clear()
         stop.wait(0.2)
     if reason:
         stop.set()
@@ -731,13 +764,20 @@ def mixed(directory, profile, settings, process, shared):
         work_results, score_results = work.result(), score.result()
     batches = [sample for results, _ in accepted for sample in results]
     acknowledged = sum(n for _, n in accepted)
-    timed_count = profile.batch * sum(
-        not sample.error and sample.completed <= until for sample in batches
+    sizes = sender_batches(profile)
+    timed_count = sum(
+        size
+        for size, (results, _) in zip(sizes, accepted)
+        for sample in results
+        if not sample.error and sample.completed <= until
     )
     pre_backup = [row for row in samples if not row["backup_started"]]
     before = pre_backup[-1] if pre_backup else first
-    before_count = profile.batch * sum(
-        not sample.error and sample.completed <= before["at"] for sample in batches
+    before_count = sum(
+        size
+        for size, (results, _) in zip(sizes, accepted)
+        for sample in results
+        if not sample.error and sample.completed <= before["at"]
     )
     before_bytes = before["write_bytes"] - first["write_bytes"]
 
@@ -908,7 +948,7 @@ def main():
         parser.error("runs must be positive")
     mode = "smoke" if args.smoke else "speed" if args.speed else "adr"
     profiles = dict(
-        smoke=[Workload(50000, 112, 28, 6, 8, 500, 50, 0.5)] * args.runs,
+        smoke=[Workload(50000, 112, 28, 6, 8, 500, 50, 0.5, small_senders=0)] * args.runs,
         speed=SPEED_CHECK,
         adr=[Workload()] * args.runs,
     )[mode]
