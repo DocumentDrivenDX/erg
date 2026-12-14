@@ -37,6 +37,7 @@ the caller's ``rejects`` list so its source degrades while every other row
 and source still collects.
 """
 
+import math
 from typing import Any, Dict
 
 from . import accounting
@@ -66,6 +67,8 @@ def _hostile(value):
             return True
     elif isinstance(value, int) and not isinstance(value, bool):
         return not INT64_MIN <= value <= INT64_MAX
+    elif isinstance(value, float):
+        return not math.isfinite(value) or not INT64_MIN <= value <= INT64_MAX
     return False
 
 
@@ -96,7 +99,11 @@ def _minutes(window):
     # A zero or negative window length is not a reading; fizeau's Gemini
     # parser leaves WindowMinutes unset and Claude extra usage writes 0.
     value = accounting.number(window.get("window_minutes"))
-    return None if value is None or value <= 0 else value
+    if value is None or value <= 0:
+        return None
+    if isinstance(value, float) and value.is_integer() and INT64_MIN <= value <= INT64_MAX:
+        return int(value)
+    return value
 
 
 def _row(tool, plan, limit_id, window, ts, position) -> Dict[str, Any]:
@@ -168,7 +175,7 @@ def events(caches, ts, rejects=None):
             minutes = _minutes(window)
             reset = _reset_unix(window)
             retained = (plan, limit_id, name, used, minutes, reset)
-            if any(_hostile(value) for value in retained):
+            if any(_hostile(value) for value in retained) or isinstance(minutes, float):
                 # Reject before emitting a row; the caller degrades its source.
                 if rejects is not None:
                     rejects.append((tool, position))

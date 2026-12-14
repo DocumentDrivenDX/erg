@@ -310,7 +310,8 @@ class FizeauQuotaCaches(unittest.TestCase):
 
     def test_oversized_integers_reject_windows_and_degrade_source(self):
         # Integers past SQLite's signed 64-bit domain overflow the INTEGER
-        # bind; each such window is rejected instead of crashing collection.
+        # bind; each such window is rejected instead of crashing collection,
+        # while an out-of-range resets_at_unix clamps to null.
         self.write_cache(
             "claude",
             snapshot(
@@ -324,12 +325,14 @@ class FizeauQuotaCaches(unittest.TestCase):
         )
         self.write_cache("gemini", snapshot())
         rows, _ = self.run_collect()
+        quota = self.quota(rows)
         self.assertEqual(
-            [(r["tool"], r["window"]) for r in self.quota(rows)],
-            [("claude", "weekly"), ("gemini", "5h")],
+            [(r["tool"], r["window"]) for r in quota],
+            [("claude", "5h"), ("claude", "weekly"), ("gemini", "5h")],
         )
+        self.assertIsNone(quota[0]["resets_at"])
         status = self.source_row(rows)
-        self.assertEqual((status["files"], status["errors"]), (2, 3))
+        self.assertEqual((status["files"], status["errors"]), (2, 2))
         self.assertEqual(status["status"], "partial")
 
     def test_sync_one_survives_hostile_caches(self):

@@ -317,6 +317,60 @@ class FizeauQuota(unittest.TestCase):
         self.assertIsNone(big_clock["resets_at"])
         self.assertEqual(rejects, [("claude", 0), ("claude", 3), ("claude", 4)])
 
+    def test_huge_float_is_rejected(self):
+        rejects = []
+        rows = fizeau_quota.events(
+            {
+                "claude": {
+                    "windows": [
+                        {"name": "5h", "used_percent": 1e308},
+                        {"name": "ok", "used_percent": 12.5},
+                    ]
+                }
+            },
+            TS,
+            rejects,
+        )
+        self.assertEqual([r["window"] for r in rows], ["ok"])
+        self.assertEqual(rows[0]["used_percent"], 12.5)
+        self.assertEqual(rejects, [("claude", 0)])
+
+    def test_float_past_int64_domain_is_rejected(self):
+        rejects = []
+        rows = fizeau_quota.events(
+            {
+                "claude": {
+                    "windows": [
+                        {"name": "5h", "used_percent": float(2**64)},
+                        {"name": "7d", "window_minutes": float(2**64)},
+                        {"name": "ok", "used_percent": 2.0},
+                    ]
+                }
+            },
+            TS,
+            rejects,
+        )
+        self.assertEqual([r["window"] for r in rows], ["ok"])
+        self.assertEqual(rejects, [("claude", 0), ("claude", 1)])
+
+    def test_fractional_window_minutes_is_rejected(self):
+        rejects = []
+        rows = fizeau_quota.events(
+            {
+                "claude": {
+                    "windows": [
+                        {"name": "5h", "window_minutes": 1.5, "used_percent": 1.0},
+                        {"name": "ok", "window_minutes": 300.0, "used_percent": 2.0},
+                    ]
+                }
+            },
+            TS,
+            rejects,
+        )
+        self.assertEqual([r["window"] for r in rows], ["ok"])
+        self.assertEqual(rows[0]["window_minutes"], 300)
+        self.assertEqual(rejects, [("claude", 0)])
+
     def test_hostile_plan_degrades_every_window(self):
         # The plan label rides on every row of a cache, so one hostile label
         # drops all of that cache's windows and reports each position.
