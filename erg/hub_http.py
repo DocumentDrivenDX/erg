@@ -164,13 +164,14 @@ class Handler(BaseHTTPRequestHandler):
             self.server.waiting_batches.release()
 
     def _post(self, path, length, grant):
-        if path == "/v1/batches":
-            with self._batch_turn():
-                reply = self._accept(path, length, grant)
-        else:
-            reply = self._accept(path, length, grant)
-        self.server.ensure_checkpoint_progress()
-        return reply
+        self.server.before_write()
+        try:
+            if path == "/v1/batches":
+                with self._batch_turn():
+                    return self._accept(path, length, grant)
+            return self._accept(path, length, grant)
+        finally:
+            self.server.note_write()
 
     def _accept(self, path, length, grant):
         if path == "/v1/batches":
@@ -299,7 +300,6 @@ class Server(ThreadingHTTPServer):
         self._checkpoint_started = False
         self._write_seq = 1
         self._checkpointed_seq = 0
-        self._last_checkpoint_frames = 0
         self._last_checkpoint_at = None
         self._last_fallback_at = -CHECKPOINT_FALLBACK_INTERVAL
         self._readers_lock = threading.Lock()
@@ -361,16 +361,14 @@ class Server(ThreadingHTTPServer):
 
     def _record_checkpoint(self, result, *, seq=None, truncated=False):
         busy = bool(result.get("busy") or result.get("state") == "busy")
+        if busy:
+            return
         frames = result.get("frames", 0)
         done = result.get("checkpointed", 0)
         with self._checkpoint_lock:
-            progressed = (truncated and not busy) or done > self._last_checkpoint_frames
-            if done > 0 and seq is not None and seq != self._checkpointed_seq:
-                progressed = True
-            if progressed:
+            if truncated or done > 0:
                 self._last_checkpoint_at = time.time()
-            self._last_checkpoint_frames = 0 if (truncated and not busy) else done
-            if seq is not None and not busy and done >= frames:
+            if seq is not None and (truncated or done >= frames):
                 self._checkpointed_seq = seq
 
     def _start_checkpoint_worker(self):
@@ -384,10 +382,11 @@ class Server(ThreadingHTTPServer):
             self._checkpoint_started = True
             thread.start()
 
-    def ensure_checkpoint_progress(self):
+    def note_write(self):
         with self._checkpoint_lock:
             self._write_seq += 1
-            seq = self._write_seq
+
+    def before_write(self):
         if self._checkpoint_started and not self._checkpoint_stop.is_set():
             thread = self._checkpoint_thread
             if thread is None or not thread.is_alive():
@@ -399,9 +398,10 @@ class Server(ThreadingHTTPServer):
             if now - self._last_fallback_at < CHECKPOINT_FALLBACK_INTERVAL:
                 return
             self._last_fallback_at = now
+            seq = self._write_seq
         try:
             result = hub_store.bounded_checkpoint(
-                self.writer, timeout_ms=CHECKPOINT_FALLBACK_TIMEOUT_MS
+                self.database, timeout_ms=CHECKPOINT_FALLBACK_TIMEOUT_MS
             )
         except sqlite3.Error:
             return
@@ -429,22 +429,30 @@ class Server(ThreadingHTTPServer):
         The group scan reads its own snapshot. This writer stays behind the write lock.
         """
         with self._closing_lock:
-            return hub_store.close_expired(self.writer, now, self.card)
+            self.before_write()
+            try:
+                return hub_store.close_expired(self.writer, now, self.card)
+            finally:
+                self.note_write()
 
     def run_daily_closing(self):
         """Run one clock-checked daily closing pass, skipping if one is already running."""
         if not self._closing_lock.acquire(blocking=False):
             return dict(ran=False, closed=0, skip_reason="already_running")
         try:
-            return hub_store.run_daily_closing(
-                self.writer,
-                now=time.time(),
-                monotonic=time.monotonic(),
-                start_wall=self.start_wall,
-                start_monotonic=self.start_monotonic,
-                card=self.card,
-                stop=self._closing_stop,
-            )
+            self.before_write()
+            try:
+                return hub_store.run_daily_closing(
+                    self.writer,
+                    now=time.time(),
+                    monotonic=time.monotonic(),
+                    start_wall=self.start_wall,
+                    start_monotonic=self.start_monotonic,
+                    card=self.card,
+                    stop=self._closing_stop,
+                )
+            finally:
+                self.note_write()
         finally:
             self._closing_lock.release()
 

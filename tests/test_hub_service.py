@@ -141,7 +141,15 @@ class HubServiceTest(unittest.TestCase):
         with patch.object(hub_service.os, "fsync", side_effect=fail_dir_fsync):
             with self.assertRaises(OSError):
                 hub_service.backup(self.path, self.backup_dir, now=TS)
-        self.assertGreaterEqual(len(calls), 2)
+        self.assertGreaterEqual(len(calls), 1)
+        # Creating a missing backup directory also fsyncs its parent.
+        self.assertTrue(self.backup_dir.is_dir())
+        with patch.object(hub_service, "_fsync_dir", wraps=hub_service._fsync_dir) as fsync_dir:
+            fresh_dir = self.backup_dir / "nested" / "copies"
+            hub_service.backup(self.path, fresh_dir, now=TS + 1)
+        synced = [call.args[0] for call in fsync_dir.call_args_list]
+        self.assertIn(self.backup_dir, synced)
+        self.assertIn(self.backup_dir / "nested", synced)
 
     def test_backup_pins_snapshot_for_copy_only_and_excludes_later_writes(self):
         """Backup pins a snapshot only for the one-step copy and excludes writes committed after."""

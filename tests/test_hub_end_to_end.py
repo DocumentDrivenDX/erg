@@ -315,46 +315,76 @@ class HubAdmissionTest(HubServerCase):
         self.assertIsNotNone(status["last_checkpoint_at"])
 
     def test_dead_checkpoint_worker_restarts_on_write_and_runs_bounded_fallback(self):
+        self.append(call("x:seed-wal"))
+        self.send()
         dead = threading.Thread(target=lambda: None)
         dead.start()
         dead.join()
         self.server._checkpoint_thread = dead
-        self.append(call())
-        with patch.object(hub_http, "CHECKPOINT_HARD_WAL_BYTES", 1):
+        seen_before_accept = []
+        real_accept = hub_store.accept_batch
+
+        def record_wal_before_accept(*args, **kwargs):
+            seen_before_accept.append(self.server._wal_bytes())
+            return real_accept(*args, **kwargs)
+
+        self.append(call("x:after-dead"))
+        with patch.object(hub_http, "CHECKPOINT_HARD_WAL_BYTES", 1), patch.object(
+            hub_store, "accept_batch", side_effect=record_wal_before_accept
+        ):
             self.send()
         self.assertIsNot(self.server._checkpoint_thread, dead)
         self.assertTrue(self.server._checkpoint_thread.is_alive())
-        status = self.healthz()
-        self.assertEqual(status["wal_bytes"], 0)
-        self.assertIsNotNone(status["last_checkpoint_at"])
+        self.assertEqual(seen_before_accept, [0])
+        self.assertIsNotNone(self.healthz()["last_checkpoint_at"])
 
     def test_pinned_reader_bounds_and_rate_limits_fallback_until_released(self):
         with closing(store.open_readonly(str(self.hub))) as reader:
             reader.execute("BEGIN")
             reader.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            self.append(call("x:pinned-1"))
+            self.send()
             with patch.object(hub_http, "CHECKPOINT_HARD_WAL_BYTES", 1), patch.object(
                 hub_http, "CHECKPOINT_FALLBACK_INTERVAL", 60.0
             ), patch.object(hub_http, "CHECKPOINT_FALLBACK_TIMEOUT_MS", 20):
-                self.append(call("x:pinned-1"))
-                self.send()
-                pinned_status = self.healthz()
-                self.assertGreater(pinned_status["wal_bytes"], 0)
-                self.assertIsNone(pinned_status["last_checkpoint_at"])
                 with patch.object(
                     hub_store, "bounded_checkpoint", wraps=hub_store.bounded_checkpoint
                 ) as fallback:
                     self.append(call("x:pinned-2"))
                     self.send()
-                self.assertEqual(fallback.call_count, 0)
+                    self.assertEqual(fallback.call_count, 1)
+                    pinned_status = self.healthz()
+                    self.assertGreater(pinned_status["wal_bytes"], 0)
+                    self.assertIsNone(pinned_status["last_checkpoint_at"])
+                    self.append(call("x:pinned-3"))
+                    self.send()
+                    self.assertEqual(fallback.call_count, 1)
+                    self.assertIsNone(self.healthz()["last_checkpoint_at"])
             reader.rollback()
         with self.server._checkpoint_lock:
             self.server._last_fallback_at = -hub_http.CHECKPOINT_FALLBACK_INTERVAL
-        with patch.object(hub_http, "CHECKPOINT_HARD_WAL_BYTES", 1):
+        seen_before_accept = []
+        real_accept = hub_store.accept_batch
+
+        def record_wal_before_accept(*args, **kwargs):
+            seen_before_accept.append(self.server._wal_bytes())
+            return real_accept(*args, **kwargs)
+
+        with patch.object(hub_http, "CHECKPOINT_HARD_WAL_BYTES", 1), patch.object(
+            hub_store, "accept_batch", side_effect=record_wal_before_accept
+        ):
             self.append(call("x:released"))
             self.send()
-        released_status = self.healthz()
-        self.assertEqual(released_status["wal_bytes"], 0)
-        self.assertIsNotNone(released_status["last_checkpoint_at"])
+        self.assertEqual(seen_before_accept, [0])
+        self.assertIsNotNone(self.healthz()["last_checkpoint_at"])
+
+    def test_closing_writes_mark_wal_dirty_for_checkpoint(self):
+        with self.server._checkpoint_lock:
+            self.server._checkpointed_seq = self.server._write_seq
+            before_seq = self.server._write_seq
+        self.server.run_daily_closing()
+        with self.server._checkpoint_lock:
+            self.assertGreater(self.server._write_seq, before_seq)
 
 
 class HubWireTest(HubServerCase):

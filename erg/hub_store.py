@@ -88,18 +88,12 @@ def close(db):
         db.close()
 
 
-def bounded_checkpoint(db, *, timeout_ms=250):
-    """Run a short blocking TRUNCATE checkpoint inside the writer lock."""
-    with _WRITER:
-        if db.in_transaction:
-            raise ValueError("checkpoint requires an idle connection")
-        timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
-        try:
-            db.execute(f"PRAGMA busy_timeout={int(timeout_ms)}")
-            busy, frames, done = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-            return dict(busy=bool(busy), frames=frames, checkpointed=done)
-        finally:
-            db.execute(f"PRAGMA busy_timeout={int(timeout)}")
+def bounded_checkpoint(database, *, timeout_ms=250):
+    """Run a short blocking TRUNCATE checkpoint on its own connection so _WRITER stays free."""
+    with closing(sqlite3.connect(os.path.realpath(database), timeout=timeout_ms / 1000.0)) as db:
+        db.execute(f"PRAGMA busy_timeout={int(timeout_ms)}")
+        busy, frames, done = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        return dict(busy=bool(busy), frames=frames, checkpointed=done)
 
 
 def initialize(path, card=None):
