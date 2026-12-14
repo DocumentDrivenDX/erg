@@ -92,6 +92,11 @@ class ClickHouseClientTest(unittest.TestCase):
 
         self.mock.next_body = ch.encode_calls([row])
         self.assertEqual(self.client.query_calls("session = 99"), [row])
+        self.assertIn(
+            b"FINAL WHERE (session = 99) AND is_deleted = 0 FORMAT RowBinary",
+            self.mock.requests[-1][1],
+        )
+        self.assertEqual(self.client.query_calls("session = 99", include_deleted=True), [row])
         self.assertIn(b"FINAL WHERE session = 99 FORMAT RowBinary", self.mock.requests[-1][1])
 
     def test_retries_stale_keepalive_and_maps_errors_to_hub_503(self):

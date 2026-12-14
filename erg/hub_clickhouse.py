@@ -6,6 +6,7 @@ import re
 import struct
 import threading
 import urllib.parse
+from datetime import datetime, timezone
 from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence
 
 from .hub_fields import HubError
@@ -43,6 +44,7 @@ CALLS_COLUMNS = (
     "cache_write_5m",
     "cache_write_1h",
     "apart",
+    "is_deleted",
 )
 
 ASYNC_INSERT_PARAMS = {
@@ -54,7 +56,7 @@ ASYNC_INSERT_PARAMS = {
 
 
 class CallRow(NamedTuple):
-    """Exact 19-column calls record matching ClickHouse RowBinary column order."""
+    """Exact 20-column calls record matching ClickHouse RowBinary column order."""
 
     call_key: bytes
     computer: int
@@ -75,6 +77,7 @@ class CallRow(NamedTuple):
     cache_write_5m: Optional[int]
     cache_write_1h: Optional[int]
     apart: int
+    is_deleted: int = 0
 
 
 def _ident(name: str) -> str:
@@ -89,6 +92,12 @@ def version_key(generation: int, revision: int) -> int:
     return (generation << VER_SHIFT) | revision
 
 
+def partition_key(ts: int) -> int:
+    clamped = ts if ts < 4294967295 else 4294967295
+    dt = datetime.fromtimestamp(clamped, timezone.utc)
+    return dt.year * 100 + dt.month
+
+
 def calls_ddl(database: str = DATABASE, table: str = CALLS_TABLE) -> str:
     db, tbl = _ident(database), _ident(table)
     return (
@@ -98,9 +107,10 @@ def calls_ddl(database: str = DATABASE, table: str = CALLS_TABLE) -> str:
         "kind Nullable(UInt8), usage_kind Nullable(UInt8), "
         "fresh_in Nullable(UInt64), cache_read Nullable(UInt64), cache_write Nullable(UInt64), "
         "out Nullable(UInt64), reasoning Nullable(UInt64), "
-        "cache_write_5m Nullable(UInt64), cache_write_1h Nullable(UInt64), apart UInt8"
+        "cache_write_5m Nullable(UInt64), cache_write_1h Nullable(UInt64), "
+        "apart UInt8, is_deleted UInt8"
         ") ENGINE = ReplacingMergeTree(ver) "
-        "PARTITION BY toYYYYMM(toDateTime(if(ts < 4294967295, ts, 4294967295))) "
+        "PARTITION BY toYYYYMM(toDateTime(if(ts < 4294967295, ts, 4294967295), 'UTC')) "
         "ORDER BY (session, call_key, computer)"
     )
 
@@ -110,6 +120,8 @@ def encode_call_row(row: CallRow) -> bytes:
         raise ValueError("call_key and content_hash must be exact 32-byte digests")
     if row.apart not in (0, 1):
         raise ValueError("apart must be 0 or 1")
+    if row.is_deleted not in (0, 1):
+        raise ValueError("is_deleted must be 0 or 1")
     parts = [
         _HEAD.pack(
             row.call_key,
@@ -136,6 +148,7 @@ def encode_call_row(row: CallRow) -> bytes:
     ):
         parts.append(b"\x01" if opt_u64 is None else _OPT_U64.pack(0, opt_u64))
     parts.append(_U8.pack(row.apart))
+    parts.append(_U8.pack(row.is_deleted))
     return b"".join(parts)
 
 
@@ -181,6 +194,12 @@ def decode_calls(raw: bytes) -> List[CallRow]:
         if apart not in (0, 1):
             raise ValueError("invalid RowBinary apart value")
         pos += 1
+        if pos >= total:
+            raise ValueError("truncated RowBinary is_deleted flag")
+        is_deleted = view[pos]
+        if is_deleted not in (0, 1):
+            raise ValueError("invalid RowBinary is_deleted value")
+        pos += 1
         rows.append(
             CallRow(
                 key,
@@ -202,6 +221,7 @@ def decode_calls(raw: bytes) -> List[CallRow]:
                 cache_write_5m,
                 cache_write_1h,
                 apart,
+                is_deleted,
             )
         )
     return rows
@@ -323,9 +343,10 @@ class ClickHouseClient:
         raw = self.request(body=body).decode("utf-8")
         return [line.split("\t") for line in raw.splitlines() if line]
 
-    def query_calls(self, where_sql: str) -> List[CallRow]:
+    def query_calls(self, where_sql: str, *, include_deleted: bool = False) -> List[CallRow]:
         cols = ",".join(CALLS_COLUMNS)
-        sql = f"SELECT {cols} FROM {self.database}.{self.table} FINAL WHERE {where_sql} FORMAT RowBinary"
+        predicate = where_sql if include_deleted else f"({where_sql}) AND is_deleted = 0"
+        sql = f"SELECT {cols} FROM {self.database}.{self.table} FINAL WHERE {predicate} FORMAT RowBinary"
         return decode_calls(self.request(body=sql.encode("utf-8")))
 
     def close(self) -> None:

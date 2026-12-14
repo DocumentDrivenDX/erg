@@ -48,11 +48,14 @@ class RowBinaryTest(unittest.TestCase):
             cache_write_5m=None,
             cache_write_1h=None,
             apart=1,
+            is_deleted=1,
         )
         encoded = ch.encode_calls([r1, r2])
         self.assertEqual(ch.decode_calls(encoded), [r1, r2])
-        # Verify binary 32-byte hashes (no 64-byte hex expansion): 112-byte head + 26 trailing bytes.
-        self.assertEqual(len(ch.encode_call_row(r2)), 112 + 1 + 1 + 1 + 9 + 1 + 9 + 1 + 1 + 1 + 1)
+        # Verify binary 32-byte hashes (no 64-byte hex expansion): 112-byte head + 27 trailing bytes.
+        self.assertEqual(
+            len(ch.encode_call_row(r2)), 112 + 1 + 1 + 1 + 9 + 1 + 9 + 1 + 1 + 1 + 1 + 1
+        )
 
     def test_validation_rejects_bad_digests_apart_and_truncated_input(self):
         with self.assertRaises(ValueError):
@@ -61,6 +64,8 @@ class RowBinaryTest(unittest.TestCase):
             ch.encode_call_row(sample_row(content_hash=b"x" * 64))
         with self.assertRaises(ValueError):
             ch.encode_call_row(sample_row(apart=2))
+        with self.assertRaises(ValueError):
+            ch.encode_call_row(sample_row(is_deleted=2))
         raw = ch.encode_call_row(sample_row())
         with self.assertRaises(ValueError):
             ch.decode_calls(raw[:-1])
@@ -78,7 +83,12 @@ class RowBinaryTest(unittest.TestCase):
         ddl = ch.calls_ddl("erg_hub", "calls")
         self.assertIn("call_key FixedString(32)", ddl)
         self.assertIn("content_hash FixedString(32)", ddl)
+        self.assertIn("is_deleted UInt8", ddl)
+        self.assertIn("'UTC'", ddl)
         self.assertIn("ENGINE = ReplacingMergeTree(ver)", ddl)
         self.assertIn("ORDER BY (session, call_key, computer)", ddl)
+        self.assertEqual(ch.partition_key(1769903999), 202601)
+        self.assertEqual(ch.partition_key(1769904000), 202602)
+        self.assertEqual(ch.partition_key(5000000000), 210602)
         with self.assertRaises(ValueError):
             ch.calls_ddl("bad;drop", "calls")
