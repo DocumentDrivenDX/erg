@@ -344,6 +344,7 @@ class HubAdmissionTest(HubServerCase):
             reader.execute("SELECT count(*) FROM sqlite_master").fetchone()
             self.append(call("x:pinned-1"))
             self.send()
+            self.assertEqual(self.receipt_count(), 1)
             with patch.object(hub_http, "CHECKPOINT_HARD_WAL_BYTES", 1), patch.object(
                 hub_http, "CHECKPOINT_FALLBACK_INTERVAL", 60.0
             ), patch.object(hub_http, "CHECKPOINT_FALLBACK_TIMEOUT_MS", 20):
@@ -351,15 +352,24 @@ class HubAdmissionTest(HubServerCase):
                     hub_store, "bounded_checkpoint", wraps=hub_store.bounded_checkpoint
                 ) as fallback:
                     self.append(call("x:pinned-2"))
-                    self.send()
+                    with self.assertRaises(delivery_client.DeliveryError) as raised:
+                        self.send()
+                    self.assertEqual(
+                        (raised.exception.code, raised.exception.reason), (503, "unavailable")
+                    )
                     self.assertEqual(fallback.call_count, 1)
+                    self.assertEqual(self.receipt_count(), 1)
                     pinned_status = self.healthz()
                     self.assertGreater(pinned_status["wal_bytes"], 0)
                     self.assertIsNone(pinned_status["last_checkpoint_at"])
-                    self.append(call("x:pinned-3"))
-                    self.send()
+                    self.assertIsNotNone(pinned_status["last_checkpoint_attempt_at"])
+                    with self.assertRaises(delivery_client.DeliveryError) as work_err:
+                        self.work()
+                    self.assertEqual(
+                        (work_err.exception.code, work_err.exception.reason), (503, "unavailable")
+                    )
                     self.assertEqual(fallback.call_count, 1)
-                    self.assertIsNone(self.healthz()["last_checkpoint_at"])
+                    self.assertEqual(self.receipt_count(), 1)
             reader.rollback()
         with self.server._checkpoint_lock:
             self.server._last_fallback_at = -hub_http.CHECKPOINT_FALLBACK_INTERVAL
@@ -373,9 +383,31 @@ class HubAdmissionTest(HubServerCase):
         with patch.object(hub_http, "CHECKPOINT_HARD_WAL_BYTES", 1), patch.object(
             hub_store, "accept_batch", side_effect=record_wal_before_accept
         ):
-            self.append(call("x:released"))
             self.send()
+        self.assertEqual(self.receipt_count(), 2)
         self.assertEqual(seen_before_accept, [0])
+        self.assertIsNotNone(self.healthz()["last_checkpoint_at"])
+
+    def test_partial_passive_checkpoint_does_not_advance_last_checkpoint_at(self):
+        self.append(call("x:b1"))
+        self.send()
+        with closing(store.open_readonly(str(self.hub))) as reader:
+            reader.execute("BEGIN")
+            self.assertEqual(reader.execute("SELECT count(*) FROM calls").fetchone()[0], 1)
+            self.append(call("x:b2"))
+            self.send()
+            with closing(sqlite3.connect(os.path.realpath(self.hub), timeout=30)) as ckpt:
+                partial = store.passive_checkpoint(ckpt)
+            self.assertLess(partial["checkpointed"], partial["frames"])
+            self.server._record_checkpoint(partial, seq=2)
+            status = self.healthz()
+            self.assertIsNone(status["last_checkpoint_at"])
+            self.assertIsNotNone(status["last_checkpoint_attempt_at"])
+            reader.rollback()
+        with closing(sqlite3.connect(os.path.realpath(self.hub), timeout=30)) as ckpt:
+            complete = store.passive_checkpoint(ckpt)
+        self.assertEqual(complete["checkpointed"], complete["frames"])
+        self.server._record_checkpoint(complete, seq=2)
         self.assertIsNotNone(self.healthz()["last_checkpoint_at"])
 
     def test_closing_writes_mark_wal_dirty_for_checkpoint(self):

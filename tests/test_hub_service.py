@@ -129,27 +129,33 @@ class HubServiceTest(unittest.TestCase):
 
     def test_backup_raises_when_directory_fsync_fails_after_rename(self):
         self.seed_basic()
-        real_fsync = hub_service.os.fsync
-        calls = []
+        real_replace = hub_service.os.replace
+        real_fsync_dir = hub_service._fsync_dir
+        renamed = []
 
-        def fail_dir_fsync(fd):
-            calls.append(fd)
-            if stat.S_ISDIR(os.fstat(fd).st_mode):
-                raise OSError(5, "simulated directory fsync error")
-            return real_fsync(fd)
+        def track_replace(src, dst):
+            real_replace(src, dst)
+            renamed.append((src, dst))
 
-        with patch.object(hub_service.os, "fsync", side_effect=fail_dir_fsync):
+        def fail_post_rename_dir_fsync(path):
+            if renamed:
+                raise OSError(5, "simulated post-rename directory fsync error")
+            return real_fsync_dir(path)
+
+        with patch.object(hub_service.os, "replace", side_effect=track_replace), patch.object(
+            hub_service, "_fsync_dir", side_effect=fail_post_rename_dir_fsync
+        ):
             with self.assertRaises(OSError):
                 hub_service.backup(self.path, self.backup_dir, now=TS)
-        self.assertGreaterEqual(len(calls), 1)
-        # Creating a missing backup directory also fsyncs its parent.
-        self.assertTrue(self.backup_dir.is_dir())
-        with patch.object(hub_service, "_fsync_dir", wraps=hub_service._fsync_dir) as fsync_dir:
-            fresh_dir = self.backup_dir / "nested" / "copies"
-            hub_service.backup(self.path, fresh_dir, now=TS + 1)
-        synced = [call.args[0] for call in fsync_dir.call_args_list]
-        self.assertIn(self.backup_dir, synced)
-        self.assertIn(self.backup_dir / "nested", synced)
+        self.assertEqual(len(renamed), 1)
+        self.assertTrue(Path(renamed[0][1]).is_file())
+        # Ensuring the backup directory fsyncs its parent both on creation and on retry.
+        fresh_dir = self.backup_dir / "nested" / "copies"
+        for attempt in range(2):
+            with patch.object(hub_service, "_fsync_dir", wraps=hub_service._fsync_dir) as fsync_dir:
+                hub_service.backup(self.path, fresh_dir, now=TS + 1 + attempt)
+            synced = [call.args[0] for call in fsync_dir.call_args_list]
+            self.assertIn(fresh_dir.parent, synced)
 
     def test_backup_pins_snapshot_for_copy_only_and_excludes_later_writes(self):
         """Backup pins a snapshot only for the one-step copy and excludes writes committed after."""

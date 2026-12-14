@@ -301,6 +301,7 @@ class Server(ThreadingHTTPServer):
         self._write_seq = 1
         self._checkpointed_seq = 0
         self._last_checkpoint_at = None
+        self._last_checkpoint_attempt_at = None
         self._last_fallback_at = -CHECKPOINT_FALLBACK_INTERVAL
         self._readers_lock = threading.Lock()
         self._readers = []
@@ -353,22 +354,26 @@ class Server(ThreadingHTTPServer):
     def status(self):
         with self._checkpoint_lock:
             last_checkpoint_at = self._last_checkpoint_at
+            last_checkpoint_attempt_at = self._last_checkpoint_attempt_at
         return {
             "status": "ok",
             "wal_bytes": self._wal_bytes(),
             "last_checkpoint_at": last_checkpoint_at,
+            "last_checkpoint_attempt_at": last_checkpoint_attempt_at,
         }
 
     def _record_checkpoint(self, result, *, seq=None, truncated=False):
         busy = bool(result.get("busy") or result.get("state") == "busy")
-        if busy:
-            return
         frames = result.get("frames", 0)
         done = result.get("checkpointed", 0)
+        completed = not busy and (truncated or (frames > 0 and done == frames))
         with self._checkpoint_lock:
-            if truncated or done > 0:
-                self._last_checkpoint_at = time.time()
-            if seq is not None and (truncated or done >= frames):
+            self._last_checkpoint_attempt_at = time.time()
+            if completed:
+                self._last_checkpoint_at = self._last_checkpoint_attempt_at
+                if seq is not None:
+                    self._checkpointed_seq = seq
+            elif seq is not None and not busy and frames == 0:
                 self._checkpointed_seq = seq
 
     def _start_checkpoint_worker(self):
@@ -393,19 +398,24 @@ class Server(ThreadingHTTPServer):
                 self._start_checkpoint_worker()
         if self._wal_bytes() < CHECKPOINT_HARD_WAL_BYTES:
             return
+        run_fallback = False
         now = time.monotonic()
         with self._checkpoint_lock:
-            if now - self._last_fallback_at < CHECKPOINT_FALLBACK_INTERVAL:
-                return
-            self._last_fallback_at = now
-            seq = self._write_seq
-        try:
-            result = hub_store.bounded_checkpoint(
-                self.database, timeout_ms=CHECKPOINT_FALLBACK_TIMEOUT_MS
-            )
-        except sqlite3.Error:
-            return
-        self._record_checkpoint(result, seq=seq, truncated=True)
+            if now - self._last_fallback_at >= CHECKPOINT_FALLBACK_INTERVAL:
+                self._last_fallback_at = now
+                seq = self._write_seq
+                run_fallback = True
+        if run_fallback:
+            try:
+                result = hub_store.bounded_checkpoint(
+                    self.database, timeout_ms=CHECKPOINT_FALLBACK_TIMEOUT_MS
+                )
+            except sqlite3.Error:
+                pass
+            else:
+                self._record_checkpoint(result, seq=seq, truncated=True)
+        if self._wal_bytes() >= CHECKPOINT_HARD_WAL_BYTES:
+            raise HubError(503, "unavailable")
 
     def _checkpoint_loop(self):
         target = os.path.realpath(self.database)

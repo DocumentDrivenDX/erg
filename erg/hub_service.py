@@ -93,15 +93,9 @@ def _unique_path(directory, stem, suffix):
 
 
 def _ensure_private_dir(path):
-    missing = []
-    probe = path
-    while not probe.exists() and probe != probe.parent:
-        missing.append(probe)
-        probe = probe.parent
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(path, 0o700)
-    for created in reversed(missing):
-        _fsync_dir(created.parent)
+    _fsync_dir(path.parent)
 
 
 def _create_private_file(path):
