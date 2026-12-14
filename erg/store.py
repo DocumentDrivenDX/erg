@@ -443,6 +443,15 @@ def ingest(db, lines, machine=None, transaction=True):
                         )
                         assignments.append(c + "=" + value)
                     sql += " ON CONFLICT(machine,uid) DO UPDATE SET " + ",".join(assignments)
+                elif t == "quota":
+                    sql += (
+                        " ON CONFLICT(machine,uid) DO UPDATE SET "
+                        + ",".join(c + "=excluded." + c for c in cols[1:])
+                        + " WHERE "
+                        + " OR ".join(
+                            "quota_events." + c + " IS NOT excluded." + c for c in cols[1:]
+                        )
+                    )
                 else:
                     sql = sql.replace("INSERT INTO", "INSERT OR REPLACE INTO")
                 values = [

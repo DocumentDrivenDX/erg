@@ -369,7 +369,9 @@ def main(argv=None):
     ac = sub.add_parser(
         "accounts", help="inspect discovered identity/quotas or import evolving billing metadata"
     )
-    ac.add_argument("action", choices=["status", "import", "capture-hook", "backfill"])
+    ac.add_argument(
+        "action", choices=["status", "import", "import-quota", "capture-hook", "backfill"]
+    )
     ac.add_argument("--file")
     ac.add_argument("--tool")
     service = sub.add_parser(
@@ -456,6 +458,17 @@ def main(argv=None):
                 from . import routes
 
                 print(json.dumps(routes.backfill(db)))
+            elif a.action == "import-quota":
+                from . import quota_import
+
+                if not a.file:
+                    ap.error("accounts import-quota requires --file")
+                try:
+                    with open(a.file, "rb") as file:
+                        imported = quota_import.ingest(db, file)
+                except ValueError as error:
+                    ap.error(str(error))
+                print(json.dumps(dict(imported=imported)))
             elif a.action == "import":
                 if not a.file:
                     ap.error("accounts import requires --file")
