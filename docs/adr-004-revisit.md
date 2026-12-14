@@ -61,3 +61,22 @@ Pass and reopen ADR-004 for ClickHouse hybrid only if **all** hold across the 5-
 - **Throughput & accuracy:** ≥100 calls/s, 0 unaccepted batches, exact scorecard totals (including after mid-batch kill + retry).
 - **Latency (2× margin):** batch p99 **< 2.5 s** (gate 5 s), scorecard p95 **< 1.0 s** (gate 2 s), work p95 **< 0.5 s**.
 - **Resources & ops:** Combined RSS **< 1.5 GB** on 2 GB cap (or **< 450 MB** on 512 MB), disk writes **< 5 KB/call**, bounded parts (no "too many parts" errors), and 40k-row delete + online `BACKUP` finish within 5 minutes without stalling writes.
+
+## 5. Measured Spike Results (`forseti`, 2026-12-14)
+
+Executed `scripts/spike-hub-clickhouse.py` against `clickhouse/clickhouse-server:24.8` (`0.5 CPU`, `2 GB` RAM, system logs disabled) after verifying a quiet host (`iowait=0.04%` over 60 s, `load=0.42`, no compilers/heavy tests). Total `forseti` time: **338.1 s** (5m 38s). The 512 MB probe booted idle in `2.01 s` at `443.2 MB` RSS, confirming live load cannot fit 512 MB. Seeding 9,000,000 synthetic calls took `33.7 s` (`1.27 GB` on disk using 64-byte hex `FixedString(64)` keys/hashes, `10` parts) plus `5.21 MB` in SQLite `meta.db` (20k jobs/reviews).
+
+| Pass-bar criterion | Limit | Measured | Result |
+|---|---:|---:|---|
+| Sustained inserts/s (hub call shape) | ≥100 calls/s | **99.55 calls/s** (`30,000/30,000` in 301.34 s; 100.0 offered in 300 s, 0 failures) | Marginal tail (1.34 s join) |
+| Batch insert latency (p99) | < 2.5 s | **0.165 s** (p50 5.6 ms, p95 10.5 ms, max 0.393 s) | **PASS** (15× margin) |
+| Scorecard `FINAL` latency (5k jobs, p95) | < 1.0 s | **0.214 s** (30 queries, 0 failures, max 0.215 s) | **PASS** (4.7× margin) |
+| Work-queue writes & reads (p95) | < 0.5 s | **0.4 ms** write (50) / **0.4 ms** read (150), 0 failures | **PASS** (>1,000× margin) |
+| Combined RSS peak (2 GB cap) | < 1.5 GB | **1.10 GB** (CH RSS `1,050.6 MB`, cgroup anon `690.5 MB`, harness `47.8 MB`) | **PASS** |
+| Pre-backup disk writes/call | < 5 KB/call | **5.77 KB/call** (`104.5 MB` / 18,100 calls; 5.8× under SQLite's 33.3 KB/call) | **FAIL** (+15%) |
+| Active parts | Bounded | **12 max** (0 errors) | **PASS** |
+| 40k-row closing delete | Within 5 min | **0.395 s** (`40,000 -> 0` rows, 40k tombstones saved) | **PASS** |
+| Online `BACKUP TABLE` + SQLite | Within 5 min | **4.321 s** (`4.181 s` CH, `1.28 GB`) | **PASS** |
+| Exact totals & kill/replay dedup | Exact | `exact_totals=true` (`257,500`), `exact_after_replay=true` (`+125`) | **PASS** |
+
+**Verdict: Strict pass bar = FAIL (marginal); operationally promising.** Every latency, memory (under 2 GB), part-count, closing, backup, and dedup criterion passed with wide margin (5×–1,000×). The only substantive miss was pre-backup disk writes (`5.77 KB/call` vs `< 5 KB/call`, still 5.8× lower than SQLite's `33.3 KB/call`), inflated by storing 64-byte hex hashes instead of 32-byte binary `FixedString(32)` and including the mid-window 40k-row closing delete + background merges before backup. Cleanup: containers removed and scratch folder deleted (**3,449,504,955 bytes / 3.21 GiB freed**).
