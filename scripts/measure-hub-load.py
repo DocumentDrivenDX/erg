@@ -648,7 +648,10 @@ def run_gate(result):
         ("scorecards", 5, GATE_REQUEST_SECONDS),
         ("work", 5, GATE_REQUEST_SECONDS),
     ):
-        slowest = (result.get(field) or {}).get("percentile")
+        summary = result.get(field) or {}
+        if summary.get("unaccepted_tail") or summary.get("unaccepted_batches"):
+            return f"the slowest {percent}% of {field} included unaccepted batches"
+        slowest = summary.get("percentile")
         if slowest is None:
             return f"the run did not record the slowest {percent}% of {field}"
         if slowest >= limit:
@@ -894,11 +897,18 @@ def batch_summary(samples, batch_times, fraction):
 
     Each batch is timed from its first send until it is accepted, retries included,
     so a resent 503 does not erase a compliant batch's figure nor hand a non-compliant
-    run a None the gate cannot read. A batch never accepted carries ``inf`` and lands
-    in the slowest tail, counting as over the limit.
+    run a None the gate cannot read. A batch never accepted carries ``inf`` internally;
+    if the tail itself was unaccepted, report ``None`` and ``unaccepted_tail=True`` so
+    the JSON report stays valid while still failing the gate.
     """
+    tail = tail_percentile(batch_times, fraction)
+    unaccepted = sum(not math.isfinite(value) for value in batch_times)
+    unaccepted_tail = tail is not None and not math.isfinite(tail)
     return dict(
-        series_summary(samples, fraction), percentile=tail_percentile(batch_times, fraction)
+        series_summary(samples, fraction),
+        percentile=None if unaccepted_tail else tail,
+        unaccepted_tail=unaccepted_tail,
+        unaccepted_batches=unaccepted,
     )
 
 
@@ -1241,7 +1251,10 @@ def run_series(scratch, profiles, mode):
             print(f"starting run {index + 1}", file=sys.stderr, flush=True)
             result = run(directory, profile, template, mode == "adr")
             print(
-                json.dumps(dict(run=index + 1, mode=mode, rate=profile.rate, **result)),
+                json.dumps(
+                    dict(run=index + 1, mode=mode, rate=profile.rate, **result),
+                    allow_nan=False,
+                ),
                 flush=True,
             )
             # Any failed check ends the series non-zero: a gate shortfall, an

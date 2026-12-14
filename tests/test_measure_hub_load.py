@@ -494,6 +494,37 @@ class BatchTiming(unittest.TestCase):
         tail = harness.tail_percentile(batch_times, 0.99)
         self.assertGreaterEqual(tail, harness.GATE_BATCH_SECONDS)
 
+    def test_unaccepted_batch_tail_emits_valid_json_and_fails_gate(self):
+        profile = self.profile()
+        client = FakeBatchClient(profile.batch, always_fail=True)
+        samples, batch_times, offered, _acknowledged = harness.usage(
+            client, self.enrollment(), profile, 0, time.monotonic() + 0.3, threading.Event()
+        )
+        summary = harness.batch_summary(samples, batch_times, 0.99)
+        self.assertIsNone(summary["percentile"])
+        self.assertTrue(summary["unaccepted_tail"])
+        self.assertEqual(summary["unaccepted_batches"], len(batch_times))
+        report = dict(
+            totals={"exact": True},
+            exact_scorecards=True,
+            scorecards=dict(failures={}, percentile=0.3),
+            work=dict(failures={}, percentile=0.4),
+            acknowledged=offered,
+            offered=offered,
+            runtime=offered / harness.GATE_OFFERED_RATE,
+            batches=summary,
+            hwm=200_000_000,
+            memory=400_000_000,
+            wal=500_000_000,
+        )
+        encoded = json.dumps(dict(run=1, mode="adr", rate=100, **report), allow_nan=False)
+        parsed = json.loads(encoded)
+        self.assertIsNone(parsed["batches"]["percentile"])
+        self.assertTrue(parsed["batches"]["unaccepted_tail"])
+        verdict = harness.run_gate(report)
+        self.assertIsNotNone(verdict)
+        self.assertIn("unaccepted", verdict)
+
     def test_an_attempted_batch_stopped_before_send_counts_as_offered_and_unaccepted(self):
         profile = self.profile()
         stop = threading.Event()
