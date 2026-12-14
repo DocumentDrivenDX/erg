@@ -1,0 +1,102 @@
+# ClickHouse Hybrid Hub Build Plan
+
+Ordered work breakdown for implementing [ADR-005](helix/02-design/adr/ADR-005-clickhouse-hybrid-hub-store.md)
+(ClickHouse `ReplacingMergeTree` for `calls` + tiny local SQLite `meta.db` for receipts, work,
+and closing metadata, under a 1.5 GB combined memory cap and zero third-party Python runtime
+dependencies).
+
+Each job is scoped for one worker: **at most 5 files** and **~180–250 lines** of code change,
+passing `make quality` on its own before the next job lands. Model tiers: **Qwen4** for
+straightforward extraction, config, and mechanical cleanup; **Hydrogen** for protocol, query,
+crash-consistency, and harness implementation; **Codex sol** for hard correctness review on
+cross-store boundaries, exact scorecard parity, and release-gate sign-off.
+
+---
+
+## Ordered Worker Jobs
+
+### Job 1: Storage interface isolating the hub from the engine
+- **Model tier:** Hydrogen (implement) + **Codex sol** (review boundary and ADR-003 cycle/stdlib rules)
+- **Size:** ~200 LOC, 4 files
+- **Files to touch:** `erg/hub_backend.py` (new), `erg/hub_store.py`, `erg/hub_http.py`, `tests/test_hub_backend.py` (new)
+- **Spec:** Define a narrow `HubStore` interface (`initialize`, `accept_batch`, `accept_work`, `delivery_status`, `scorecard`, `close_expired`, `run_daily_closing`, `status`, `health`, `close`) so `hub_http.Server` and CLI never call SQLite primitives directly. Wrap the existing SQLite store behind this interface first so all current tests remain green and later jobs swap backends cleanly without touching HTTP framing or auth. Keep `erg/hub_backend.py` stdlib-only and acyclic.
+- **Proving tests:** `tests/test_hub_backend.py` (contract tests run against an adapter mock and the SQLite adapter) plus existing `tests/test_hub_end_to_end.py`.
+
+### Job 2: ClickHouse stdlib HTTP + `RowBinary` client and `calls` schema
+- **Model tier:** Hydrogen (implement) + Qwen4 (mock HTTP unit tests)
+- **Size:** ~240 LOC, 3 files
+- **Files to touch:** `erg/hub_clickhouse.py` (new), `tests/test_hub_clickhouse_client.py` (new), `tests/test_hub_rowbinary.py` (new)
+- **Spec:** Build a zero-dependency `http.client` client for loopback ClickHouse (`127.0.0.1:<port>`): connection reuse, timeouts, URL-encoded query parameters, `ping()`, and `HubError(503, "unavailable")` error mapping. Define the `calls` DDL (`ReplacingMergeTree(ver)`, `PARTITION BY toYYYYMM(toDateTime(ts))`, `ORDER BY (session, call_key, computer)`) with **binary `FixedString(32)`** for `call_key` and `content_hash` and `ver = (generation << 40) | revision`. Implement `struct`-based `RowBinary` serialization/deserialization for batched `async_insert=1&wait_for_async_insert=1` (`async_insert_busy_timeout_ms=200`) and parameterized `TabSeparated`/`RowBinary` reads.
+- **Proving tests:** `tests/test_hub_rowbinary.py` (round-trip binary encoding for all 19 columns, null/zero tokens, exact 32-byte keys, max uint64 boundaries) and `tests/test_hub_clickhouse_client.py` (fake loopback HTTP server verifying query params, retries/503 mapping, and timeout handling).
+
+### Job 3: Tiny SQLite `meta.db` store for receipts, work, sessions, and closing state
+- **Model tier:** Qwen4 (implement & tests)
+- **Size:** ~230 LOC, 3 files
+- **Files to touch:** `erg/hub_meta.py` (new), `erg/hub_prices.py`, `tests/test_hub_meta.py` (new)
+- **Spec:** Extract the small (<20 MB) transactional tables into `meta.db`: `computers`, `receipts`, `hub_jobs`, `hub_reviews`, `hub_job_sessions`, `sessions`, `session_copies`, `models`, `review_prices`, `review_models`, `closed_calls`, `closed_jobs`, `closed_ambiguous`, `late_calls`, and `hub_closing` (omitting `calls` and `session_totals`). Use an 8 MB cache and ordinary SQLite WAL autocheckpoint (`wal_autocheckpoint=1000`, `synchronous=FULL`). Implement `accept_work`, `delivery_status`, session-ID allocation/parent consensus, receipt/sequence validation, and `closed_calls` lookup/recording.
+- **Proving tests:** `tests/test_hub_meta.py` (work revisions, immutable-field 409, settled-job 409, receipt replay/conflict, session parent agreement/disagreement, and closing state persistence).
+
+### Job 4: Hybrid `accept_batch` with conflict checks and idempotent crash ordering
+- **Model tier:** Hydrogen (implement) + **Codex sol** (hard review on crash window and conflict semantics)
+- **Size:** ~240 LOC, 4 files
+- **Files to touch:** `erg/hub_hybrid.py` (new), `erg/hub_clickhouse.py`, `erg/hub_meta.py`, `tests/test_hub_hybrid_ingest.py` (new)
+- **Spec:** Implement `HybridStore.accept_batch`: validate batch and check `receipts`/`computers`/`closed_calls` in `meta.db`; query ClickHouse (`SELECT call_key, computer, generation, revision, content_hash, session, ... FROM calls FINAL WHERE call_key IN (...)`) for existing copies of incoming keys to enforce exact 409 same-version/different-hash rejection and compute the `apart` flag across computers; stream new/updated rows to ClickHouse via `RowBinary` `async_insert=1&wait_for_async_insert=1`; then atomically commit `computers`, `receipts`, sessions, `late_calls`, and `review_prices` in `meta.db`. Document and test crash-before-`meta.db`-commit: sender retries identical batch, `ReplacingMergeTree(ver)` deduplicates identically, and receipt commits cleanly.
+- **Proving tests:** `tests/test_hub_hybrid_ingest.py` (batch replay, 409 digest/hash conflicts, downward revision corrections, cross-computer `apart` flip, review-price capture, and injected crash between ClickHouse insert and `meta.db` commit).
+
+### Job 5: Scorecard reads with `FINAL` and zero-tolerance parity
+- **Model tier:** Hydrogen (implement) + **Codex sol** (hard review on exact pricing/rounding and `FINAL` rules)
+- **Size:** ~220 LOC, 4 files
+- **Files to touch:** `erg/hub_scorecard.py`, `erg/hub_hybrid.py`, `tests/test_hub_scorecard.py`, `tests/test_hub_comparison.py`
+- **Spec:** Replace `session_totals` lookups in scorecard evaluation with ClickHouse `FINAL` queries over the linked sessions of selected jobs: aggregate ordinary single-job sessions (`apart = 0`) in ClickHouse grouped by `(session, model, price_group)` and fetch row-level `FINAL` copies for `apart = 1` or multi-job shared sessions. Keep `hub_jobs`, `hub_reviews`, `sessions` parent walks, `closed_jobs`, and `closed_ambiguous` on one consistent `meta.db` read snapshot.
+- **Proving tests:** `tests/test_hub_scorecard.py` (golden fixture checks 1–5 from `TD-002-scorecard-fixture.md`) and `tests/test_hub_comparison.py` (randomized history parity against `tests/hub_reference.py` with zero tolerance, run against ClickHouse or a faithful in-process stub + live ClickHouse integration tag).
+
+### Job 6: Hybrid closing delete path and crash-safe sweep
+- **Model tier:** Hydrogen (implement) + **Codex sol** (hard review on settlement atomicity and live-growth races)
+- **Size:** ~220 LOC, 4 files
+- **Files to touch:** `erg/hub_hybrid.py`, `erg/hub_meta.py`, `erg/hub_clickhouse.py`, `tests/test_hub_group_walk.py`
+- **Spec:** Adapt `_closing_groups` to seed expired sessions from ClickHouse (`SELECT DISTINCT session FROM calls FINAL WHERE ts < ?`) and unsettled jobs from `meta.db`, expanding connected components via `meta.db` links/parents and ClickHouse shared-key lookups. For each ready group: re-verify `_ready` and `_grew`, commit `closed_jobs`, `closed_ambiguous`, `closed_calls`, and `review_prices` deletion in `meta.db`, then run ClickHouse `DELETE FROM calls WHERE session IN (...) SETTINGS mutations_sync = 1`. Add a startup/pre-closing sweep that deletes any residual ClickHouse rows whose `call_key` is already in `closed_calls`, making crashes between `meta.db` commit and ClickHouse delete self-healing.
+- **Proving tests:** `tests/test_hub_group_walk.py` (connected-group isolation, held-open groups, late-call rejection after closing, and injected crash between `meta.db` commit and ClickHouse `DELETE` followed by sweep recovery).
+
+### Job 7: Online backup and safe restore for the hybrid bundle
+- **Model tier:** Hydrogen (implement) + **Codex sol** (review atomic swap and never-unlink-live-data invariants)
+- **Size:** ~230 LOC, 4 files
+- **Files to touch:** `erg/hub_service.py`, `erg/hub_clickhouse.py`, `erg/cli.py`, `tests/test_hub_service.py`
+- **Spec:** Extend `erg hub backup` to produce a single timestamped bundle containing ClickHouse `BACKUP TABLE calls TO Disk('backups', '<label>')`, SQLite online `.backup()` of `meta.db`, and a SHA-256 manifest (`0600` files, `0700` dir, parent dir fsynced, 7 retained, free-space guard = bundle estimate + 5 GB, never touching `access.db`). Extend `erg hub restore` to verify manifest and SQLite integrity, refuse overwriting newer healthy live state unless `--discard-newer`, restore ClickHouse via `RESTORE TABLE` (staged swap so live data is never unlinked on error), atomically replace `meta.db`, disable closing, and run the `before_swap` resync hook.
+- **Proving tests:** `tests/test_hub_service.py` (online backup under concurrent writes, retention pruning, corrupt-manifest refusal, newer-live-data refusal, failed restore leaves live store intact, and full backup->mutate->restore->resync round-trip).
+
+### Job 8: Remove obsolete SQLite WAL checkpoint workaround code
+- **Model tier:** Qwen4 (mechanical removal & test cleanup)
+- **Size:** ~180 LOC removed, 5 files
+- **Files to touch:** `erg/hub_http.py`, `erg/hub_store.py`, `erg/hub_calls.py`, `erg/store.py`, `tests/test_hub_end_to_end.py`
+- **Spec:** Remove the SQLite WAL band-aids added for 1.55 GB `hub.db` contention: background PASSIVE checkpoint worker, 256 MiB `CHECKPOINT_HARD_WAL_BYTES` 503 gate, `bounded_checkpoint`, `wal_autocheckpoint=0`, 64 MB/16 MB SQLite cache tuning, `session_totals` maintenance, and old WAL-thrash tests. Keep `erg/store.py:passive_checkpoint` intact (still used by `erg/project_rollups.py` and `tests/test_managed_checkpoint.py`). Update `GET /healthz` to report ClickHouse ping, active part count, and `meta.db` status.
+- **Proving tests:** `tests/test_hub_end_to_end.py`, `tests/test_managed_checkpoint.py`, `tests/test_project_rollups.py`, and full `make quality`.
+
+### Job 9: Single-box ClickHouse install, config, and systemd/Quadlet units
+- **Model tier:** Qwen4 (config/unit templates & tests) + Hydrogen (upgrade/rollback lifecycle)
+- **Size:** ~240 LOC, 5 files
+- **Files to touch:** `erg/hub_install.py` (new), `erg/hub_service.py`, `erg/cli.py`, `tests/test_hub_install.py` (new), `docs/helix/02-design/technical-designs/TD-002-self-hosted-server.md`
+- **Spec:** Implement `erg hub install`, `erg hub upgrade`, and `erg hub uninstall` for the hybrid stack: create `~/.local/share/erg-hub/clickhouse/{data,logs,backups,config.d,users.d}` (`0700`); write `no-logs.xml` (`max_server_memory_usage=1150000000`, `mark_cache_size=67108864`, `uncompressed_cache_size=0`, all system log tables removed), `backups.xml`, and `users.d/loopback.xml`; generate a digest-pinned ClickHouse user unit (Podman Quadlet or Docker user unit, `--user uid:gid`, `127.0.0.1:18123:8123`, `MemoryMax=1350M`, `CPUQuota=50%`) plus `erg-hub.service` (`MemoryMax=186M`, combined `1.5 GB` slice). Support `--clickhouse-url` for pre-existing OS packages and document the layout in TD-002.
+- **Proving tests:** `tests/test_hub_install.py` (generated XML/unit validation, strict loopback bind checks, permissions `0700`/`0600`, `--clickhouse-url` opt-out, upgrade/rollback dry runs).
+
+### Job 10: Load harness on ClickHouse hybrid + ADR-005 release gate
+- **Model tier:** Hydrogen (implement & run gate on quiet `forseti`) + **Codex sol** (hard review of gate accounting & sign-off)
+- **Size:** ~250 LOC, 4 files
+- **Files to touch:** `scripts/measure-hub-load.py`, `tests/test_measure_hub_load.py`, `scripts/spike-hub-clickhouse.py` (delete), `docs/helix/04-build/implementation-plan.md`
+- **Spec:** Point `scripts/measure-hub-load.py` at the ClickHouse hybrid (`0.5 CPU`, `1.5 GB` combined cap), seeding 9M `FixedString(32)` calls and 20k jobs and enforcing every ADR-005 gate: 100 calls/s accepted, batch p99 < 5 s, scorecard & work p95 < 2 s, combined RSS < 1.5 GB, pre-backup disk writes < 5 KB/call, bounded active parts, mid-load ≥30k closing + online backup inside 30 minutes, exact totals, plus kill/restore recovery checks. Remove throwaway `scripts/spike-hub-clickhouse.py`.
+- **Proving tests:** `tests/test_measure_hub_load.py` (unit tests for gate thresholds, RSS/disk-write/part-count failures, and recovery verification) plus one full 30-minute ADR-005 gate run on a quiet `forseti`.
+
+---
+
+## What to Delete from the Old Branch (`easel/erg-hub-load-harness`)
+
+Keep the branch's harness gate hardening (`7594695..919fcc0`), outward closing-group walk (`5191aea` + `tests/test_hub_group_walk.py`), chunked `IN` queries, and backup parent-dir fsync (`_fsync_dir`). Delete the SQLite WAL-thrash workarounds and throwaway spike artifacts below:
+
+| Item | Old commits | Action |
+|---|---|---|
+| `erg/hub_http.py`: `_checkpoint_loop`, `_start_checkpoint_worker`, `before_write`, `note_write`, `_record_checkpoint`, `_wal_path`, `_wal_bytes`, `wal_autocheckpoint=0`, `CHECKPOINT_*` constants, `READ_CACHE_KIB`, pooled `_readers` cache, WAL fields in `status()` | `2165651`, `137b3f6`, `28d79f5`, `93a2e90` | **Delete** in Job 8; replace `status()` with ClickHouse + `meta.db` health |
+| `erg/hub_store.py`: `bounded_checkpoint()`, oversized `CACHE_KIB = 64 * 1024`, `CHECKPOINT_PAGES = 16384` | `137b3f6`, `28d79f5`, `93a2e90` | **Delete** in Job 8 (tiny `meta.db` uses 8 MB cache + default autocheckpoint) |
+| `erg/hub_calls.py`: `session_totals` table, `Writer._write_totals()`, `totals()`, `adopt_card()` total regrouping | pre-branch (`ADR-004`) | **Delete** after Job 5 proves `calls FINAL` parity |
+| `tests/test_hub_end_to_end.py`: background PASSIVE checkpoint, 256 MiB hard-WAL 503, and `bounded_checkpoint` fallback tests | `2165651`, `137b3f6`, `28d79f5`, `93a2e90` | **Delete** in Job 8 |
+| `scripts/spike-hub-clickhouse.py` | `14194d9` | **Delete** in Job 10 once `scripts/measure-hub-load.py` runs the real hybrid |
+| `erg/store.py`: `passive_checkpoint()` | `2165651` (untouched; pre-existing) | **DO NOT DELETE** — still used by `erg/project_rollups.py` and `tests/test_managed_checkpoint.py` |
+| `erg/store.py`: `open_readonly(..., check_same_thread=...)` | `2165651` | **Keep or simplify** only if `erg/hub_meta.py` no longer needs cross-thread pooling |
