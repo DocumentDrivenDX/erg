@@ -575,8 +575,11 @@ def run_gate(result):
     expectation, so a batch may get a 503 and be resent but every scorecard and work
     request must be answered. Calls must then have been accepted at the offered rate,
     the slowest tail of batches, scorecards and work requests must stay under their
-    limits, and program memory and the journal must stay under theirs. A figure the
-    run never recorded fails just like an exceeded limit does. These limits ride on the
+    limits, and program memory and the journal must stay under theirs. The memory cap
+    is a cap on program memory, so the gate reads the resident set: the cgroup peak
+    includes page cache, which fills to MemoryMax in every run, and is recorded as
+    evidence but never gated on. A figure the run never recorded fails just like an
+    exceeded limit does. These limits ride on the
     same exit status as ``gate_stop``, and only an adr-mode run reaches them.
     """
     if not result["totals"]["exact"]:
@@ -604,12 +607,14 @@ def run_gate(result):
             return f"the run did not record the slowest {percent}% of {field}"
         if slowest >= limit:
             return f"the slowest {percent}% of {field} took {slowest} s, not under {limit} s"
-    memory = result.get("memory")
+    memory = result.get("rss")
     wal = result.get("wal")
     if memory is None or wal is None:
         return "the run did not record its memory and journal peaks"
     if memory >= MEMORY_LIMIT:
-        return f"program memory peaked at {memory:,} bytes, not under {MEMORY_LIMIT:,}"
+        return (
+            f"program memory (resident set) peaked at {memory:,} bytes, not under {MEMORY_LIMIT:,}"
+        )
     if wal >= GATE_WAL_BYTES:
         return f"the journal grew to {wal:,} bytes, not under {GATE_WAL_BYTES:,}"
     return None
@@ -1006,6 +1011,8 @@ def mixed(directory, profile, settings, process, shared):
         acknowledged=acknowledged,
         work_accepted=sum(not sample.error for sample in work_results),
         exact_scorecards=check_scores(profile, score_results, acknowledged),
+        # run_gate checks rss against MEMORY_LIMIT: the cgroup peak includes page cache,
+        # which fills to MemoryMax in every run. The peak is recorded for evidence only.
         rss=max(row["rss"] for row in samples),
         memory=max(row["cgroup_memory"] for row in samples),
         wal=max(row["wal"] for row in samples),

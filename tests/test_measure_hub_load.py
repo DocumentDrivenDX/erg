@@ -35,6 +35,24 @@ class FakeProcess:
         self.terminated = True
 
 
+class KilledProcess:
+    """A stand-in for a hub the cgroup OOM killer already killed: MemoryMax kills with
+    SIGKILL, so the exit status is negative and the process never answers poll again."""
+
+    def __init__(self, returncode=-9):
+        self.returncode = returncode
+        self.terminated = False
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
 class GateProfile(unittest.TestCase):
     def test_default_profile_matches_the_adr_004_gate(self):
         profile = harness.Workload()
@@ -411,6 +429,7 @@ class RunVerdict(unittest.TestCase):
             acknowledged=180_000,
             runtime=1800.0,
             batches=dict(percentile=1.5),
+            rss=200_000_000,
             memory=400_000_000,
             wal=500_000_000,
         )
@@ -479,10 +498,17 @@ class RunVerdict(unittest.TestCase):
             self.assertIn("did not record", verdict)
 
     def test_memory_at_or_over_the_limit_fails_the_run(self):
+        # The cap is on program memory, so the gate reads the resident set.
         for memory in (harness.MEMORY_LIMIT, harness.MEMORY_LIMIT + 1):
-            verdict = harness.run_gate(self.result(memory=memory))
+            verdict = harness.run_gate(self.result(rss=memory))
             self.assertIn("memory", verdict)
             self.assertIn("not under", verdict)
+
+    def test_the_cgroup_peak_is_recorded_but_never_gated(self):
+        # Page cache fills to MemoryMax in every run, so a run at the cap on the cgroup
+        # peak with a modest resident set still passes; the peak is evidence only.
+        passed = harness.run_gate(self.result(rss=195_000_000, memory=harness.MEMORY_LIMIT + 1))
+        self.assertIsNone(passed)
 
     def test_journal_at_or_over_the_limit_fails_the_run(self):
         for wal in (harness.GATE_WAL_BYTES, harness.GATE_WAL_BYTES + 1):
@@ -491,9 +517,99 @@ class RunVerdict(unittest.TestCase):
             self.assertIn("not under", verdict)
 
     def test_missing_resource_figures_fail_the_run(self):
-        for missing in ({"memory": None}, {"wal": None}):
+        for missing in ({"rss": None}, {"wal": None}):
             verdict = harness.run_gate(self.result(**missing))
             self.assertIn("did not record", verdict)
+
+
+class KilledHubExitStatus(unittest.TestCase):
+    """A hub the memory cap kills must end the series non-zero, in adr mode too."""
+
+    def test_a_memory_killed_hub_ends_the_series_non_zero(self):
+        killed = KilledProcess()
+        saved = (
+            harness.free_space,
+            harness.subprocess.run,
+            harness.subprocess.Popen,
+            harness.disk_sample,
+            harness.fixture,
+            harness.wait_for_other_tests,
+            harness.host_sample,
+            harness.mixed,
+            harness.totals,
+        )
+
+        def fake_run(command, stdout=None, text=False, **kwargs):
+            if command[0] == "cp":
+                Path(command[-1]).write_bytes(b"template stand-in")
+            else:
+                Path(command[-1], "hub.db").write_bytes(b"seed stand-in")
+            return subprocess.CompletedProcess(command, 0, stdout="")
+
+        def passing_mixed(directory, profile, settings, process, shared):
+            # A closing and backup that passed every gate check, so only the killed hub
+            # can fail the run.
+            (directory / "closing.json").write_text(
+                json.dumps(
+                    dict(
+                        ran=True,
+                        closed=9,
+                        skip_reason=None,
+                        ok=True,
+                        deleted=harness.GATE_MIN_DELETED,
+                        overrun=False,
+                    )
+                )
+            )
+            (directory / "backup.json").write_text(json.dumps(dict(ok=True, overrun=False)))
+            return dict(
+                runtime=1800.0,
+                acknowledged=180_000,
+                work_accepted=0,
+                exact_scorecards=True,
+                scorecards=dict(failures={}, percentile=0.3),
+                work=dict(failures={}, percentile=0.4),
+                batches=dict(percentile=1.5),
+                rss=200_000_000,
+                memory=harness.MEMORY_LIMIT + 1,
+                wal=500_000_000,
+                stop=None,
+            )
+
+        harness.free_space = lambda directory: 80_000_000_000
+        harness.subprocess.run = fake_run
+        harness.subprocess.Popen = lambda *args, **kwargs: killed
+        harness.disk_sample = lambda directory, shared=False: (0, 80_000_000_000)
+        harness.fixture = lambda directory, profile: dict(senders=[])
+        harness.wait_for_other_tests = lambda scratch: None
+        harness.host_sample = lambda: dict(load=(0.0, 0.0, 0.0), available_memory=0)
+        harness.mixed = passing_mixed
+        harness.totals = lambda directory, profile, acknowledged, work, deleted=0: dict(
+            calls=0, exact=True
+        )
+        try:
+            with tempfile.TemporaryDirectory() as temp:
+                captured = io.StringIO()
+                with redirect_stdout(captured), redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as caught:
+                        harness.run_series(Path(temp), [harness.Workload()], "adr")
+                self.assertEqual(caught.exception.code, 1)
+                # The killed hub's negative exit status is what stopped the run: the gate
+                # itself was clean, so only the exit status could have ended it.
+                self.assertIn('"hub_exit": -9', captured.getvalue())
+                self.assertIn("hub exited", captured.getvalue())
+        finally:
+            (
+                harness.free_space,
+                harness.subprocess.run,
+                harness.subprocess.Popen,
+                harness.disk_sample,
+                harness.fixture,
+                harness.wait_for_other_tests,
+                harness.host_sample,
+                harness.mixed,
+                harness.totals,
+            ) = saved
 
 
 class SeriesExitStatus(unittest.TestCase):
