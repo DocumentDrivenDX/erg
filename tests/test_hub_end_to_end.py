@@ -234,6 +234,34 @@ class HubAdmissionTest(HubServerCase):
         self.server.server_close()
         self.assertFalse(wal.exists() and wal.stat().st_size)
 
+    def test_background_checkpoint_and_reused_readonly_connections(self):
+        self.assertEqual(self.server.writer.execute("PRAGMA wal_autocheckpoint").fetchone()[0], 0)
+        self.append(call())
+        self.send()
+        self.work()
+        self.assertEqual(self.score()["calls"], 1)
+        self.assertEqual(len(self.server._readers), 1)
+        self.assertFalse(self.server._readers[0].in_transaction)
+        self.assertEqual(
+            self.server._readers[0].execute("PRAGMA cache_size").fetchone()[0],
+            -hub_http.READ_CACHE_KIB,
+        )
+        checkpointed = threading.Event()
+        real_checkpoint = store.passive_checkpoint
+
+        def record_checkpoint(db):
+            result = real_checkpoint(db)
+            checkpointed.set()
+            return result
+
+        with patch.object(hub_http, "CHECKPOINT_WAL_BYTES", 1), patch.object(
+            store, "passive_checkpoint", side_effect=record_checkpoint
+        ):
+            self.assertTrue(checkpointed.wait(timeout=3))
+        self.server.shutdown()
+        self.server.server_close()
+        self.assertEqual(self.server._readers, [])
+
 
 class HubWireTest(HubServerCase):
     def test_machine_in_record_must_match_token(self):

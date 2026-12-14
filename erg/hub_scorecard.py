@@ -10,24 +10,50 @@ from .hub_fields import HubError
 TOKENS = hub_fields.MAIN_TOKENS
 
 
+def _chunks(values, size=500):
+    items = tuple(values)
+    return (items[index : index + size] for index in range(0, len(items), size))
+
+
 def _linked_sessions(db, direct, selected):
     """Walk down from the sessions that selected jobs list, to the next listed session."""
+    roots = [
+        (identity, jobs) for identity, jobs in direct.items() if any(j in selected for j in jobs)
+    ]
+    if not roots:
+        return {}
+    by_tool = defaultdict(list)
+    for tool, name in (identity for identity, _jobs in roots):
+        by_tool[tool].append(name)
+    session_ids = {}
+    for tool, names in by_tool.items():
+        for chunk in _chunks(names):
+            marks = ",".join("?" * len(chunk))
+            for sid, name in db.execute(
+                f"SELECT id,session FROM sessions WHERE tool=? AND session IN ({marks})",
+                (tool, *chunk),
+            ):
+                session_ids[tool, name] = sid
     linked = {}
-    for identity, jobs in direct.items():
-        if not any(job in selected for job in jobs):
-            continue
-        row = db.execute("SELECT id FROM sessions WHERE tool=? AND session=?", identity).fetchone()
-        pending = [row[0]] if row else []
-        while pending:
-            session = pending.pop()
-            linked[session] = jobs
-            pending.extend(
-                child
-                for child, *name in db.execute(
-                    "SELECT id,tool,session FROM sessions WHERE parent=?", (session,)
-                )
-                if tuple(name) not in direct and child not in linked
-            )
+    frontier = []
+    for identity, jobs in roots:
+        sid = session_ids.get(identity)
+        if sid is not None:
+            linked[sid] = jobs
+            frontier.append((sid, jobs))
+    while frontier:
+        parents = {sid: jobs for sid, jobs in frontier}
+        next_frontier = []
+        for chunk in _chunks(list(parents)):
+            marks = ",".join("?" * len(chunk))
+            for child, tool, name, parent in db.execute(
+                f"SELECT id,tool,session,parent FROM sessions WHERE parent IN ({marks})", chunk
+            ):
+                if (tool, name) not in direct and child not in linked:
+                    jobs = parents[parent]
+                    linked[child] = jobs
+                    next_frontier.append((child, jobs))
+        frontier = next_frontier
     return linked
 
 
@@ -134,30 +160,51 @@ class _Usage:
             _finish_row(row, self.costs[key])
 
     def read(self, linked):
-        seen = set()
+        if not linked:
+            return
+        unsettled_alone = []
+        settled_alone = []
+        alone_sessions = []
+        shared_sessions = []
         for session, jobs in linked.items():
-            alone = len(jobs) == 1
-            # A settled job keeps the figures saved when it closed.
-            if alone and jobs[0] not in self.settled:
-                for model, group, calls, *sums in self.db.execute(
-                    "SELECT model,price_group,calls,fresh_in,cache_read,cache_write,out,"
-                    "cache_write_5m,cache_write_1h FROM session_totals WHERE session=?",
-                    (session,),
+            if len(jobs) == 1:
+                alone_sessions.append(session)
+                if jobs[0] not in self.settled:
+                    unsettled_alone.append(session)
+                elif self.per_job:
+                    settled_alone.append(session)
+            else:
+                shared_sessions.append(session)
+        # A settled job keeps the figures saved when it closed.
+        for chunk in _chunks(unsettled_alone):
+            marks = ",".join("?" * len(chunk))
+            for session, model, group, calls, *sums in self.db.execute(
+                "SELECT session,model,price_group,calls,fresh_in,cache_read,cache_write,out,"
+                f"cache_write_5m,cache_write_1h FROM session_totals WHERE session IN ({marks})",
+                chunk,
+            ):
+                self.add(linked[session][0], self.names.models[model], group, calls, sums)
+        for chunk in _chunks(settled_alone):
+            marks = ",".join("?" * len(chunk))
+            # Already saved. A later call in this session is dropped, so count it now.
+            for calls, fresh_in, cache_read, cache_write, out in self.db.execute(
+                "SELECT calls,fresh_in,cache_read,cache_write,out FROM session_totals "
+                f"WHERE session IN ({marks})",
+                chunk,
+            ):
+                self.add_late(calls, fresh_in, cache_read, cache_write, out)
+        session_keys = defaultdict(list)
+        for sessions, clause in ((alone_sessions, " AND apart=1"), (shared_sessions, "")):
+            for chunk in _chunks(sessions):
+                marks = ",".join("?" * len(chunk))
+                for session, key in self.db.execute(
+                    f"SELECT DISTINCT session,key FROM calls WHERE session IN ({marks}){clause}",
+                    chunk,
                 ):
-                    self.add(jobs[0], self.names.models[model], group, calls, sums)
-            elif alone and self.per_job and jobs[0] in self.settled:
-                # Already saved. A later call in this session is dropped, so count it now.
-                for calls, fresh_in, cache_read, cache_write, out in self.db.execute(
-                    "SELECT calls,fresh_in,cache_read,cache_write,out FROM session_totals "
-                    "WHERE session=?",
-                    (session,),
-                ):
-                    self.add_late(calls, fresh_in, cache_read, cache_write, out)
-            keys = self.db.execute(
-                "SELECT DISTINCT key FROM calls WHERE session=?" + " AND apart=1" * alone,
-                (session,),
-            ).fetchall()
-            for (key,) in keys:
+                    session_keys[session].append(key)
+        seen = set()
+        for session in linked:
+            for key in session_keys.get(session, ()):
                 if key in seen:
                     continue
                 ranked = self.names.ranked(self.names.copies(key))

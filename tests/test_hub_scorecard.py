@@ -422,3 +422,33 @@ class HubScorecardTest(unittest.TestCase):
             (row,) = hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"]
         self.assertEqual((row["other_model_calls"], row["unpriced_calls"]), (1, 1))
         self.assertIsNone(row["cost_low_usd"])
+
+    def test_chunked_bulk_queries_cover_more_than_five_hundred_sessions(self):
+        sessions = [hub_fields.new_machine_id() for _ in range(505)]
+        child = hub_fields.new_machine_id()
+        events = [dict(call(f"x:chunk-{i}", out=2), session=s) for i, s in enumerate(sessions)]
+        events.append(
+            dict(
+                t="session",
+                uid=f"codex:{child}",
+                ts=TS,
+                tool="codex",
+                session=child,
+                parent_session=sessions[-1],
+            )
+        )
+        events.append(dict(call("x:chunk-child", out=5), session=child))
+        for start in range(0, len(events), 500):
+            chunk = events[start : start + 500]
+            accept(self.db, batch(chunk, first=start + 1))
+        jobs = [
+            job(
+                hub_fields.opaque_id(f"job-{i}"),
+                sessions=[dict(tool="codex", session=s)],
+            )
+            for i, s in enumerate(sessions)
+        ]
+        for start in range(0, len(jobs), 500):
+            hub_store.accept_work(self.db, jobs[start : start + 500])
+        (row,) = hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"]
+        self.assertEqual((row["jobs"], row["calls"], row["out"]), (505, 506, 505 * 2 + 5))

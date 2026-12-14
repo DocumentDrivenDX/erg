@@ -248,6 +248,9 @@ def _online_copy_from_conn(src, dst_path):
     started_tx = not src.in_transaction
     try:
         with closing(sqlite3.connect(str(dst_path), timeout=30)) as dst:
+            # dst is a disposable private temp file unlinked on error and fsynced before replace.
+            dst.execute("PRAGMA synchronous=OFF")
+            dst.execute(f"PRAGMA cache_size=-{hub_store.CACHE_KIB}")
             try:
                 if started_tx:
                     # Pin a WAL read snapshot only during the one-step copy so checkpoints proceed.
@@ -261,6 +264,7 @@ def _online_copy_from_conn(src, dst_path):
                     except sqlite3.Error:
                         pass
             dst.execute("PRAGMA journal_mode=DELETE")
+            dst.execute("PRAGMA synchronous=FULL")
             _validate_open_hub_db(dst)
             rank = _backup_data_rank(dst)
         os.chmod(dst_path, 0o600)

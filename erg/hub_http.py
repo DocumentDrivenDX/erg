@@ -11,6 +11,7 @@ import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import cast
 from urllib.parse import parse_qs, urlsplit
 
@@ -27,6 +28,9 @@ ROLES = {
 CONNECTIONS = 16
 WAITING_BATCHES = 8  # The other connections stay free for scorecards and work.
 DAILY_CLOSE_INTERVAL = 86400.0
+CHECKPOINT_INTERVAL = 1.0
+CHECKPOINT_WAL_BYTES = 4 * 1024 * 1024
+READ_CACHE_KIB = 16 * 1024
 POST_LIMITS = {"/v1/batches": wire.MAX_BATCH, "/v1/work": 1024 * 1024}
 
 
@@ -197,7 +201,7 @@ class Handler(BaseHTTPRequestHandler):
         return 202, receipt
 
     def _get(self, path, query, grant):
-        with closing(store.open_readonly(str(self.server.database))) as db:
+        with self.server.readonly() as db:
             if path == "/v1/delivery/status":
                 row = db.execute(
                     "SELECT delivered_through FROM computers WHERE machine=? AND generation=?",
@@ -282,13 +286,56 @@ class Server(ThreadingHTTPServer):
         self._closing_lock = threading.Lock()
         self._closing_stop = threading.Event()
         self._closing_thread = None
+        self._checkpoint_stop = threading.Event()
+        self._checkpoint_thread = None
+        self._readers_lock = threading.Lock()
+        self._readers = []
+        self._closed = False
         self.start_wall = time.time()
         self.start_monotonic = time.monotonic()
         self.card = hub_prices.load()
         hub_store.initialize(database, self.card)
         super().__init__(address, Handler)
-        # The only writing connection stays open, so closing it never checkpoints a batch.
+        # Keep the single writer open with autocheckpoint off; a background connection runs
+        # non-blocking PASSIVE checkpoints so write commits never stall behind WAL flushes.
         self.writer = hub_store.connect(database)
+        self.writer.execute("PRAGMA wal_autocheckpoint=0")
+
+    @contextmanager
+    def readonly(self):
+        with self._readers_lock:
+            db = self._readers.pop() if self._readers else None
+        if db is None:
+            db = store.open_readonly(str(self.database), check_same_thread=False)
+            db.execute(f"PRAGMA cache_size=-{READ_CACHE_KIB}")
+        broken = False
+        try:
+            yield db
+        except sqlite3.Error:
+            broken = True
+            raise
+        finally:
+            if db.in_transaction:
+                try:
+                    db.rollback()
+                except sqlite3.Error:
+                    broken = True
+            with self._readers_lock:
+                keep = not broken and not self._closed
+                if keep:
+                    self._readers.append(db)
+            if not keep:
+                db.close()
+
+    def _checkpoint_loop(self):
+        wal = Path(str(self.database) + "-wal")
+        with closing(sqlite3.connect(str(self.database), timeout=30)) as db:
+            while not self._checkpoint_stop.wait(CHECKPOINT_INTERVAL):
+                try:
+                    if wal.is_file() and wal.stat().st_size >= CHECKPOINT_WAL_BYTES:
+                        store.passive_checkpoint(db)
+                except (sqlite3.Error, OSError):
+                    pass
 
     def close_expired(self, now):
         """Settle old groups at the price card this process loaded at start.
@@ -322,33 +369,48 @@ class Server(ThreadingHTTPServer):
             except (HubError, sqlite3.Error, OSError):
                 pass
 
-    def _stop_closing(self):
-        stop = getattr(self, "_closing_stop", None)
+    def _stop_background(self, stop_attr, thread_attr):
+        stop = getattr(self, stop_attr, None)
         if stop is not None:
             stop.set()
-        thread = getattr(self, "_closing_thread", None)
+        thread = getattr(self, thread_attr, None)
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join()
 
     def serve_forever(self, poll_interval=0.5):
-        thread = threading.Thread(target=self._closing_loop, daemon=True)
-        self._closing_thread = thread
-        thread.start()
+        closing_thread = threading.Thread(target=self._closing_loop, daemon=True)
+        checkpoint_thread = threading.Thread(target=self._checkpoint_loop, daemon=True)
+        self._closing_thread = closing_thread
+        self._checkpoint_thread = checkpoint_thread
+        closing_thread.start()
+        checkpoint_thread.start()
         try:
             super().serve_forever(poll_interval=poll_interval)
         finally:
-            self._stop_closing()
+            self._stop_background("_closing_stop", "_closing_thread")
+            self._stop_background("_checkpoint_stop", "_checkpoint_thread")
 
     def shutdown(self):
-        stop = getattr(self, "_closing_stop", None)
-        if stop is not None:
-            stop.set()
+        for attr in ("_closing_stop", "_checkpoint_stop"):
+            stop = getattr(self, attr, None)
+            if stop is not None:
+                stop.set()
         super().shutdown()
-        self._stop_closing()
+        self._stop_background("_closing_stop", "_closing_thread")
+        self._stop_background("_checkpoint_stop", "_checkpoint_thread")
 
     def server_close(self):
-        self._stop_closing()
+        self._stop_background("_closing_stop", "_closing_thread")
+        self._stop_background("_checkpoint_stop", "_checkpoint_thread")
         super().server_close()
+        readers_lock = getattr(self, "_readers_lock", None)
+        if readers_lock is not None:
+            with readers_lock:
+                self._closed = True
+                readers = list(self._readers)
+                self._readers.clear()
+            for db in readers:
+                db.close()
         writer = getattr(self, "writer", None)
         if writer is not None:
             hub_store.close(writer)
