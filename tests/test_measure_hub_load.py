@@ -494,6 +494,30 @@ class BatchTiming(unittest.TestCase):
         tail = harness.tail_percentile(batch_times, 0.99)
         self.assertGreaterEqual(tail, harness.GATE_BATCH_SECONDS)
 
+    def test_an_attempted_batch_stopped_before_send_counts_as_offered_and_unaccepted(self):
+        profile = self.profile()
+        stop = threading.Event()
+        client = FakeBatchClient(profile.batch)
+        saved_batch = harness.wire.batch
+
+        def stop_during_prepare(*args, **kwargs):
+            stop.set()
+            return saved_batch(*args, **kwargs)
+
+        harness.wire.batch = stop_during_prepare
+        try:
+            samples, batch_times, offered, acknowledged = harness.usage(
+                client, self.enrollment(), profile, 0, time.monotonic() + 5, stop
+            )
+        finally:
+            harness.wire.batch = saved_batch
+
+        self.assertEqual(samples, [])
+        self.assertEqual(offered, profile.batch)
+        self.assertEqual(acknowledged, 0)
+        self.assertEqual(len(batch_times), 1)
+        self.assertTrue(math.isinf(batch_times[0]))
+
 
 class GateVerdict(unittest.TestCase):
     def held(self):
@@ -588,8 +612,19 @@ class RunVerdict(unittest.TestCase):
         passed = harness.run_gate(self.result(acknowledged=180_000, offered=180_000))
         self.assertIsNone(passed)
 
+    def test_below_gate_rate_fails_even_when_all_offered_calls_are_accepted(self):
+        verdict = harness.run_gate(self.result(acknowledged=90_000, offered=90_000, runtime=1800.0))
+        self.assertIsNotNone(verdict)
+        self.assertIn("50", verdict)
+        self.assertIn(str(harness.GATE_OFFERED_RATE), verdict)
+
     def test_missing_acceptance_figures_fail_the_run(self):
-        for missing in ({"acknowledged": None}, {"offered": None}):
+        for missing in (
+            {"acknowledged": None},
+            {"offered": None},
+            {"runtime": None},
+            {"runtime": 0},
+        ):
             verdict = harness.run_gate(self.result(**missing))
             self.assertIn("did not record", verdict)
 

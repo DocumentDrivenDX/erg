@@ -53,9 +53,10 @@ SEED_TIME_LIMIT = 45 * 60
 PROBE_RETRIES = 3
 # ADR-004's gate needs one daily closing that deletes at least this many calls.
 GATE_MIN_DELETED = 30_000
-# ADR-004's gate requires every call the senders offer to come back accepted. Counting
-# acknowledged calls against offered calls catches any shortfall a rounded
-# accepted-per-second rate would hide; the offered pace itself rides on Workload.rate.
+# ADR-004's gate requires senders to offer about 100 calls a second and every offered
+# call to come back accepted. Counting acknowledged against offered catches any partial
+# shortfall, and gating the rounded offered rate catches runs that stalled below pace.
+GATE_OFFERED_RATE = 100
 # The slowest 1% of batches must stay under 5 s and the slowest 5% of scorecards and of
 # work requests under 2 s; the journal (WAL) must stay under 1 GB beside the 512 MB
 # memory cap in MEMORY_LIMIT.
@@ -610,9 +611,9 @@ def run_gate(result):
 
     Totals must be exact afterwards and every scorecard answer must match the merged
     expectation, so a batch may get a 503 and be resent but every scorecard and work
-    request must be answered. Every call the senders offered must then have been
-    accepted: counting acknowledged calls against offered calls catches any shortfall,
-    where a rounded accepted-per-second rate lets hundreds of unaccepted calls pass.
+    request must be answered. Every call the senders offered must have been accepted,
+    and the offered pace must hold at the ADR-004 rate (~100 calls/s): counting both
+    catches a stalled run as well as a run where offered calls went unaccepted.
     The slowest tail of batches, scorecards and work requests must stay under their
     limits, and program memory and the journal must stay under theirs. The memory cap
     is a cap on program memory, so the gate reads the hub's peak resident set (VmHWM):
@@ -631,8 +632,15 @@ def run_gate(result):
             return f"{unanswered:,} {kind} requests went unanswered"
     accepted = result.get("acknowledged")
     offered = result.get("offered")
-    if accepted is None or offered is None:
-        return "the run did not record its offered and accepted calls"
+    runtime = result.get("runtime")
+    if accepted is None or offered is None or not runtime:
+        return "the run did not record its offered calls, accepted calls, and runtime"
+    offered_rate = round(offered / runtime)
+    if offered_rate < GATE_OFFERED_RATE:
+        return (
+            f"calls were offered at {offered_rate} a second, "
+            f"fewer than the required {GATE_OFFERED_RATE}"
+        )
     if accepted < offered:
         return f"{offered - accepted:,} of the {offered:,} offered calls were never accepted"
     for field, percent, limit in (
@@ -776,9 +784,8 @@ def usage(client, enrollment, profile, sender_number, deadline, stop):
                 completed = sample.completed
                 break
             stop.wait(0.05)
-        if started is not None:
-            offered += size
-            batch_times.append(completed - started if completed is not None else math.inf)
+        offered += size
+        batch_times.append(completed - started if completed is not None else math.inf)
     return samples, batch_times, offered, first - 1
 
 
