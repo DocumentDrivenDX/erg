@@ -10,7 +10,7 @@ from functools import lru_cache
 EVENTS = {
     "identity": "uid ts tool session installation provider account_key account_id_hash email_hash email_hint organization_hash plan subscription_key provenance scope monthly_usd price_currency billing_interval price_provenance billing_status",
     "session_route": "uid ts tool session installation provider endpoint_host endpoint_path transport workspace_key region profile account_key account_provider billing_mode scope request_uid provenance",
-    "quota": "uid ts tool session installation provider account_key subscription_key plan limit_id window used_percent window_minutes resets_at reset_credits_available event provenance occurred_at",
+    "quota": "uid ts tool session installation provider account_key subscription_key plan limit_id window used_percent window_minutes resets_at reset_credits_available event provenance occurred_at project model",
     "session_cost": "uid ts tool session usd complete provenance",
     "subscription_charge": "uid ts provider account_key subscription_key period_start period_end usd amount currency source_charge_key provenance charge_kind reset_at",
     "account_binding": "uid ts tool session installation start_ts end_ts provider account_key subscription_key plan provenance",

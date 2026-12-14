@@ -95,7 +95,8 @@ PERF_COLS = [
 ]
 
 
-SESSION_COLS = "uid ts last_ts tool session project kind parent_session forked_from surface agent_version provenance provider usage_status orchestrator conversation_id external_session summary_in summary_out summary_cache_read summary_cache_write".split()
+SUMMARY_COUNTERS = ("summary_in", "summary_out", "summary_cache_read", "summary_cache_write")
+SESSION_COLS = "uid ts last_ts tool session project kind parent_session forked_from surface agent_version provenance provider usage_status orchestrator conversation_id external_session summary_in summary_out summary_cache_read summary_cache_write model".split()
 SOURCE_COLS = "uid ts tool files errors installed status linked missing detail".split()
 COLS.update(session=SESSION_COLS, source=SOURCE_COLS)
 TABLE.update(session="sessions", source="sources")
@@ -425,13 +426,11 @@ def ingest(db, lines, machine=None, transaction=True):
                             + ",''),sessions."
                             + c
                             + ") END"
-                            if c
-                            in (
-                                "summary_in",
-                                "summary_out",
-                                "summary_cache_read",
-                                "summary_cache_write",
-                            )
+                            if c in SUMMARY_COUNTERS
+                            else f"CASE WHEN {checked} OR COALESCE("
+                            + ",".join("excluded." + field for field in SUMMARY_COUNTERS)
+                            + ") IS NOT NULL THEN excluded.model ELSE COALESCE(excluded.model,sessions.model) END"
+                            if c == "model"
                             else "COALESCE(NULLIF(excluded." + c + ",''),sessions." + c + ")"
                             if c
                             in (
