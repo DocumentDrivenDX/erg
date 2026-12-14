@@ -16,6 +16,7 @@ class MockClickHouse(http.server.ThreadingHTTPServer):
 
     def __init__(self):
         self.requests = []
+        self.responses = []
         self.next_status = 200
         self.next_body = b"1\n"
         self.drop_first = False
@@ -38,8 +39,11 @@ class _MockHandler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         params = dict(urllib.parse.parse_qsl(parsed.query))
         self.server.requests.append((params, body))
-        payload = self.server.next_body
-        status = self.server.next_status
+        if self.server.responses:
+            status, payload = self.server.responses.pop(0)
+        else:
+            status = self.server.next_status
+            payload = self.server.next_body
         self.send_response(status)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
@@ -129,3 +133,58 @@ class ClickHouseClientTest(unittest.TestCase):
         with self.assertRaises(HubError) as conn_err:
             dead.ensure_schema()
         self.assertEqual((conn_err.exception.status, conn_err.exception.code), (503, "unavailable"))
+
+    def test_insert_query_id_and_settle_queries(self):
+        row = sample_row()
+        self.assertEqual(self.client.insert_calls([row], query_id="erg-hub-test1"), 1)
+        params, _body = self.mock.requests[-1]
+        self.assertEqual(params["query_id"], "erg-hub-test1")
+        self.assertEqual(params["async_insert"], "1")
+        self.assertEqual(params["wait_for_async_insert"], "1")
+
+        before_reqs = len(self.mock.requests)
+        with self.assertRaises(ValueError):
+            self.client.insert_calls([row], query_id="bad'id")
+        self.assertEqual(len(self.mock.requests), before_reqs)
+
+        self.assertEqual(self.client.settle_queries([]), [])
+        self.assertEqual(len(self.mock.requests), before_reqs)
+        with self.assertRaises(ValueError):
+            self.client.settle_queries(["ok-1", "bad'id"])
+        self.assertEqual(len(self.mock.requests), before_reqs)
+
+        self.mock.responses = [(200, b""), (200, b""), (200, b""), (200, b"")]
+        self.assertEqual(self.client.settle_queries(["erg-hub-q1", "erg-hub-q2", "erg-hub-q1"]), [])
+        recent = self.mock.requests[-4:]
+        self.assertEqual(
+            [body for _p, body in recent],
+            [
+                b"KILL QUERY WHERE query_id IN ('erg-hub-q1','erg-hub-q2') SYNC",
+                b"SYSTEM FLUSH ASYNC INSERT QUEUE erg_hub.calls",
+                b"SELECT query_id FROM system.processes WHERE query_id IN ('erg-hub-q1','erg-hub-q2') FORMAT TabSeparated",
+                b"SELECT arrayJoin(query_ids) FROM system.asynchronous_inserts WHERE database = 'erg_hub' AND table = 'calls' FORMAT TabSeparated",
+            ],
+        )
+
+        self.mock.responses = [
+            (200, b""),
+            (200, b""),
+            (200, b"erg-hub-q1\n"),
+            (200, b"erg-hub-other\nerg-hub-q2\n"),
+        ]
+        self.assertEqual(
+            self.client.settle_queries(["erg-hub-q1", "erg-hub-q2"]),
+            ["erg-hub-q1", "erg-hub-q2"],
+        )
+
+        self.mock.responses = [(500, b"boom")]
+        with self.assertRaises(HubError) as kill_err:
+            self.client.settle_queries(["erg-hub-q1"])
+        self.assertEqual((kill_err.exception.status, kill_err.exception.code), (503, "unavailable"))
+
+        self.mock.responses = [(200, b""), (500, b"boom")]
+        with self.assertRaises(HubError) as flush_err:
+            self.client.settle_queries(["erg-hub-q1"])
+        self.assertEqual(
+            (flush_err.exception.status, flush_err.exception.code), (503, "unavailable")
+        )

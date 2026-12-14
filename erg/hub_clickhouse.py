@@ -15,6 +15,7 @@ DATABASE = "erg_hub"
 CALLS_TABLE = "calls"
 DEFAULT_PORT = 18123
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_QUERY_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _HEAD = struct.Struct("<32sIQQQ32sQQI")
 _OPT_U8 = struct.Struct("<BB")
 _OPT_U64 = struct.Struct("<BQ")
@@ -82,6 +83,12 @@ def _ident(name: str) -> str:
     if not _IDENT.fullmatch(name):
         raise ValueError(f"invalid ClickHouse identifier: {name!r}")
     return name
+
+
+def _query_id(value: str) -> str:
+    if not isinstance(value, str) or not _QUERY_ID.fullmatch(value):
+        raise ValueError(f"invalid ClickHouse query_id: {value!r}")
+    return value
 
 
 def partition_key(ts: int) -> int:
@@ -321,14 +328,50 @@ class ClickHouseClient:
         self.request(f"CREATE DATABASE IF NOT EXISTS {self.database}")
         self.request(calls_ddl(self.database, self.table))
 
-    def insert_calls(self, rows: Sequence[CallRow], *, async_insert: bool = True) -> int:
+    def insert_calls(
+        self,
+        rows: Sequence[CallRow],
+        *,
+        async_insert: bool = True,
+        query_id: Optional[str] = None,
+    ) -> int:
         if not rows:
             return 0
         cols = ",".join(CALLS_COLUMNS)
         sql = f"INSERT INTO {self.database}.{self.table} ({cols}) FORMAT RowBinary"
-        params = ASYNC_INSERT_PARAMS if async_insert else None
-        self.request(sql, body=encode_calls(rows), params=params)
+        params: Dict[str, str] = dict(ASYNC_INSERT_PARAMS) if async_insert else {}
+        if query_id is not None:
+            params["query_id"] = _query_id(query_id)
+        self.request(sql, body=encode_calls(rows), params=params or None)
         return len(rows)
+
+    def settle_queries(self, query_ids: Sequence[str]) -> List[str]:
+        """Synchronously kill/flush any in-flight queries and return IDs still active."""
+        unique = list(dict.fromkeys(_query_id(qid) for qid in query_ids))
+        if not unique:
+            return []
+        wanted = set(unique)
+        in_list = ",".join(f"'{qid}'" for qid in unique)
+        self.request(body=f"KILL QUERY WHERE query_id IN ({in_list}) SYNC".encode("utf-8"))
+        self.request(
+            body=f"SYSTEM FLUSH ASYNC INSERT QUEUE {self.database}.{self.table}".encode("utf-8")
+        )
+        still_running = {
+            cols[0]
+            for cols in self.query_tsv(
+                f"SELECT query_id FROM system.processes WHERE query_id IN ({in_list})"
+            )
+            if cols
+        }
+        still_queued = {
+            cols[0]
+            for cols in self.query_tsv(
+                "SELECT arrayJoin(query_ids) FROM system.asynchronous_inserts "
+                f"WHERE database = '{self.database}' AND table = '{self.table}'"
+            )
+            if cols and cols[0] in wanted
+        }
+        return sorted(still_running | still_queued)
 
     def query_tsv(self, sql: str, *, params: Optional[Mapping[str, str]] = None) -> List[List[str]]:
         merged = dict(params or {})
