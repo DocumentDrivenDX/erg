@@ -164,6 +164,17 @@ class HubServerCase(unittest.TestCase):
             tls.sendall(raw)
             return stream.readline()
 
+    def healthz(self, port=None):
+        context = ssl.create_default_context(cafile=str(self.cert))
+        with socket.create_connection(
+            ("127.0.0.1", port or self.server.server_port), timeout=3
+        ) as conn:
+            with context.wrap_socket(conn, server_hostname="127.0.0.1") as tls:
+                tls.sendall(b"GET /healthz HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+                with tls.makefile("rb") as stream:
+                    _, body = stream.read().split(b"\r\n\r\n", 1)
+        return json.loads(body)
+
     def edit_config(self, **changes):
         config = json.loads(self.config.read_text())
         self.config.write_text(json.dumps(dict(config, **changes)))
@@ -261,6 +272,89 @@ class HubAdmissionTest(HubServerCase):
         self.server.shutdown()
         self.server.server_close()
         self.assertEqual(self.server._readers, [])
+
+    def test_symlinked_database_checkpoints_target_wal_and_reports_status(self):
+        target_dir = self.root / "real"
+        target_dir.mkdir()
+        target = target_dir / "target.db"
+        alias = self.root / "alias.db"
+        alias.symlink_to(target)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.cert, self.key)
+        server = hub_http.Server(
+            ("127.0.0.1", 0),
+            alias,
+            context,
+            {self.dispatcher_token: hub_http.Grant("dispatcher")},
+        )
+        self.addCleanup(server.server_close)
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(server.shutdown)
+        client = delivery_client.HTTPS(
+            "https://127.0.0.1:" + str(server.server_port),
+            lambda: self.dispatcher_token,
+            context=ssl.create_default_context(cafile=str(self.cert)),
+        )
+        with patch.object(hub_http, "CHECKPOINT_INTERVAL", 0.05), patch.object(
+            hub_http, "CHECKPOINT_WAL_BYTES", 1
+        ):
+            client.request(
+                "/v1/work", data=delivery_protocol.encode({"records": [job()]}), expected=200
+            )
+            self.assertFalse(Path(str(alias) + "-wal").exists())
+            self.assertTrue(Path(str(target) + "-wal").is_file())
+            deadline = time.monotonic() + 3
+            status = self.healthz(server.server_port)
+            while status["last_checkpoint_at"] is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+                status = self.healthz(server.server_port)
+        self.assertEqual(status["status"], "ok")
+        self.assertGreater(status["wal_bytes"], 0)
+        self.assertIsNotNone(status["last_checkpoint_at"])
+
+    def test_dead_checkpoint_worker_restarts_on_write_and_runs_bounded_fallback(self):
+        dead = threading.Thread(target=lambda: None)
+        dead.start()
+        dead.join()
+        self.server._checkpoint_thread = dead
+        self.append(call())
+        with patch.object(hub_http, "CHECKPOINT_HARD_WAL_BYTES", 1):
+            self.send()
+        self.assertIsNot(self.server._checkpoint_thread, dead)
+        self.assertTrue(self.server._checkpoint_thread.is_alive())
+        status = self.healthz()
+        self.assertEqual(status["wal_bytes"], 0)
+        self.assertIsNotNone(status["last_checkpoint_at"])
+
+    def test_pinned_reader_bounds_and_rate_limits_fallback_until_released(self):
+        with closing(store.open_readonly(str(self.hub))) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            with patch.object(hub_http, "CHECKPOINT_HARD_WAL_BYTES", 1), patch.object(
+                hub_http, "CHECKPOINT_FALLBACK_INTERVAL", 60.0
+            ), patch.object(hub_http, "CHECKPOINT_FALLBACK_TIMEOUT_MS", 20):
+                self.append(call("x:pinned-1"))
+                self.send()
+                pinned_status = self.healthz()
+                self.assertGreater(pinned_status["wal_bytes"], 0)
+                self.assertIsNone(pinned_status["last_checkpoint_at"])
+                with patch.object(
+                    hub_store, "bounded_checkpoint", wraps=hub_store.bounded_checkpoint
+                ) as fallback:
+                    self.append(call("x:pinned-2"))
+                    self.send()
+                self.assertEqual(fallback.call_count, 0)
+            reader.rollback()
+        with self.server._checkpoint_lock:
+            self.server._last_fallback_at = -hub_http.CHECKPOINT_FALLBACK_INTERVAL
+        with patch.object(hub_http, "CHECKPOINT_HARD_WAL_BYTES", 1):
+            self.append(call("x:released"))
+            self.send()
+        released_status = self.healthz()
+        self.assertEqual(released_status["wal_bytes"], 0)
+        self.assertIsNotNone(released_status["last_checkpoint_at"])
 
 
 class HubWireTest(HubServerCase):

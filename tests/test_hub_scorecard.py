@@ -426,7 +426,9 @@ class HubScorecardTest(unittest.TestCase):
     def test_chunked_bulk_queries_cover_more_than_five_hundred_sessions(self):
         sessions = [hub_fields.new_machine_id() for _ in range(505)]
         child = hub_fields.new_machine_id()
+        shared = hub_fields.new_machine_id()
         events = [dict(call(f"x:chunk-{i}", out=2), session=s) for i, s in enumerate(sessions)]
+        events.extend(dict(call(f"x:shared-{i}", out=1), session=shared) for i in range(505))
         events.append(
             dict(
                 t="session",
@@ -448,7 +450,25 @@ class HubScorecardTest(unittest.TestCase):
             )
             for i, s in enumerate(sessions)
         ]
+        jobs.extend(
+            [
+                job(
+                    hub_fields.opaque_id("shared-early"),
+                    started_at=TS,
+                    finished_at=TS + 10,
+                    sessions=[dict(tool="codex", session=shared)],
+                ),
+                job(
+                    hub_fields.opaque_id("shared-late"),
+                    started_at=TS + 20,
+                    finished_at=TS + 30,
+                    sessions=[dict(tool="codex", session=shared)],
+                ),
+            ]
+        )
         for start in range(0, len(jobs), 500):
             hub_store.accept_work(self.db, jobs[start : start + 500])
         (row,) = hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"]
-        self.assertEqual((row["jobs"], row["calls"], row["out"]), (505, 506, 505 * 2 + 5))
+        self.assertEqual(
+            (row["jobs"], row["calls"], row["out"]), (506, 505 + 1 + 505, 505 * 2 + 5 + 505)
+        )

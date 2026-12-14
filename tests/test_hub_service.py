@@ -127,6 +127,22 @@ class HubServiceTest(unittest.TestCase):
         )
         self.assertEqual(hub_service._backup_files(self.backup_dir), [first, second])
 
+    def test_backup_raises_when_directory_fsync_fails_after_rename(self):
+        self.seed_basic()
+        real_fsync = hub_service.os.fsync
+        calls = []
+
+        def fail_dir_fsync(fd):
+            calls.append(fd)
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(5, "simulated directory fsync error")
+            return real_fsync(fd)
+
+        with patch.object(hub_service.os, "fsync", side_effect=fail_dir_fsync):
+            with self.assertRaises(OSError):
+                hub_service.backup(self.path, self.backup_dir, now=TS)
+        self.assertGreaterEqual(len(calls), 2)
+
     def test_backup_pins_snapshot_for_copy_only_and_excludes_later_writes(self):
         """Backup pins a snapshot only for the one-step copy and excludes writes committed after."""
         self.seed_basic()

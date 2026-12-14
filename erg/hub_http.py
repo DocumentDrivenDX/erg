@@ -3,6 +3,7 @@
 import hashlib
 import io
 import ipaddress
+import os
 import re
 import socket
 import sqlite3
@@ -30,6 +31,9 @@ WAITING_BATCHES = 8  # The other connections stay free for scorecards and work.
 DAILY_CLOSE_INTERVAL = 86400.0
 CHECKPOINT_INTERVAL = 1.0
 CHECKPOINT_WAL_BYTES = 4 * 1024 * 1024
+CHECKPOINT_HARD_WAL_BYTES = 256 * 1024 * 1024
+CHECKPOINT_FALLBACK_INTERVAL = 30.0
+CHECKPOINT_FALLBACK_TIMEOUT_MS = 250
 READ_CACHE_KIB = 16 * 1024
 POST_LIMITS = {"/v1/batches": wire.MAX_BATCH, "/v1/work": 1024 * 1024}
 
@@ -162,8 +166,11 @@ class Handler(BaseHTTPRequestHandler):
     def _post(self, path, length, grant):
         if path == "/v1/batches":
             with self._batch_turn():
-                return self._accept(path, length, grant)
-        return self._accept(path, length, grant)
+                reply = self._accept(path, length, grant)
+        else:
+            reply = self._accept(path, length, grant)
+        self.server.ensure_checkpoint_progress()
+        return reply
 
     def _accept(self, path, length, grant):
         if path == "/v1/batches":
@@ -230,7 +237,7 @@ class Handler(BaseHTTPRequestHandler):
             if target.scheme or target.netloc or target.fragment:
                 raise HubError(400, "bad_request")
             if method == "GET" and path == "/healthz" and not target.query:
-                response = 200, {"status": "ok"}
+                response = 200, self.server.status()
             else:
                 role = ROLES.get((method, path))
                 if role is None:
@@ -286,8 +293,15 @@ class Server(ThreadingHTTPServer):
         self._closing_lock = threading.Lock()
         self._closing_stop = threading.Event()
         self._closing_thread = None
+        self._checkpoint_lock = threading.Lock()
         self._checkpoint_stop = threading.Event()
         self._checkpoint_thread = None
+        self._checkpoint_started = False
+        self._write_seq = 1
+        self._checkpointed_seq = 0
+        self._last_checkpoint_frames = 0
+        self._last_checkpoint_at = None
+        self._last_fallback_at = -CHECKPOINT_FALLBACK_INTERVAL
         self._readers_lock = threading.Lock()
         self._readers = []
         self._closed = False
@@ -327,15 +341,87 @@ class Server(ThreadingHTTPServer):
             if not keep:
                 db.close()
 
+    def _wal_path(self):
+        return Path(os.path.realpath(self.database) + "-wal")
+
+    def _wal_bytes(self):
+        try:
+            return self._wal_path().stat().st_size
+        except OSError:
+            return 0
+
+    def status(self):
+        with self._checkpoint_lock:
+            last_checkpoint_at = self._last_checkpoint_at
+        return {
+            "status": "ok",
+            "wal_bytes": self._wal_bytes(),
+            "last_checkpoint_at": last_checkpoint_at,
+        }
+
+    def _record_checkpoint(self, result, *, seq=None, truncated=False):
+        busy = bool(result.get("busy") or result.get("state") == "busy")
+        frames = result.get("frames", 0)
+        done = result.get("checkpointed", 0)
+        with self._checkpoint_lock:
+            progressed = (truncated and not busy) or done > self._last_checkpoint_frames
+            if done > 0 and seq is not None and seq != self._checkpointed_seq:
+                progressed = True
+            if progressed:
+                self._last_checkpoint_at = time.time()
+            self._last_checkpoint_frames = 0 if (truncated and not busy) else done
+            if seq is not None and not busy and done >= frames:
+                self._checkpointed_seq = seq
+
+    def _start_checkpoint_worker(self):
+        with self._checkpoint_lock:
+            if self._checkpoint_stop.is_set():
+                return
+            if self._checkpoint_thread is not None and self._checkpoint_thread.is_alive():
+                return
+            thread = threading.Thread(target=self._checkpoint_loop, daemon=True)
+            self._checkpoint_thread = thread
+            self._checkpoint_started = True
+            thread.start()
+
+    def ensure_checkpoint_progress(self):
+        with self._checkpoint_lock:
+            self._write_seq += 1
+            seq = self._write_seq
+        if self._checkpoint_started and not self._checkpoint_stop.is_set():
+            thread = self._checkpoint_thread
+            if thread is None or not thread.is_alive():
+                self._start_checkpoint_worker()
+        if self._wal_bytes() < CHECKPOINT_HARD_WAL_BYTES:
+            return
+        now = time.monotonic()
+        with self._checkpoint_lock:
+            if now - self._last_fallback_at < CHECKPOINT_FALLBACK_INTERVAL:
+                return
+            self._last_fallback_at = now
+        try:
+            result = hub_store.bounded_checkpoint(
+                self.writer, timeout_ms=CHECKPOINT_FALLBACK_TIMEOUT_MS
+            )
+        except sqlite3.Error:
+            return
+        self._record_checkpoint(result, seq=seq, truncated=True)
+
     def _checkpoint_loop(self):
-        wal = Path(str(self.database) + "-wal")
-        with closing(sqlite3.connect(str(self.database), timeout=30)) as db:
-            while not self._checkpoint_stop.wait(CHECKPOINT_INTERVAL):
-                try:
-                    if wal.is_file() and wal.stat().st_size >= CHECKPOINT_WAL_BYTES:
-                        store.passive_checkpoint(db)
-                except (sqlite3.Error, OSError):
-                    pass
+        target = os.path.realpath(self.database)
+        try:
+            with closing(sqlite3.connect(target, timeout=30)) as db:
+                while not self._checkpoint_stop.wait(CHECKPOINT_INTERVAL):
+                    try:
+                        with self._checkpoint_lock:
+                            seq = self._write_seq
+                            dirty = seq != self._checkpointed_seq
+                        if dirty and self._wal_bytes() >= CHECKPOINT_WAL_BYTES:
+                            self._record_checkpoint(store.passive_checkpoint(db), seq=seq)
+                    except (sqlite3.Error, OSError):
+                        pass
+        except (sqlite3.Error, OSError):
+            pass
 
     def close_expired(self, now):
         """Settle old groups at the price card this process loaded at start.
@@ -379,11 +465,9 @@ class Server(ThreadingHTTPServer):
 
     def serve_forever(self, poll_interval=0.5):
         closing_thread = threading.Thread(target=self._closing_loop, daemon=True)
-        checkpoint_thread = threading.Thread(target=self._checkpoint_loop, daemon=True)
         self._closing_thread = closing_thread
-        self._checkpoint_thread = checkpoint_thread
         closing_thread.start()
-        checkpoint_thread.start()
+        self._start_checkpoint_worker()
         try:
             super().serve_forever(poll_interval=poll_interval)
         finally:

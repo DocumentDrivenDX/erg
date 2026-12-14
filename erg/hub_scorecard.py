@@ -193,25 +193,26 @@ class _Usage:
                 chunk,
             ):
                 self.add_late(calls, fresh_in, cache_read, cache_write, out)
-        session_keys = defaultdict(list)
+        seen = set()
         for sessions, clause in ((alone_sessions, " AND apart=1"), (shared_sessions, "")):
             for chunk in _chunks(sessions):
                 marks = ",".join("?" * len(chunk))
-                for session, key in self.db.execute(
+                cursor = self.db.execute(
                     f"SELECT DISTINCT session,key FROM calls WHERE session IN ({marks}){clause}",
                     chunk,
-                ):
-                    session_keys[session].append(key)
-        seen = set()
-        for session in linked:
-            for key in session_keys.get(session, ()):
-                if key in seen:
-                    continue
-                ranked = self.names.ranked(self.names.copies(key))
-                # A copy that does not count leaves the call to the sessions where one does.
-                if any(copy["session"] == session for copy in ranked):
-                    seen.add(key)
-                    self.read_call(ranked)
+                )
+                while True:
+                    rows = cursor.fetchmany(500)
+                    if not rows:
+                        break
+                    for session, key in rows:
+                        if key in seen:
+                            continue
+                        ranked = self.names.ranked(self.names.copies(key))
+                        # A copy that does not count leaves the call to the sessions where one does.
+                        if any(copy["session"] == session for copy in ranked):
+                            seen.add(key)
+                            self.read_call(ranked)
 
     def claim(self, session):
         """Return the nearest listed session's jobs, and whether this session is listed."""

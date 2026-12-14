@@ -88,6 +88,20 @@ def close(db):
         db.close()
 
 
+def bounded_checkpoint(db, *, timeout_ms=250):
+    """Run a short blocking TRUNCATE checkpoint inside the writer lock."""
+    with _WRITER:
+        if db.in_transaction:
+            raise ValueError("checkpoint requires an idle connection")
+        timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+        try:
+            db.execute(f"PRAGMA busy_timeout={int(timeout_ms)}")
+            busy, frames, done = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            return dict(busy=bool(busy), frames=frames, checkpointed=done)
+        finally:
+            db.execute(f"PRAGMA busy_timeout={int(timeout)}")
+
+
 def initialize(path, card=None):
     """Create the tables and bring totals and review prices in line with the price card.
 
