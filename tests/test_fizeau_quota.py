@@ -452,6 +452,14 @@ class FizeauQuota(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fizeau_quota.events(bad_source, TS)
 
+    def test_fractional_ts_rejected(self):
+        with self.assertRaises(ValueError):
+            fizeau_quota.events(fixture(), 0.5)
+
+    def test_ts_beyond_int64_rejected(self):
+        with self.assertRaises(ValueError):
+            fizeau_quota.events(fixture(), 2**63)
+
 
 if __name__ == "__main__":
     unittest.main()

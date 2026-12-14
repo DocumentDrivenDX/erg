@@ -142,8 +142,8 @@ def events(caches, ts, rejects=None):
     negative percentage, and a window_minutes that is missing or 0 or less,
     stay null. The window's list position joins the uid digest so two
     windows with the same limit_id and name, or two unnamed windows, never
-    collide. Raises ValueError when ``ts`` is not a positive number or
-    ``caches`` is not a dict.
+    collide. Raises ValueError when ``ts`` is not an int in ``[1, 2**63 - 1]``
+    or ``caches`` is not a dict.
 
     A window whose retained values include text with an unpaired UTF-16
     surrogate or an integer outside SQLite's signed 64-bit domain is dropped
@@ -151,12 +151,10 @@ def events(caches, ts, rejects=None):
     window appends its ``(tool, position)`` so the caller can count the
     source as degraded while other rows still emit.
     """
-    stamp = accounting.number(ts)
-    if stamp is None or stamp <= 0:
-        raise ValueError("observation timestamp must be positive")
+    if isinstance(ts, bool) or not isinstance(ts, int) or not 1 <= ts <= INT64_MAX:
+        raise ValueError("observation timestamp must be an integer in [1, 2**63 - 1]")
     if not isinstance(caches, dict):
         raise ValueError("quota caches must be a tool-keyed dict")
-    ts = int(stamp)
     rows = []
     for tool in TOOLS:
         cache = caches.get(tool)
