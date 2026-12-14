@@ -38,7 +38,7 @@ def compile_ledger(path):
         if entry is None:
             continue
         m = re.match(
-            r"    (channel|as_of|source|input|output|cache_read|cache_write_5m|cache_write_1h|service_tier): (.+)",
+            r"    (channel|as_of|source|price_kind|input|output|cache_read|cache_write_5m|cache_write_1h|service_tier): (.+)",
             line,
         )
         if m:
