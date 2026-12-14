@@ -59,7 +59,7 @@ def sync_one(db, host, full=False, retained=False, offline=False):
         raise ValueError("retained and offline collection are local-only")
     name = host["name"] if host else None
     known = store.last_sync(db, name) if name else None
-    from . import collect, session_sources
+    from . import collect, fizeau_caches, session_sources
 
     if not name:  # local machine name comes from hello; peek at DB by hostname
         name = collect.machine_name()
@@ -93,7 +93,11 @@ def sync_one(db, host, full=False, retained=False, offline=False):
     if host is None:
         output = io.StringIO()
         with redirect_stdout(output):
-            skipped = {"grok": session_sources.collect_grok(), "agy": session_sources.collect_agy()}
+            skipped = {
+                "grok": session_sources.collect_grok(),
+                "agy": session_sources.collect_agy(),
+                "fizeau_quota": fizeau_caches.collect_fizeau_quota(),
+            }
         lines.extend(output.getvalue().splitlines())
         for tool, count in skipped.items():
             if count:

@@ -238,6 +238,26 @@ class FizeauQuota(unittest.TestCase):
         )
         self.assertEqual([r["resets_at"] for r in rows], [None, None])
 
+    def test_fractional_reset_unix_below_one_is_null(self):
+        # A fractional clock is not a reset reading; it must stay null rather
+        # than truncate to zero and record 0 as an available reset clock.
+        rows = fizeau_quota.events(
+            {"codex": {"windows": [{"name": "a", "resets_at_unix": 0.5, "used_percent": 1.0}]}},
+            TS,
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertIsNone(rows[0]["resets_at"])
+
+    def test_reset_unix_beyond_iso_epoch_bound_is_null(self):
+        # Clocks past the portable ISO epoch bound (9999-12-31T23:59:59Z)
+        # stay null instead of being retained as bogus reset figures.
+        rows = fizeau_quota.events(
+            {"codex": {"windows": [{"name": "a", "resets_at_unix": 2**40, "used_percent": 1.0}]}},
+            TS,
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertIsNone(rows[0]["resets_at"])
+
     def test_missing_account_or_plan_type(self):
         window = {"name": "5h", "used_percent": 1.0}
         for account in (None, {}, {"email": EMAIL}, {"plan_type": "  "}):
@@ -271,6 +291,94 @@ class FizeauQuota(unittest.TestCase):
             {"grok": {"windows": [{"name": "5h", "used_percent": -1.0}]}}, TS
         )
         self.assertIsNone(rows[0]["used_percent"])
+
+    def test_hostile_values_are_rejected_and_reported(self):
+        # Unpaired surrogates and integers past SQLite's signed 64-bit domain
+        # crash the store's binds downstream, so their windows are dropped
+        # before emission and reported for degraded-source counting.
+        rejects = []
+        caches = {
+            "claude": {
+                "windows": [
+                    {"name": "5h\ud800", "used_percent": 1.0},
+                    {"name": "ok", "used_percent": 2.0},
+                    {"name": "big-clock", "resets_at_unix": 2**63},
+                    {"name": "big-percent", "used_percent": 2**64},
+                    {"name": "big-minutes", "window_minutes": 2**70},
+                ]
+            }
+        }
+        rows = fizeau_quota.events(caches, TS, rejects)
+        # The oversized reset clock clamps to null (beyond the portable ISO
+        # epoch bound) instead of rejecting the window; the remaining hostile
+        # values still drop their windows and report their positions.
+        self.assertEqual([r["window"] for r in rows], ["ok", "big-clock"])
+        big_clock = next(r for r in rows if r["window"] == "big-clock")
+        self.assertIsNone(big_clock["resets_at"])
+        self.assertEqual(rejects, [("claude", 0), ("claude", 3), ("claude", 4)])
+
+    def test_huge_float_is_rejected(self):
+        rejects = []
+        rows = fizeau_quota.events(
+            {
+                "claude": {
+                    "windows": [
+                        {"name": "5h", "used_percent": 1e308},
+                        {"name": "ok", "used_percent": 12.5},
+                    ]
+                }
+            },
+            TS,
+            rejects,
+        )
+        self.assertEqual([r["window"] for r in rows], ["ok"])
+        self.assertEqual(rows[0]["used_percent"], 12.5)
+        self.assertEqual(rejects, [("claude", 0)])
+
+    def test_float_past_int64_domain_is_rejected(self):
+        rejects = []
+        rows = fizeau_quota.events(
+            {
+                "claude": {
+                    "windows": [
+                        {"name": "5h", "used_percent": float(2**64)},
+                        {"name": "7d", "window_minutes": float(2**64)},
+                        {"name": "ok", "used_percent": 2.0},
+                    ]
+                }
+            },
+            TS,
+            rejects,
+        )
+        self.assertEqual([r["window"] for r in rows], ["ok"])
+        self.assertEqual(rejects, [("claude", 0), ("claude", 1)])
+
+    def test_fractional_window_minutes_is_rejected(self):
+        rejects = []
+        rows = fizeau_quota.events(
+            {
+                "claude": {
+                    "windows": [
+                        {"name": "5h", "window_minutes": 1.5, "used_percent": 1.0},
+                        {"name": "ok", "window_minutes": 300.0, "used_percent": 2.0},
+                    ]
+                }
+            },
+            TS,
+            rejects,
+        )
+        self.assertEqual([r["window"] for r in rows], ["ok"])
+        self.assertEqual(rows[0]["window_minutes"], 300)
+        self.assertEqual(rejects, [("claude", 0)])
+
+    def test_hostile_plan_degrades_every_window(self):
+        # The plan label rides on every row of a cache, so one hostile label
+        # drops all of that cache's windows and reports each position.
+        cache = {"windows": [{"name": "a"}, {"name": "b"}], "account": {"plan_type": "max\ud800"}}
+        rejects = []
+        rows = fizeau_quota.events({"grok": cache}, TS, rejects)
+        self.assertEqual(rows, [])
+        self.assertEqual(rejects, [("grok", 0), ("grok", 1)])
 
     def test_identity_and_money_sentinels_not_stored(self):
         # Go's decoder ignores unknown JSON keys, so a cache file can carry
@@ -343,6 +451,14 @@ class FizeauQuota(unittest.TestCase):
         for bad_source in ([], "claude-quota.json", None):
             with self.assertRaises(ValueError):
                 fizeau_quota.events(bad_source, TS)
+
+    def test_fractional_ts_rejected(self):
+        with self.assertRaises(ValueError):
+            fizeau_quota.events(fixture(), 0.5)
+
+    def test_ts_beyond_int64_rejected(self):
+        with self.assertRaises(ValueError):
+            fizeau_quota.events(fixture(), 2**63)
 
 
 if __name__ == "__main__":

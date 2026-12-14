@@ -27,17 +27,49 @@ into a row, ``account_key``/``subscription_key`` stay empty strings, and
 each window's list position joins the uid digest so duplicate or unnamed
 windows never collide. Timestamps follow the erg contract (Unix seconds);
 fizeau's ``resets_at_unix`` is already a Unix epoch.
+
+A cache file is attacker-influenceable local state, so a value SQLite cannot
+bind intact never becomes a row: text carrying an unpaired UTF-16 surrogate
+raises UnicodeEncodeError at bind time, and an integer outside the signed
+64-bit domain raises OverflowError, both downstream in store.ingest instead
+of here. Each such window is rejected before emission and reported through
+the caller's ``rejects`` list so its source degrades while every other row
+and source still collects.
 """
 
+import math
 from typing import Any, Dict
 
 from . import accounting
 
 PROVENANCE = "fizeau_quota_cache"
 
+# SQLite binds integers inside a signed 64-bit domain; anything larger
+# overflows the store rather than the reader.
+INT64_MIN = -(2**63)
+INT64_MAX = 2**63 - 1
+
+# Portable ISO epoch bound (9999-12-31T23:59:59Z in Unix seconds); a reset
+# clock past it is not a retained reading.
+RESET_UNIX_MAX = 253402300799
+
 # The four tools whose fizeau quota caches are projected. Other keys in the
 # caches dict (or caches that are not snapshot dicts) are ignored.
 TOOLS = ("claude", "codex", "gemini", "grok")
+
+
+def _hostile(value):
+    """True when a retained row value cannot reach the store intact."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return True
+    elif isinstance(value, int) and not isinstance(value, bool):
+        return not INT64_MIN <= value <= INT64_MAX
+    elif isinstance(value, float):
+        return not math.isfinite(value) or not INT64_MIN <= value <= INT64_MAX
+    return False
 
 
 def _plan(cache):
@@ -47,9 +79,13 @@ def _plan(cache):
 
 
 def _reset_unix(window):
-    """The row reset clock is resets_at_unix only; phrases are never parsed."""
+    """The row reset clock is resets_at_unix only; phrases are never parsed.
+
+    A clock below 1 or beyond the portable ISO epoch bound is not a reset
+    reading and stays null; a fractional value is never truncated to zero.
+    """
     value = accounting.number(window.get("resets_at_unix"))
-    if value is None or value <= 0:
+    if value is None or value < 1 or value > RESET_UNIX_MAX:
         return None
     return int(value)
 
@@ -63,7 +99,11 @@ def _minutes(window):
     # A zero or negative window length is not a reading; fizeau's Gemini
     # parser leaves WindowMinutes unset and Claude extra usage writes 0.
     value = accounting.number(window.get("window_minutes"))
-    return None if value is None or value <= 0 else value
+    if value is None or value <= 0:
+        return None
+    if isinstance(value, float) and value.is_integer() and INT64_MIN <= value <= INT64_MAX:
+        return int(value)
+    return value
 
 
 def _row(tool, plan, limit_id, window, ts, position) -> Dict[str, Any]:
@@ -90,7 +130,7 @@ def _row(tool, plan, limit_id, window, ts, position) -> Dict[str, Any]:
     )
 
 
-def events(caches, ts):
+def events(caches, ts, rejects=None):
     """Quota event rows for parsed fizeau quota cache objects.
 
     ``caches`` is a dict keyed by tool ("claude", "codex", "gemini", "grok")
@@ -102,15 +142,19 @@ def events(caches, ts):
     negative percentage, and a window_minutes that is missing or 0 or less,
     stay null. The window's list position joins the uid digest so two
     windows with the same limit_id and name, or two unnamed windows, never
-    collide. Raises ValueError when ``ts`` is not a positive number or
-    ``caches`` is not a dict.
+    collide. Raises ValueError when ``ts`` is not an int in ``[1, 2**63 - 1]``
+    or ``caches`` is not a dict.
+
+    A window whose retained values include text with an unpaired UTF-16
+    surrogate or an integer outside SQLite's signed 64-bit domain is dropped
+    instead of crashing collection; when ``rejects`` is a list, each dropped
+    window appends its ``(tool, position)`` so the caller can count the
+    source as degraded while other rows still emit.
     """
-    stamp = accounting.number(ts)
-    if stamp is None or stamp <= 0:
-        raise ValueError("observation timestamp must be positive")
+    if isinstance(ts, bool) or not isinstance(ts, int) or not 1 <= ts <= INT64_MAX:
+        raise ValueError("observation timestamp must be an integer in [1, 2**63 - 1]")
     if not isinstance(caches, dict):
         raise ValueError("quota caches must be a tool-keyed dict")
-    ts = int(stamp)
     rows = []
     for tool in TOOLS:
         cache = caches.get(tool)
@@ -125,11 +169,20 @@ def events(caches, ts):
                 continue
             limit_id = accounting.text(window.get("limit_id")) or None
             name = accounting.text(window.get("name")) or None
+            used = _used(window)
+            minutes = _minutes(window)
+            reset = _reset_unix(window)
+            retained = (plan, limit_id, name, used, minutes, reset)
+            if any(_hostile(value) for value in retained) or isinstance(minutes, float):
+                # Reject before emitting a row; the caller degrades its source.
+                if rejects is not None:
+                    rejects.append((tool, position))
+                continue
             row = _row(tool, plan, limit_id, name, ts, position)
             row.update(
-                used_percent=_used(window),
-                window_minutes=_minutes(window),
-                resets_at=_reset_unix(window),
+                used_percent=used,
+                window_minutes=minutes,
+                resets_at=reset,
                 event="snapshot",
             )
             rows.append(row)
