@@ -618,7 +618,13 @@ class HybridIngestTest(unittest.TestCase):
                     raw_a, dig_a, enrollment=self.enrollment, machine=self.machine, generation=1
                 )
 
-        # Different batch reusing seq=1 must be rejected as 409 conflict without writing rows.
+        with self.store.meta.readonly() as db:
+            rows = db.execute("SELECT id,length(payload) FROM pending_batches").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], 1)
+        self.assertLessEqual(rows[0][1], delivery_protocol.MAX_BATCH + 1)
+
+        # Different batch reusing seq=1 triggers recovery of Batch A first, then 409 resync_required.
         raw_b, dig_b = _make_batch(
             self.enrollment,
             self.machine,
@@ -629,10 +635,11 @@ class HybridIngestTest(unittest.TestCase):
             self.store.accept_batch(
                 raw_b, dig_b, enrollment=self.enrollment, machine=self.machine, generation=1
             )
-        self.assertEqual((err_b.exception.status, err_b.exception.code), (409, "conflict"))
+        self.assertEqual((err_b.exception.status, err_b.exception.code), (409, "resync_required"))
+        self.assertEqual(self.store.delivery_status(self.machine, 1), 2)
         self.assertEqual(len(self.ch._final_rows()), 2)
 
-        # Same batch_id with altered payload or higher generation while pending -> 409 conflict.
+        # Same batch_id with altered payload -> 409 conflict.
         raw_same_id, dig_same_id = _make_batch(
             self.enrollment,
             self.machine,
@@ -650,36 +657,133 @@ class HybridIngestTest(unittest.TestCase):
             )
         self.assertEqual((err_id.exception.status, err_id.exception.code), (409, "conflict"))
 
-        raw_gen2, dig_gen2 = _make_batch(
-            self.enrollment,
-            self.machine,
-            [call("x:00000000-0000-4000-8000-000000000403", out=99)],
-            start_seq=1,
-            gen=2,
-        )
-        with self.assertRaises(HubError) as err_gen:
-            self.store.accept_batch(
-                raw_gen2, dig_gen2, enrollment=self.enrollment, machine=self.machine, generation=2
-            )
-        self.assertEqual((err_gen.exception.status, err_gen.exception.code), (409, "conflict"))
-
-        # Original pending batch finishes cleanly, allowing subsequent batches.
+        # Exact replay of Batch A returns the committed receipt idempotently.
         receipt_a = self.store.accept_batch(
             raw_a, dig_a, enrollment=self.enrollment, machine=self.machine, generation=1
         )
         self.assertEqual(receipt_a["materialized_through"], 2)
-        self.assertEqual(self.store.delivery_status(self.machine, 1), 2)
+        self.assertEqual(len(self.ch._final_rows()), 2)
 
-        raw_c, dig_c = _make_batch(
+        # Even if sender NEVER retries a pending batch, a newer generation recovers it and succeeds.
+        raw_a2, dig_a2 = _make_batch(
             self.enrollment,
             self.machine,
             [call("x:00000000-0000-4000-8000-000000000403", out=99)],
             start_seq=3,
         )
-        receipt_c = self.store.accept_batch(
-            raw_c, dig_c, enrollment=self.enrollment, machine=self.machine, generation=1
+        with patch.object(self.store.meta, "record_receipt", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.store.accept_batch(
+                    raw_a2, dig_a2, enrollment=self.enrollment, machine=self.machine, generation=1
+                )
+
+        raw_gen2, dig_gen2 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [call("x:00000000-0000-4000-8000-000000000404", out=11)],
+            start_seq=1,
+            gen=2,
         )
-        self.assertEqual(receipt_c["materialized_through"], 3)
+        receipt_gen2 = self.store.accept_batch(
+            raw_gen2, dig_gen2, enrollment=self.enrollment, machine=self.machine, generation=2
+        )
+        self.assertEqual(receipt_gen2["materialized_through"], 1)
+        self.assertEqual(self.store.delivery_status(self.machine, 2), 1)
+        self.assertEqual(len(self.ch._final_rows()), 4)
+        with self.store.meta.readonly() as db:
+            gen1_receipts = db.execute(
+                "SELECT first,last FROM receipts WHERE generation=1 ORDER BY first"
+            ).fetchall()
+        self.assertEqual(gen1_receipts, [(1, 2), (3, 3)])
+
+    def test_pending_batch_recovers_on_startup_and_while_clickhouse_unavailable(self):
+        raw_a, dig_a = _make_batch(
+            self.enrollment,
+            self.machine,
+            [
+                call("x:00000000-0000-4000-8000-000000000411", out=5),
+                call("x:00000000-0000-4000-8000-000000000412", out=6),
+            ],
+            start_seq=1,
+        )
+        self.ch.fail_insert = True
+        with self.assertRaises(HubError) as err_insert:
+            self.store.accept_batch(
+                raw_a, dig_a, enrollment=self.enrollment, machine=self.machine, generation=1
+            )
+        self.assertEqual(
+            (err_insert.exception.status, err_insert.exception.code), (503, "unavailable")
+        )
+        self.assertEqual(self.store.delivery_status(self.machine, 1), 0)
+        with self.store.meta.readonly() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pending_batches").fetchone()[0], 1)
+
+        # While ClickHouse stays unavailable, a newer batch fails 503 during pending recovery.
+        raw_gen2, dig_gen2 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [call("x:00000000-0000-4000-8000-000000000413", out=7)],
+            start_seq=1,
+            gen=2,
+        )
+        with self.assertRaises(HubError) as err_blocked:
+            self.store.accept_batch(
+                raw_gen2, dig_gen2, enrollment=self.enrollment, machine=self.machine, generation=2
+            )
+        self.assertEqual(
+            (err_blocked.exception.status, err_blocked.exception.code), (503, "unavailable")
+        )
+
+        # Once ClickHouse returns, the newer batch recovers pending Batch A and succeeds.
+        self.ch.fail_insert = False
+        receipt_gen2 = self.store.accept_batch(
+            raw_gen2, dig_gen2, enrollment=self.enrollment, machine=self.machine, generation=2
+        )
+        self.assertEqual(receipt_gen2["materialized_through"], 1)
+        self.assertEqual(self.store.delivery_status(self.machine, 2), 1)
+        self.assertEqual(len(self.ch._final_rows()), 3)
+        with self.store.meta.readonly() as db:
+            gen1_receipts = db.execute(
+                "SELECT first,last FROM receipts WHERE generation=1 ORDER BY first"
+            ).fetchall()
+            self.assertEqual(db.execute("SELECT count(*) FROM pending_batches").fetchone()[0], 0)
+        self.assertEqual(gen1_receipts, [(1, 2)])
+
+        # Startup recovery via initialize() commits any pending batch from a second machine.
+        e2, m2 = hub_fields.new_machine_id(), hub_fields.new_machine_id()
+        raw_m2, dig_m2 = _make_batch(
+            e2,
+            m2,
+            [
+                call("x:00000000-0000-4000-8000-000000000414", out=8),
+                call("x:00000000-0000-4000-8000-000000000415", out=9),
+            ],
+            start_seq=1,
+        )
+        with patch.object(self.store.meta, "record_receipt", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.store.accept_batch(raw_m2, dig_m2, enrollment=e2, machine=m2, generation=1)
+        self.assertEqual(self.store.delivery_status(m2, 1), 0)
+
+        restarted = hub_hybrid.HybridStore(self.root / "meta.db", self.ch)
+        restarted.initialize()
+        self.addCleanup(restarted.close)
+        self.assertEqual(restarted.delivery_status(m2, 1), 2)
+        with restarted.meta.readonly() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pending_batches").fetchone()[0], 0)
+        raw_m2_next, dig_m2_next = _make_batch(
+            e2,
+            m2,
+            [call("x:00000000-0000-4000-8000-000000000416", out=10)],
+            start_seq=3,
+        )
+        self.assertEqual(
+            restarted.accept_batch(
+                raw_m2_next, dig_m2_next, enrollment=e2, machine=m2, generation=1
+            )["materialized_through"],
+            3,
+        )
+        self.assertEqual(restarted.delivery_status(m2, 1), 3)
 
     def test_backend_pair_lock_serializes_multiple_hybrid_store_instances(self):
         store2 = hub_hybrid.HybridStore(self.root / "meta.db", self.ch)

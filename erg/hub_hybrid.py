@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 import weakref
+import zlib
 from contextlib import contextmanager
 
 from . import delivery_protocol, hub_calls, hub_clickhouse, hub_fields, hub_meta, hub_prices
@@ -97,6 +98,29 @@ def _latest_row(rows):
     return max(rows, key=lambda r: (r.generation, r.revision, r.ver), default=None)
 
 
+def _pack_pending_raw(raw):
+    if len(raw) > delivery_protocol.MAX_BATCH:
+        raise HubError(413, "too_large")
+    compressed = zlib.compress(raw, level=1)
+    return b"\x01" + compressed if len(compressed) < len(raw) else b"\x00" + raw
+
+
+def _unpack_pending_raw(blob):
+    if not isinstance(blob, (bytes, bytearray, memoryview)) or not blob:
+        raise ValueError("corrupt pending batch payload")
+    raw_bytes = bytes(blob)
+    flag, body = raw_bytes[0], raw_bytes[1:]
+    if flag == 0:
+        raw = body
+    elif flag == 1:
+        raw = zlib.decompress(body)
+    else:
+        raise ValueError("invalid pending batch encoding")
+    if len(raw) > delivery_protocol.MAX_BATCH:
+        raise ValueError("pending batch exceeds size bound")
+    return raw
+
+
 _PAIR_LOCKS = weakref.WeakValueDictionary()
 _PAIR_LOCKS_GUARD = threading.Lock()
 
@@ -178,6 +202,8 @@ class HybridStore:
             self._card = card
         self.meta.initialize()
         self.ch.ensure_schema()
+        with self._pair_lock.acquire():
+            self._recover_pending(self._card)
 
     def _fetch_copies(self, keys):
         by_key = {}
@@ -382,10 +408,12 @@ class HybridStore:
         self,
         machine,
         computer,
+        enrollment,
         generation,
         identity,
         stored_digest,
         sequences,
+        packed_payload,
         decoded,
         closed,
         live_keys,
@@ -418,23 +446,27 @@ class HybridStore:
                 self.meta.set_pending_batch(
                     db,
                     computer,
+                    enrollment,
                     generation,
                     identity,
                     stored_digest,
                     sequences[0],
                     sequences[-1],
                     touched_sids,
+                    packed_payload,
                 )
             elif has_pending and touched_sids != saved_touched_sids:
                 self.meta.set_pending_batch(
                     db,
                     computer,
+                    enrollment,
                     generation,
                     identity,
                     stored_digest,
                     sequences[0],
                     sequences[-1],
                     touched_sids,
+                    packed_payload,
                 )
         return computer, id_to_model, ch_rows, session_updates, touched_sids, live_final
 
@@ -514,9 +546,49 @@ class HybridStore:
                         ),
                     )
 
-    def accept_batch(self, raw, digest, *, enrollment, machine, generation, card=None):
-        """Validate, persist pending batch, insert to ClickHouse, then commit receipts/meta."""
-        value = _decode_batch(raw, digest, enrollment, machine, generation)
+    def _recover_pending(self, card=None):
+        with self.meta.readonly() as rdb:
+            pending = self.meta.pending_batch(rdb)
+            if pending is None:
+                return
+            row = rdb.execute(
+                "SELECT machine FROM computers WHERE id=?", (pending["computer"],)
+            ).fetchone()
+            if row is None:
+                raise ValueError("pending batch references unknown computer")
+            machine = row[0]
+        raw = _unpack_pending_raw(pending["payload"])
+        digest_hex = hashlib.sha256(raw).hexdigest()
+        if bytes.fromhex(digest_hex) != pending["digest"]:
+            raise ValueError("pending batch digest mismatch")
+        active_card = card or self._card or hub_prices.load()
+        self._apply_batch_locked(
+            raw,
+            digest_hex,
+            enrollment=pending["enrollment"],
+            machine=machine,
+            generation=pending["generation"],
+            card=active_card,
+            recovering=pending,
+        )
+
+    def _apply_batch_locked(
+        self,
+        raw,
+        digest,
+        *,
+        enrollment,
+        machine,
+        generation,
+        card,
+        value=None,
+        decoded=None,
+        recovering=None,
+    ):
+        if value is None:
+            value = _decode_batch(raw, digest, enrollment, machine, generation)
+        if decoded is None:
+            decoded = self._decode_items(value["items"], machine)
         batch_id, items = value["batch_id"], value["items"]
         sequences = [item["delivery_seq"] for item in items]
         identity, stored_digest = uuid.UUID(batch_id).bytes, bytes.fromhex(digest)
@@ -531,24 +603,30 @@ class HybridStore:
             materialized_through=sequences[-1],
             projected_through=sequences[-1],
         )
-        decoded = self._decode_items(items, machine)
-        active_card = card or self._card or hub_prices.load()
-        with self._pair_lock.acquire():
-            with self.meta.readonly() as rdb:
-                computer, through = self.meta.computer_state(rdb, machine, generation)
-                if self.meta.check_receipt(rdb, computer, generation, identity, stored_digest):
-                    return receipt
-                pending_batch = self.meta.pending_batch(rdb, computer)
-                if pending_batch is not None:
-                    if generation < pending_batch["generation"]:
-                        raise HubError(409, "resync_required")
-                    if (generation, identity, stored_digest) != (
-                        pending_batch["generation"],
-                        pending_batch["batch_id"],
-                        pending_batch["digest"],
+        already_committed = False
+        with self.meta.readonly() as rdb:
+            computer, through = self.meta.computer_state(rdb, machine, generation)
+            if self.meta.check_receipt(rdb, computer, generation, identity, stored_digest):
+                already_committed = True
+            else:
+                if recovering is not None:
+                    if (
+                        computer,
+                        generation,
+                        identity,
+                        stored_digest,
+                        sequences[0],
+                        sequences[-1],
+                    ) != (
+                        recovering["computer"],
+                        recovering["generation"],
+                        recovering["batch_id"],
+                        recovering["digest"],
+                        recovering["first"],
+                        recovering["last"],
                     ):
-                        raise HubError(409, "conflict")
-                    saved_touched_sids = pending_batch["touched_sessions"]
+                        raise ValueError("pending batch metadata mismatch")
+                    saved_touched_sids = recovering["touched_sessions"]
                 else:
                     if sequences != list(range(through + 1, through + 1 + len(items))):
                         raise HubError(409, "resync_required")
@@ -562,41 +640,68 @@ class HybridStore:
                 staged, late = self._stage_events(
                     rdb, decoded, computer, generation, closed, ch_copies
                 )
+        if already_committed:
+            if recovering is not None:
+                with self.meta.write() as db:
+                    self.meta.clear_pending_batch(db)
+            return receipt
+        if recovering is None:
             self.meta.check_disk()
-            computer, id_to_model, ch_rows, session_updates, touched_sids, live_final = (
-                self._prepare_batch(
-                    machine,
-                    computer,
-                    generation,
-                    identity,
-                    stored_digest,
-                    sequences,
-                    decoded,
-                    closed,
-                    live_keys,
-                    ch_copies,
-                    staged,
-                    active_card,
-                    pending_batch is not None,
-                    saved_touched_sids,
-                )
+        packed = _pack_pending_raw(raw)
+        computer, id_to_model, ch_rows, session_updates, touched_sids, live_final = (
+            self._prepare_batch(
+                machine,
+                computer,
+                enrollment,
+                generation,
+                identity,
+                stored_digest,
+                sequences,
+                packed,
+                decoded,
+                closed,
+                live_keys,
+                ch_copies,
+                staged,
+                card,
+                recovering is not None,
+                saved_touched_sids,
             )
-            if ch_rows:
-                self.ch.insert_calls(ch_rows, async_insert=True)
-            with self.meta.write() as db:
-                self.meta.ensure_computer(db, machine, generation, sequences[-1])
-                self.meta.add_late(db, *late)
-                self._invalidate_review_prices(db, computer, live_final)
-                for sid, version, parent_id, same in session_updates:
-                    self.meta.upsert_session_copy(
-                        db, sid, computer, version[0], version[1], version[2], parent_id, same=same
-                    )
-                self._refresh_reviews(db, computer, touched_sids, id_to_model, active_card)
-                self.meta.record_receipt(
-                    db, computer, generation, identity, stored_digest, sequences[0], sequences[-1]
+        )
+        if ch_rows:
+            self.ch.insert_calls(ch_rows, async_insert=True)
+        with self.meta.write() as db:
+            self.meta.ensure_computer(db, machine, generation, sequences[-1])
+            self.meta.add_late(db, *late)
+            self._invalidate_review_prices(db, computer, live_final)
+            for sid, version, parent_id, same in session_updates:
+                self.meta.upsert_session_copy(
+                    db, sid, computer, version[0], version[1], version[2], parent_id, same=same
                 )
-                self.meta.clear_pending_batch(db, computer)
+            self._refresh_reviews(db, computer, touched_sids, id_to_model, card)
+            self.meta.record_receipt(
+                db, computer, generation, identity, stored_digest, sequences[0], sequences[-1]
+            )
+            self.meta.clear_pending_batch(db)
         return receipt
+
+    def accept_batch(self, raw, digest, *, enrollment, machine, generation, card=None):
+        """Validate, recover any pending batch, insert to ClickHouse, and commit receipts/meta."""
+        value = _decode_batch(raw, digest, enrollment, machine, generation)
+        decoded = self._decode_items(value["items"], machine)
+        active_card = card or self._card or hub_prices.load()
+        with self._pair_lock.acquire():
+            self._recover_pending(active_card)
+            return self._apply_batch_locked(
+                raw,
+                digest,
+                enrollment=enrollment,
+                machine=machine,
+                generation=generation,
+                card=active_card,
+                value=value,
+                decoded=decoded,
+            )
 
     def accept_work(self, records):
         return self.meta.accept_work(records)

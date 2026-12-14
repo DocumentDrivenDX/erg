@@ -47,9 +47,10 @@ CREATE TABLE IF NOT EXISTS hub_state(
  id INTEGER PRIMARY KEY CHECK (id=1), next_ver INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS pending_batches(
- computer INTEGER PRIMARY KEY, generation INTEGER NOT NULL, batch_id BLOB NOT NULL,
- digest BLOB NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL,
- touched_sessions TEXT NOT NULL DEFAULT '[]'
+ id INTEGER PRIMARY KEY CHECK (id=1),
+ computer INTEGER NOT NULL, enrollment TEXT NOT NULL, generation INTEGER NOT NULL,
+ batch_id BLOB NOT NULL, digest BLOB NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL,
+ touched_sessions TEXT NOT NULL DEFAULT '[]', payload BLOB NOT NULL
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS closed_calls(key BLOB PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS closed_jobs(
@@ -338,36 +339,56 @@ class MetaStore:
             (computer, generation, batch_id_bytes, digest_bytes, first, last),
         )
 
-    def pending_batch(self, db, computer):
-        if computer is None:
-            return None
+    def pending_batch(self, db):
         row = db.execute(
-            "SELECT generation,batch_id,digest,first,last,touched_sessions "
-            "FROM pending_batches WHERE computer=?",
-            (computer,),
+            "SELECT computer,enrollment,generation,batch_id,digest,first,last,"
+            "touched_sessions,payload FROM pending_batches WHERE id=1"
         ).fetchone()
         if row is None:
             return None
         return dict(
-            generation=row[0],
-            batch_id=row[1],
-            digest=row[2],
-            first=row[3],
-            last=row[4],
-            touched_sessions=set(json.loads(row[5])),
+            computer=row[0],
+            enrollment=row[1],
+            generation=row[2],
+            batch_id=row[3],
+            digest=row[4],
+            first=row[5],
+            last=row[6],
+            touched_sessions=set(json.loads(row[7])),
+            payload=row[8],
         )
 
     def set_pending_batch(
-        self, db, computer, generation, batch_id_bytes, digest_bytes, first, last, touched_sessions
+        self,
+        db,
+        computer,
+        enrollment,
+        generation,
+        batch_id_bytes,
+        digest_bytes,
+        first,
+        last,
+        touched_sessions,
+        payload,
     ):
         encoded = json.dumps(sorted(touched_sessions))
         db.execute(
-            "INSERT OR REPLACE INTO pending_batches VALUES(?,?,?,?,?,?,?)",
-            (computer, generation, batch_id_bytes, digest_bytes, first, last, encoded),
+            "INSERT OR REPLACE INTO pending_batches VALUES(1,?,?,?,?,?,?,?,?,?)",
+            (
+                computer,
+                enrollment,
+                generation,
+                batch_id_bytes,
+                digest_bytes,
+                first,
+                last,
+                encoded,
+                payload,
+            ),
         )
 
-    def clear_pending_batch(self, db, computer):
-        db.execute("DELETE FROM pending_batches WHERE computer=?", (computer,))
+    def clear_pending_batch(self, db):
+        db.execute("DELETE FROM pending_batches WHERE id=1")
 
     def allocate_ver(self, db, min_ver=1, count=1):
         if count < 1:
