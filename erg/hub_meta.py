@@ -7,11 +7,12 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import hub_fields, hub_prices
 from .hub_fields import HubError
 
-META_LAYOUT = 3
+META_LAYOUT = 4
 CACHE_KIB = 8 * 1024
 AUTOCHECKPOINT = 1000
 MIN_FREE_BYTES = 5_000_000_000
@@ -51,7 +52,8 @@ CREATE TABLE IF NOT EXISTS pending_batches(
  enrollment TEXT NOT NULL, generation INTEGER NOT NULL,
  batch_id BLOB NOT NULL, digest BLOB NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL,
  touched_sessions TEXT NOT NULL DEFAULT '[]', payload BLOB NOT NULL,
- undo BLOB NOT NULL, last_error TEXT
+ undo BLOB NOT NULL, query_ids TEXT NOT NULL DEFAULT '[]',
+ attempted BLOB NOT NULL DEFAULT X'', last_error TEXT
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS closed_calls(key BLOB PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS closed_jobs(
@@ -92,6 +94,20 @@ CREATE TABLE IF NOT EXISTS hub_closing(
  last_skipped_at INTEGER, last_skip_reason TEXT
 );
 """
+
+
+def _parse_int_set(text: str) -> set:
+    decoded = json.loads(text)
+    if not isinstance(decoded, list) or not all(type(item) is int for item in decoded):
+        raise ValueError("corrupt pending touched_sessions")
+    return set(decoded)
+
+
+def _parse_query_ids(text: str) -> List[str]:
+    decoded = json.loads(text)
+    if not isinstance(decoded, list) or not all(isinstance(item, str) for item in decoded):
+        raise ValueError("corrupt pending query_ids")
+    return list(decoded)
 
 
 def _work_sessions(sessions):
@@ -340,7 +356,7 @@ class MetaStore:
             (computer, generation, batch_id_bytes, digest_bytes, first, last),
         )
 
-    def _pending_row_to_dict(self, row):
+    def _pending_row_to_dict(self, row: Any) -> Dict[str, Any]:
         return dict(
             computer=row[0],
             enrollment=row[1],
@@ -349,28 +365,60 @@ class MetaStore:
             digest=row[4],
             first=row[5],
             last=row[6],
-            touched_sessions=set(json.loads(row[7])),
+            touched_sessions=_parse_int_set(row[7]),
             payload=row[8],
             undo=row[9],
-            last_error=row[10],
+            query_ids=_parse_query_ids(row[10]),
+            attempted=bytes(row[11]),
+            last_error=row[12],
         )
 
-    def pending_batch(self, db, computer):
+    def pending_computers(self, db: sqlite3.Connection) -> List[int]:
+        return [
+            int(row[0])
+            for row in db.execute("SELECT computer FROM pending_batches ORDER BY computer")
+        ]
+
+    def pending_summary(self, db: sqlite3.Connection) -> Tuple[int, int]:
+        row = db.execute(
+            "SELECT count(*), coalesce(sum(CASE WHEN last_error IS NOT NULL THEN 1 ELSE 0 END), 0) "
+            "FROM pending_batches"
+        ).fetchone()
+        return (0, 0) if row is None else (int(row[0]), int(row[1]))
+
+    def has_pending_batch(self, db: sqlite3.Connection, computer: Optional[int]) -> bool:
+        if computer is None:
+            return False
+        return (
+            db.execute("SELECT 1 FROM pending_batches WHERE computer=?", (computer,)).fetchone()
+            is not None
+        )
+
+    def pending_batch(
+        self, db: sqlite3.Connection, computer: Optional[int]
+    ) -> Optional[Dict[str, Any]]:
         if computer is None:
             return None
         row = db.execute(
             "SELECT computer,enrollment,generation,batch_id,digest,first,last,"
-            "touched_sessions,payload,undo,last_error FROM pending_batches WHERE computer=?",
+            "touched_sessions,payload,undo,query_ids,attempted,last_error "
+            "FROM pending_batches WHERE computer=?",
             (computer,),
         ).fetchone()
         return None if row is None else self._pending_row_to_dict(row)
 
-    def pending_batches(self, db):
-        rows = db.execute(
-            "SELECT computer,enrollment,generation,batch_id,digest,first,last,"
-            "touched_sessions,payload,undo,last_error FROM pending_batches ORDER BY computer"
-        ).fetchall()
-        return [self._pending_row_to_dict(row) for row in rows]
+    def pending_discard_info(
+        self, db: sqlite3.Connection, computer: Optional[int]
+    ) -> Optional[Tuple[bytes, List[str], bytes]]:
+        if computer is None:
+            return None
+        row = db.execute(
+            "SELECT undo,query_ids,attempted FROM pending_batches WHERE computer=?",
+            (computer,),
+        ).fetchone()
+        if row is None:
+            return None
+        return bytes(row[0]), _parse_query_ids(row[1]), bytes(row[2])
 
     def set_pending_batch(
         self,
@@ -385,11 +433,14 @@ class MetaStore:
         touched_sessions,
         payload,
         undo,
+        query_ids=(),
+        attempted=b"",
         last_error=None,
     ):
         encoded = json.dumps(sorted(touched_sessions))
+        encoded_queries = json.dumps(list(query_ids))
         db.execute(
-            "INSERT OR REPLACE INTO pending_batches VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO pending_batches VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 computer,
                 enrollment,
@@ -401,8 +452,16 @@ class MetaStore:
                 encoded,
                 payload,
                 undo,
+                encoded_queries,
+                attempted,
                 last_error,
             ),
+        )
+
+    def update_pending_writes(self, db, computer, query_ids, attempted):
+        db.execute(
+            "UPDATE pending_batches SET query_ids=?,attempted=? WHERE computer=?",
+            (json.dumps(list(query_ids)), attempted, computer),
         )
 
     def set_pending_error(self, db, computer, error_text):

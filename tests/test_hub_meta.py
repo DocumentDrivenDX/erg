@@ -54,9 +54,9 @@ class MetaStoreTest(unittest.TestCase):
         )
         self.assertEqual(self.meta.db.execute("PRAGMA cache_size").fetchone()[0], -8192)
         self.assertEqual(self.meta.db.execute("PRAGMA wal_autocheckpoint").fetchone()[0], 1000)
-        self.assertEqual(self.meta.db.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(self.meta.db.execute("PRAGMA user_version").fetchone()[0], 4)
 
-        for legacy_version in (1, 2):
+        for legacy_version in (1, 2, 3):
             other = Path(self.path).with_name(f"wrong-{legacy_version}.db")
             with sqlite3.connect(other) as raw:
                 raw.execute("CREATE TABLE legacy(id INTEGER)")
@@ -162,15 +162,36 @@ class MetaStoreTest(unittest.TestCase):
             self.assertEqual(self.meta.allocate_ver(db), 11)
             self.assertIsNone(self.meta.pending_batch(db, None))
             self.assertIsNone(self.meta.pending_batch(db, cid))
+            self.assertFalse(self.meta.has_pending_batch(db, None))
+            self.assertFalse(self.meta.has_pending_batch(db, cid))
+            self.assertEqual(self.meta.pending_computers(db), [])
+            self.assertEqual(self.meta.pending_summary(db), (0, 0))
             self.meta.set_pending_batch(
-                db, cid, enroll, 1, batch_id, digest, 1, 3, {9, 4}, b"raw1", b"undo1"
+                db,
+                cid,
+                enroll,
+                1,
+                batch_id,
+                digest,
+                1,
+                3,
+                {9, 4},
+                b"raw1",
+                b"undo1",
+                query_ids=["q1"],
+                attempted=b"att1",
             )
             self.meta.set_pending_batch(
                 db, cid2, enroll, 2, batch_id, digest, 1, 1, {7}, b"raw2", b"undo2"
             )
+            self.meta.update_pending_writes(db, cid, ["q1", "q2"], b"att2")
             self.meta.set_pending_error(db, cid, "ValueError: bad")
-            all_pending = self.meta.pending_batches(db)
-            self.assertEqual(len(all_pending), 2)
+            self.assertTrue(self.meta.has_pending_batch(db, cid))
+            self.assertEqual(self.meta.pending_computers(db), [cid, cid2])
+            self.assertEqual(self.meta.pending_summary(db), (2, 1))
+            self.assertEqual(
+                self.meta.pending_discard_info(db, cid), (b"undo1", ["q1", "q2"], b"att2")
+            )
             self.assertEqual(
                 self.meta.pending_batch(db, cid),
                 dict(
@@ -184,6 +205,8 @@ class MetaStoreTest(unittest.TestCase):
                     touched_sessions={4, 9},
                     payload=b"raw1",
                     undo=b"undo1",
+                    query_ids=["q1", "q2"],
+                    attempted=b"att2",
                     last_error="ValueError: bad",
                 ),
             )
@@ -200,9 +223,29 @@ class MetaStoreTest(unittest.TestCase):
                     touched_sessions={7},
                     payload=b"raw2",
                     undo=b"undo2",
+                    query_ids=[],
+                    attempted=b"",
                     last_error=None,
                 ),
             )
+            db.execute(
+                "UPDATE pending_batches SET touched_sessions='{bad' WHERE computer=?", (cid,)
+            )
+            self.assertEqual(self.meta.pending_computers(db), [cid, cid2])
+            self.assertEqual(self.meta.pending_summary(db), (2, 1))
+            self.assertEqual(
+                self.meta.pending_discard_info(db, cid), (b"undo1", ["q1", "q2"], b"att2")
+            )
+            with self.assertRaises(ValueError):
+                self.meta.pending_batch(db, cid)
+            db.execute(
+                "UPDATE pending_batches SET touched_sessions='[1]', query_ids='[1]' WHERE computer=?",
+                (cid,),
+            )
+            with self.assertRaises(ValueError):
+                self.meta.pending_batch(db, cid)
+            with self.assertRaises(ValueError):
+                self.meta.pending_discard_info(db, cid)
             self.meta.clear_pending_batch(db, cid)
             self.assertIsNone(self.meta.pending_batch(db, cid))
-            self.assertEqual([p["computer"] for p in self.meta.pending_batches(db)], [cid2])
+            self.assertEqual(self.meta.pending_computers(db), [cid2])

@@ -34,7 +34,11 @@ class FakeClickHouse:
     def __init__(self):
         self.rows = []  # All inserted CallRows (preserving history before FINAL).
         self.tsv_params = []
+        self.query_ids = []
+        self.settled_calls = []
+        self.unkillable_queries = set()
         self.fail_insert = False
+        self.fail_settle = False
         self.closed = False
 
     def ensure_schema(self):
@@ -43,11 +47,19 @@ class FakeClickHouse:
     def ping(self):
         return not self.fail_insert
 
-    def insert_calls(self, rows, *, async_insert=True):
+    def insert_calls(self, rows, *, async_insert=True, query_id=None):
+        if query_id is not None:
+            self.query_ids.append(query_id)
         if self.fail_insert:
             raise HubError(503, "unavailable")
         self.rows.extend(rows)
         return len(rows)
+
+    def settle_queries(self, query_ids):
+        self.settled_calls.append(list(query_ids))
+        if self.fail_settle:
+            raise HubError(503, "unavailable")
+        return sorted(q for q in dict.fromkeys(query_ids) if q in self.unkillable_queries)
 
     def _final_rows(self, *, include_deleted=False, per_partition=True):
         latest = {}
@@ -346,9 +358,9 @@ class HybridIngestTest(unittest.TestCase):
         )
         orig_insert = self.ch.insert_calls
 
-        def partial_insert(rows, *, async_insert=True):
+        def partial_insert(rows, *, async_insert=True, query_id=None):
             live_only = [r for r in rows if r.is_deleted == 0]
-            orig_insert(live_only, async_insert=async_insert)
+            orig_insert(live_only, async_insert=async_insert, query_id=query_id)
             raise HubError(503, "unavailable")
 
         with patch.object(self.ch, "insert_calls", side_effect=partial_insert):
@@ -431,8 +443,10 @@ class HybridIngestTest(unittest.TestCase):
         )
         orig_insert = self.ch.insert_calls
 
-        def live_only_insert(rows, *, async_insert=True):
-            orig_insert([r for r in rows if r.is_deleted == 0], async_insert=async_insert)
+        def live_only_insert(rows, *, async_insert=True, query_id=None):
+            orig_insert(
+                [r for r in rows if r.is_deleted == 0], async_insert=async_insert, query_id=query_id
+            )
             raise HubError(503, "unavailable")
 
         with patch.object(self.ch, "insert_calls", side_effect=live_only_insert):
@@ -466,8 +480,10 @@ class HybridIngestTest(unittest.TestCase):
             revisions=[4],
         )
 
-        def tombstone_only_insert(rows, *, async_insert=True):
-            orig_insert([r for r in rows if r.is_deleted == 1], async_insert=async_insert)
+        def tombstone_only_insert(rows, *, async_insert=True, query_id=None):
+            orig_insert(
+                [r for r in rows if r.is_deleted == 1], async_insert=async_insert, query_id=query_id
+            )
             raise HubError(503, "unavailable")
 
         with patch.object(self.ch, "insert_calls", side_effect=tombstone_only_insert):
@@ -522,9 +538,9 @@ class HybridIngestTest(unittest.TestCase):
         )
         orig_insert = self.ch.insert_calls
 
-        def drop_peer_update(rows, *, async_insert=True):
+        def drop_peer_update(rows, *, async_insert=True, query_id=None):
             only_comp2 = [r for r in rows if r.computer == 2]
-            orig_insert(only_comp2, async_insert=async_insert)
+            orig_insert(only_comp2, async_insert=async_insert, query_id=query_id)
             raise HubError(503, "unavailable")
 
         with patch.object(self.ch, "insert_calls", side_effect=drop_peer_update):
@@ -807,7 +823,7 @@ class HybridIngestTest(unittest.TestCase):
         active = 0
         max_active = 0
 
-        def tracked_insert(rows, *, async_insert=True):
+        def tracked_insert(rows, *, async_insert=True, query_id=None):
             nonlocal active, max_active
             with guard:
                 active += 1
@@ -815,7 +831,7 @@ class HybridIngestTest(unittest.TestCase):
             entered.set()
             time.sleep(0.08)
             try:
-                return orig_insert(rows, async_insert=async_insert)
+                return orig_insert(rows, async_insert=async_insert, query_id=query_id)
             finally:
                 with guard:
                     active -= 1
@@ -1085,3 +1101,173 @@ class HybridIngestTest(unittest.TestCase):
         )
         self.assertEqual(restarted.delivery_status(self.machine, 1), 2)
         _ = TS
+
+    def test_ambiguous_timeout_discard_waits_for_query_settlement_and_fences_late_writes(self):
+        s1 = "00000000-0000-4000-8000-000000000901"
+        s2 = "00000000-0000-4000-8000-000000000902"
+        jan_ts, feb_ts = 1769903900, 1769904100
+        uid_move = "x:00000000-0000-4000-8000-000000000911"
+        uid_new = "x:00000000-0000-4000-8000-000000000912"
+        uid_shared = "x:00000000-0000-4000-8000-000000000913"
+        k_move = hub_hybrid._call_key("codex", uid_move)
+        k_new = hub_hybrid._call_key("codex", uid_new)
+        k_shared = hub_hybrid._call_key("codex", uid_shared)
+        enroll_b, mach_b = hub_fields.new_machine_id(), hub_fields.new_machine_id()
+
+        ra1, da1 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [dict(call(uid_move, out=10), session=s1, ts=jan_ts)],
+            start_seq=1,
+            revisions=[1],
+        )
+        self.store.accept_batch(
+            ra1, da1, enrollment=self.enrollment, machine=self.machine, generation=1
+        )
+        rb1, db1 = _make_batch(
+            enroll_b,
+            mach_b,
+            [dict(call(uid_shared, out=5), session=s1, ts=jan_ts)],
+            start_seq=1,
+            revisions=[1],
+        )
+        self.store.accept_batch(rb1, db1, enrollment=enroll_b, machine=mach_b, generation=1)
+
+        # Ambiguous timeout: insert_calls receives a persisted query_id, times out before writing.
+        ra2, da2 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [
+                dict(call(uid_move, out=99), session=s2, ts=feb_ts),
+                dict(call(uid_new, out=77), session=s2, ts=jan_ts),
+                dict(call(uid_shared, out=88), session=s2, ts=jan_ts),
+            ],
+            start_seq=2,
+            revisions=[2, 1, 1],
+        )
+        in_flight = []
+
+        def timed_out_insert(rows, *, async_insert=True, query_id=None):
+            in_flight.append((list(rows), query_id))
+            raise HubError(503, "unavailable")
+
+        with patch.object(self.ch, "insert_calls", side_effect=timed_out_insert):
+            with self.assertRaises(HubError):
+                self.store.accept_batch(
+                    ra2, da2, enrollment=self.enrollment, machine=self.machine, generation=1
+                )
+        self.assertEqual(len(in_flight), 1)
+        in_flight_rows, qid = in_flight[0]
+        self.assertTrue(qid)
+
+        # Discard refuses while ClickHouse settlement check is unavailable or query is still running.
+        self.ch.fail_settle = True
+        with self.assertRaises(HubError) as settle_down:
+            self.store.discard_pending_batch(self.machine)
+        self.assertEqual(settle_down.exception.status, 503)
+        self.assertIn("confirm", settle_down.exception.reason)
+
+        self.ch.fail_settle = False
+        self.ch.unkillable_queries = {qid}
+        with self.assertRaises(HubError) as still_running:
+            self.store.discard_pending_batch(self.machine)
+        self.assertEqual(still_running.exception.status, 503)
+        self.assertIn(qid, still_running.exception.reason)
+        with self.store.meta.readonly() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pending_batches").fetchone()[0], 1)
+
+        # Once confirmed finished/killed (even with unchanged snapshot), discard fences all targets.
+        self.ch.unkillable_queries.clear()
+        self.assertTrue(self.store.discard_pending_batch(self.machine))
+        self.assertIn([qid], self.ch.settled_calls)
+
+        # Simulate the timed-out insert landing late in ClickHouse after discard cleared pending.
+        self.ch.rows.extend(in_flight_rows)
+        by_key = {}
+        for row in self.ch._final_rows():
+            by_key.setdefault(row.call_key, []).append(row)
+        self.assertNotIn(k_new, by_key)
+        self.assertEqual([(r.out, r.ts, r.apart) for r in by_key[k_move]], [(10, jan_ts, 0)])
+        self.assertEqual([(r.out, r.ts, r.apart) for r in by_key[k_shared]], [(5, jan_ts, 0)])
+
+    def test_malformed_touched_sessions_isolated_and_pending_rows_loaded_lazily(self):
+        uid1 = "x:00000000-0000-4000-8000-000000000921"
+        uid2 = "x:00000000-0000-4000-8000-000000000922"
+        uid3 = "x:00000000-0000-4000-8000-000000000923"
+        enroll_b, mach_b = hub_fields.new_machine_id(), hub_fields.new_machine_id()
+
+        r1, d1 = _make_batch(self.enrollment, self.machine, [call(uid1, out=10)], start_seq=1)
+        self.store.accept_batch(
+            r1, d1, enrollment=self.enrollment, machine=self.machine, generation=1
+        )
+        ra2, da2 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [call(uid1, out=99), call(uid2, out=77)],
+            start_seq=2,
+            revisions=[2, 1],
+        )
+        with patch.object(self.store.meta, "record_receipt", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.store.accept_batch(
+                    ra2, da2, enrollment=self.enrollment, machine=self.machine, generation=1
+                )
+        rb1, db1 = _make_batch(enroll_b, mach_b, [call(uid3, out=5)], start_seq=1)
+        with patch.object(self.store.meta, "record_receipt", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.store.accept_batch(rb1, db1, enrollment=enroll_b, machine=mach_b, generation=1)
+
+        with self.store.meta.write() as db:
+            cid_a = db.execute(
+                "SELECT id FROM computers WHERE machine=?", (self.machine,)
+            ).fetchone()[0]
+            cid_b = db.execute("SELECT id FROM computers WHERE machine=?", (mach_b,)).fetchone()[0]
+            db.execute(
+                "UPDATE pending_batches SET touched_sessions=? WHERE computer=?",
+                ("{bad", cid_a),
+            )
+
+        restarted = hub_hybrid.HybridStore(self.root / "meta.db", self.ch)
+        self.addCleanup(restarted.close)
+        seen_reads = []
+        orig_pending_batch = restarted.meta.pending_batch
+
+        def tracked_pending_batch(db, computer):
+            seen_reads.append(computer)
+            return orig_pending_batch(db, computer)
+
+        with patch.object(restarted.meta, "pending_batch", side_effect=tracked_pending_batch):
+            restarted.initialize()
+            self.assertEqual(seen_reads, [cid_a, cid_b])
+            self.assertEqual(restarted.delivery_status(mach_b, 1), 1)
+
+            seen_reads.clear()
+            self.assertEqual(
+                restarted.health(),
+                {
+                    "status": "degraded",
+                    "backend": "clickhouse-hybrid",
+                    "clickhouse": True,
+                    "pending_batches": 1,
+                    "failed_pending_batches": 1,
+                },
+            )
+            self.assertEqual(seen_reads, [])
+
+            ra3, da3 = _make_batch(
+                self.enrollment,
+                self.machine,
+                [call("x:00000000-0000-4000-8000-000000000924", out=3)],
+                start_seq=2,
+            )
+            with self.assertRaises(HubError) as blocked:
+                restarted.accept_batch(
+                    ra3, da3, enrollment=self.enrollment, machine=self.machine, generation=1
+                )
+            self.assertEqual((blocked.exception.status, blocked.exception.code), (409, "conflict"))
+
+        self.assertTrue(restarted.discard_pending_batch(self.machine))
+        self.assertEqual(restarted.health()["status"], "ok")
+        k1, k3 = hub_hybrid._call_key("codex", uid1), hub_hybrid._call_key("codex", uid3)
+        by_key = {r.call_key: r.out for r in self.ch._final_rows()}
+        self.assertEqual(by_key, {k1: 10, k3: 5})

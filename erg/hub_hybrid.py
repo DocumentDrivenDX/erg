@@ -22,7 +22,12 @@ _USAGE_KINDS = hub_calls.USAGE_KINDS
 _MAIN = hub_fields.MAIN_TOKENS
 _SUMS = hub_calls.SUMS
 MAX_UNDO_BYTES = 256 * 1024  # <= 500 32-byte keys (16 KB) + <= 500 prior CallRows (~91 KB)
+MAX_ATTEMPTED_BYTES = 256 * 1024
+MAX_PENDING_QUERIES = 64
 _U32 = struct.Struct("<I")
+_ATTEMPTED_HEAD = struct.Struct("<QII")
+_ATTEMPTED_OWN = struct.Struct("<32sQQ")
+_ATTEMPTED_PEER = struct.Struct("<32sI")
 
 
 def _call_key(tool, uid):
@@ -166,6 +171,163 @@ def _build_undo(live_keys, computer, ch_copies):
     return _encode_undo(keys, prior_rows)
 
 
+def _new_query_id():
+    return f"erg-hub-{uuid.uuid4().hex}"
+
+
+def _encode_attempted(max_ver, own_locs, peer_keys):
+    parts = [_ATTEMPTED_HEAD.pack(max_ver, len(own_locs), len(peer_keys))]
+    parts.extend(_ATTEMPTED_OWN.pack(key, session, ts) for key, session, ts in own_locs)
+    parts.extend(_ATTEMPTED_PEER.pack(key, peer_comp) for key, peer_comp in peer_keys)
+    return _pack_blob(b"".join(parts), MAX_ATTEMPTED_BYTES)
+
+
+def _decode_attempted(blob):
+    if not blob:
+        return 0, [], []
+    raw = _unpack_blob(blob, MAX_ATTEMPTED_BYTES)
+    if len(raw) < _ATTEMPTED_HEAD.size:
+        raise ValueError("truncated pending attempted header")
+    max_ver, own_count, peer_count = _ATTEMPTED_HEAD.unpack_from(raw, 0)
+    own_end = _ATTEMPTED_HEAD.size + own_count * _ATTEMPTED_OWN.size
+    peer_end = own_end + peer_count * _ATTEMPTED_PEER.size
+    if peer_end != len(raw):
+        raise ValueError("corrupt pending attempted locations")
+    own_locs = [
+        _ATTEMPTED_OWN.unpack_from(raw, _ATTEMPTED_HEAD.size + i * _ATTEMPTED_OWN.size)
+        for i in range(own_count)
+    ]
+    peer_keys = [
+        _ATTEMPTED_PEER.unpack_from(raw, own_end + i * _ATTEMPTED_PEER.size)
+        for i in range(peer_count)
+    ]
+    return max_ver, own_locs, peer_keys
+
+
+def _merge_attempted(prev_blob, computer, ch_rows):
+    max_ver, prev_own, prev_peers = _decode_attempted(prev_blob)
+    own_by_loc = {
+        (key, session, hub_clickhouse.partition_key(ts)): (key, session, ts)
+        for key, session, ts in prev_own
+    }
+    peers = set(prev_peers)
+    for row in ch_rows:
+        if row.ver > max_ver:
+            max_ver = row.ver
+        if row.computer == computer:
+            loc = (row.call_key, row.session, hub_clickhouse.partition_key(row.ts))
+            own_by_loc.setdefault(loc, (row.call_key, row.session, row.ts))
+        else:
+            peers.add((row.call_key, row.computer))
+    return _encode_attempted(max_ver, list(own_by_loc.values()), sorted(peers))
+
+
+def _tombstone_row(call_key, computer, session, ts):
+    return hub_clickhouse.CallRow(
+        call_key=call_key,
+        computer=computer,
+        generation=0,
+        revision=0,
+        ver=0,
+        content_hash=b"\x00" * 32,
+        session=session,
+        ts=ts,
+        model=0,
+        kind=None,
+        usage_kind=None,
+        fresh_in=None,
+        cache_read=None,
+        cache_write=None,
+        out=None,
+        reasoning=None,
+        cache_write_5m=None,
+        cache_write_1h=None,
+        apart=0,
+        is_deleted=1,
+    )
+
+
+def _build_discard_rows(
+    computer,
+    undo_keys,
+    prior_rows,
+    closed,
+    id_to_model,
+    ch_copies,
+    max_attempted_ver,
+    attempted_own,
+    attempted_peers,
+):
+    prior_by_key = {r.call_key: r for r in prior_rows}
+    own_by_key = {}
+    for key, session, ts in attempted_own:
+        own_by_key.setdefault(key, {})[session, hub_clickhouse.partition_key(ts)] = (session, ts)
+    peers_by_key = {}
+    for key, peer_comp in attempted_peers:
+        peers_by_key.setdefault(key, set()).add(peer_comp)
+
+    all_keys = list(dict.fromkeys([*undo_keys, *own_by_key.keys(), *peers_by_key.keys()]))
+    ch_rows = []
+    max_ver = max_attempted_ver
+    for key in all_keys:
+        existing = list(ch_copies.get(key, ()))
+        for existing_row in existing:
+            if existing_row.ver > max_ver:
+                max_ver = existing_row.ver
+        mine_rows = [r for r in existing if r.computer == computer]
+        peers_by_comp = {}
+        for existing_row in existing:
+            if existing_row.computer != computer:
+                prev = peers_by_comp.get(existing_row.computer)
+                if prev is None or (
+                    existing_row.generation,
+                    existing_row.revision,
+                    existing_row.ver,
+                ) > (prev.generation, prev.revision, prev.ver):
+                    peers_by_comp[existing_row.computer] = existing_row
+        peer_rows = list(peers_by_comp.values())
+        prior = None if key in closed else prior_by_key.get(key)
+        att_own = own_by_key.get(key, {})
+        att_peers = peers_by_key.get(key, set())
+        tombstone_pks = set()
+        target_pk = (
+            None if prior is None else (prior.session, hub_clickhouse.partition_key(prior.ts))
+        )
+        for old_row in mine_rows:
+            old_pk = (old_row.session, hub_clickhouse.partition_key(old_row.ts))
+            if target_pk is None or old_pk != target_pk:
+                ch_rows.append(old_row._replace(is_deleted=1))
+                tombstone_pks.add(old_pk)
+        for pk, (sess, ts) in att_own.items():
+            if (target_pk is None or pk != target_pk) and pk not in tombstone_pks:
+                ch_rows.append(_tombstone_row(key, computer, sess, ts))
+                tombstone_pks.add(pk)
+
+        all_live = peer_rows if prior is None else [*peer_rows, prior]
+        expected_apart = _compute_apart([_row_to_copy(r) for r in all_live], id_to_model)
+        if prior is not None:
+            matches_prior = (
+                not tombstone_pks
+                and len(mine_rows) == 1
+                and mine_rows[0]._replace(ver=prior.ver, apart=expected_apart, is_deleted=0)
+                == prior._replace(apart=expected_apart, is_deleted=0)
+                and mine_rows[0].apart == expected_apart
+            )
+            needs_prior_fence = target_pk in att_own and any(
+                (r.session, hub_clickhouse.partition_key(r.ts)) == target_pk
+                and r.ver <= max_attempted_ver
+                for r in mine_rows
+            )
+            if not matches_prior or needs_prior_fence:
+                ch_rows.append(prior._replace(apart=expected_apart, is_deleted=0))
+        for peer in peer_rows:
+            if peer.apart != expected_apart or (
+                peer.computer in att_peers and peer.ver <= max_attempted_ver
+            ):
+                ch_rows.append(peer._replace(apart=expected_apart, is_deleted=0))
+    return ch_rows, max_ver
+
+
 _PAIR_LOCKS = weakref.WeakValueDictionary()
 _PAIR_LOCKS_GUARD = threading.Lock()
 
@@ -249,9 +411,9 @@ class HybridStore:
         self.ch.ensure_schema()
         with self._pair_lock.acquire():
             with self.meta.readonly() as rdb:
-                pending = self.meta.pending_batches(rdb)
-            for item in pending:
-                self._recover_computer(item["computer"], card=self._card, raise_on_error=False)
+                computer_ids = self.meta.pending_computers(rdb)
+            for cid in computer_ids:
+                self._recover_computer(cid, card=self._card, raise_on_error=False)
 
     def _fetch_copies(self, keys):
         by_key = {}
@@ -471,6 +633,8 @@ class HybridStore:
         card,
         recovering,
         saved_touched_sids,
+        saved_query_ids,
+        saved_attempted,
     ):
         with self.meta.write() as db:
             computer, sessions, models, id_to_model = self._preallocate_ids(
@@ -480,6 +644,7 @@ class HybridStore:
                 staged, live_keys, computer, sessions, models, id_to_model, ch_copies
             )
             touched_sids |= saved_touched_sids
+            query_id = None
             if ch_rows:
                 has_tombstone = any(row.is_deleted == 1 for row in ch_rows)
                 if has_tombstone:
@@ -493,6 +658,9 @@ class HybridStore:
                     write_ver = self.meta.allocate_ver(db, max_ver + 1)
                     ch_rows = [row._replace(ver=write_ver) for row in ch_rows]
                 hub_clickhouse.encode_calls(ch_rows)
+                query_id = _new_query_id()
+                merged_qids = [*saved_query_ids, query_id]
+                merged_attempted = _merge_attempted(saved_attempted, computer, ch_rows)
                 self.meta.set_pending_batch(
                     db,
                     computer,
@@ -505,9 +673,13 @@ class HybridStore:
                     touched_sids,
                     packed_payload,
                     undo_blob,
+                    query_ids=merged_qids,
+                    attempted=merged_attempted,
                     last_error=recovering["last_error"] if recovering is not None else None,
                 )
-            elif recovering is not None and touched_sids != saved_touched_sids:
+            elif recovering is not None and (
+                touched_sids != saved_touched_sids or saved_query_ids != recovering["query_ids"]
+            ):
                 self.meta.set_pending_batch(
                     db,
                     computer,
@@ -520,9 +692,19 @@ class HybridStore:
                     touched_sids,
                     packed_payload,
                     undo_blob,
+                    query_ids=saved_query_ids,
+                    attempted=saved_attempted,
                     last_error=recovering["last_error"],
                 )
-        return computer, id_to_model, ch_rows, session_updates, touched_sids, live_final
+        return (
+            computer,
+            id_to_model,
+            ch_rows,
+            session_updates,
+            touched_sids,
+            live_final,
+            query_id,
+        )
 
     def _invalidate_review_prices(self, db, computer, live_final):
         for key, (content_hash, model_name) in live_final.items():
@@ -610,13 +792,15 @@ class HybridStore:
             self.meta.set_pending_error(db, computer, detail)
 
     def _recover_computer(self, computer, *, card=None, raise_on_error=True):
-        with self.meta.readonly() as rdb:
-            pending = self.meta.pending_batch(rdb, computer)
-            if pending is None:
-                return True
-            row = rdb.execute("SELECT machine FROM computers WHERE id=?", (computer,)).fetchone()
-            machine = row[0] if row is not None else None
         try:
+            with self.meta.readonly() as rdb:
+                pending = self.meta.pending_batch(rdb, computer)
+                if pending is None:
+                    return True
+                row = rdb.execute(
+                    "SELECT machine FROM computers WHERE id=?", (computer,)
+                ).fetchone()
+                machine = row[0] if row is not None else None
             if machine is None:
                 raise ValueError("pending batch references unknown computer")
             raw = _unpack_pending_raw(pending["payload"])
@@ -734,7 +918,15 @@ class HybridStore:
             if recovering is not None
             else _build_undo(live_keys, computer, ch_copies)
         )
-        computer, id_to_model, ch_rows, session_updates, touched_sids, live_final = (
+        saved_query_ids = list(recovering["query_ids"]) if recovering is not None else []
+        saved_attempted = recovering["attempted"] if recovering is not None else b""
+        if len(saved_query_ids) >= MAX_PENDING_QUERIES:
+            still_active = self.ch.settle_queries(saved_query_ids)
+            if still_active:
+                reason = "ClickHouse pending write queries still active: " + ", ".join(still_active)
+                raise HubError(503, "unavailable", reason)
+            saved_query_ids = []
+        computer, id_to_model, ch_rows, session_updates, touched_sids, live_final, query_id = (
             self._prepare_batch(
                 machine,
                 computer,
@@ -753,10 +945,12 @@ class HybridStore:
                 card,
                 recovering,
                 saved_touched_sids,
+                saved_query_ids,
+                saved_attempted,
             )
         )
         if ch_rows:
-            self.ch.insert_calls(ch_rows, async_insert=True)
+            self.ch.insert_calls(ch_rows, async_insert=True, query_id=query_id)
         with self.meta.write() as db:
             self.meta.ensure_computer(db, machine, generation, sequences[-1])
             self.meta.add_late(db, *late)
@@ -781,7 +975,8 @@ class HybridStore:
             with self.meta.readonly() as rdb:
                 row = rdb.execute("SELECT id FROM computers WHERE machine=?", (machine,)).fetchone()
                 computer = row[0] if row is not None else None
-            if computer is not None:
+                has_pending = computer is not None and self.meta.has_pending_batch(rdb, computer)
+            if has_pending:
                 self._recover_computer(computer, card=active_card, raise_on_error=True)
             return self._apply_batch_locked(
                 raw,
@@ -794,6 +989,25 @@ class HybridStore:
                 decoded=decoded,
             )
 
+    def _settle_pending_queries(self, computer, query_ids):
+        if not query_ids:
+            return
+        try:
+            still_active = self.ch.settle_queries(query_ids)
+        except HubError as error:
+            detail = (
+                "cannot discard pending batch: ClickHouse could not confirm queries finished "
+                f"({error.reason}): {', '.join(query_ids)}"
+            )
+            print(f"hub: {detail} (computer {computer})", file=sys.stderr)
+            raise HubError(error.status, error.code, detail) from None
+        if still_active:
+            detail = "cannot discard pending batch: ClickHouse queries still active: " + ", ".join(
+                still_active
+            )
+            print(f"hub: {detail} (computer {computer})", file=sys.stderr)
+            raise HubError(503, "unavailable", detail)
+
     def discard_pending_batch(self, machine):
         """Discard a stuck pending batch for one computer and restore its prior ClickHouse state."""
         with self._pair_lock.acquire():
@@ -802,67 +1016,40 @@ class HybridStore:
                 if row is None:
                     return False
                 computer = row[0]
-                pending = self.meta.pending_batch(rdb, computer)
-                if pending is None:
+                info = self.meta.pending_discard_info(rdb, computer)
+                if info is None:
                     return False
-                undo_keys, prior_rows = _decode_undo(pending["undo"])
-                closed = self.meta.closed_keys(rdb, undo_keys)
+                undo_blob, query_ids, attempted_blob = info
+                undo_keys, prior_rows = _decode_undo(undo_blob)
+                max_attempted_ver, attempted_own, attempted_peers = _decode_attempted(
+                    attempted_blob
+                )
+                fetch_keys = list(
+                    dict.fromkeys(
+                        [
+                            *undo_keys,
+                            *(k for k, _s, _t in attempted_own),
+                            *(k for k, _c in attempted_peers),
+                        ]
+                    )
+                )
+                closed = self.meta.closed_keys(rdb, fetch_keys)
                 id_to_model = dict(rdb.execute("SELECT id,name FROM models"))
-            prior_by_key = {r.call_key: r for r in prior_rows}
-            ch_copies = self._fetch_copies(undo_keys) if undo_keys else {}
-            ch_rows = []
-            max_ver = 0
-            for key in dict.fromkeys(undo_keys):
-                existing = list(ch_copies.get(key, ()))
-                for existing_row in existing:
-                    if existing_row.ver > max_ver:
-                        max_ver = existing_row.ver
-                mine_rows = [r for r in existing if r.computer == computer]
-                peers_by_comp = {}
-                for existing_row in existing:
-                    if existing_row.computer != computer:
-                        prev = peers_by_comp.get(existing_row.computer)
-                        if prev is None or (
-                            existing_row.generation,
-                            existing_row.revision,
-                            existing_row.ver,
-                        ) > (prev.generation, prev.revision, prev.ver):
-                            peers_by_comp[existing_row.computer] = existing_row
-                peer_rows = list(peers_by_comp.values())
-                prior = None if key in closed else prior_by_key.get(key)
-                emit_tombstone = False
-                if prior is None:
-                    for old_row in mine_rows:
-                        ch_rows.append(old_row._replace(is_deleted=1))
-                        emit_tombstone = True
-                    all_live = peer_rows
-                    expected_apart = _compute_apart(
-                        [_row_to_copy(r) for r in all_live], id_to_model
-                    )
-                else:
-                    target_pk = (prior.session, hub_clickhouse.partition_key(prior.ts))
-                    for old_row in mine_rows:
-                        old_pk = (old_row.session, hub_clickhouse.partition_key(old_row.ts))
-                        if old_pk != target_pk:
-                            ch_rows.append(old_row._replace(is_deleted=1))
-                            emit_tombstone = True
-                    all_live = [*peer_rows, prior]
-                    expected_apart = _compute_apart(
-                        [_row_to_copy(r) for r in all_live], id_to_model
-                    )
-                    matches_prior = (
-                        not emit_tombstone
-                        and len(mine_rows) == 1
-                        and mine_rows[0]._replace(ver=prior.ver, apart=expected_apart, is_deleted=0)
-                        == prior._replace(apart=expected_apart, is_deleted=0)
-                        and mine_rows[0].apart == expected_apart
-                    )
-                    if not matches_prior:
-                        ch_rows.append(prior._replace(apart=expected_apart, is_deleted=0))
-                for peer in peer_rows:
-                    if peer.apart != expected_apart:
-                        ch_rows.append(peer._replace(apart=expected_apart, is_deleted=0))
+            self._settle_pending_queries(computer, query_ids)
+            ch_copies = self._fetch_copies(fetch_keys) if fetch_keys else {}
+            ch_rows, max_ver = _build_discard_rows(
+                computer,
+                undo_keys,
+                prior_rows,
+                closed,
+                id_to_model,
+                ch_copies,
+                max_attempted_ver,
+                attempted_own,
+                attempted_peers,
+            )
             if ch_rows:
+                discard_qid = _new_query_id()
                 with self.meta.write() as db:
                     has_tombstone = any(r.is_deleted == 1 for r in ch_rows)
                     if has_tombstone:
@@ -875,7 +1062,10 @@ class HybridStore:
                     else:
                         write_ver = self.meta.allocate_ver(db, max_ver + 1)
                         ch_rows = [r._replace(ver=write_ver) for r in ch_rows]
-                self.ch.insert_calls(ch_rows, async_insert=True)
+                    hub_clickhouse.encode_calls(ch_rows)
+                    merged_attempted = _merge_attempted(attempted_blob, computer, ch_rows)
+                    self.meta.update_pending_writes(db, computer, [discard_qid], merged_attempted)
+                self.ch.insert_calls(ch_rows, async_insert=True, query_id=discard_qid)
             with self.meta.write() as db:
                 self.meta.clear_pending_batch(db, computer)
             return True
@@ -904,13 +1094,12 @@ class HybridStore:
         ch_ok = self.ch.ping()
         with self.meta.readonly() as db:
             db.execute("SELECT 1").fetchone()
-            pending = self.meta.pending_batches(db)
-        failed = sum(1 for item in pending if item["last_error"] is not None)
+            pending_count, failed = self.meta.pending_summary(db)
         return {
-            "status": "ok" if (ch_ok and not pending) else "degraded",
+            "status": "ok" if (ch_ok and pending_count == 0) else "degraded",
             "backend": "clickhouse-hybrid",
             "clickhouse": ch_ok,
-            "pending_batches": len(pending),
+            "pending_batches": pending_count,
             "failed_pending_batches": failed,
         }
 
