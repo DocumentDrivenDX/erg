@@ -8,7 +8,11 @@ to :mod:`erg.fizeau_quota`, which stays pure. A missing cache stays unknown: it
 never becomes a row, and a snapshot without a usable ``captured_at`` is degraded
 instead of dated "now", because fabricating an observation time would pretend a
 stale reading is current. Rows key their uid on the capture time, so
-re-collecting an unchanged cache upserts instead of duplicating history.
+re-collecting an unchanged cache upserts instead of duplicating history. A
+window whose retained values SQLite cannot bind intact (an unpaired UTF-16
+surrogate in text, or an integer outside the signed 64-bit domain) is rejected
+before emission and counted as a source error; every other row and source still
+collects.
 """
 
 import os
@@ -39,13 +43,17 @@ def collect_fizeau_quota():
     """Emit quota rows for locally cached fizeau snapshots; return skip count."""
     scan = session_sources.Scan()
     rows = []
+    rejects = []
     with scan.source():
         root = session_sources.real_root(quota_root())
         for tool in fizeau_quota.TOOLS:
             with scan.source():
                 cache, stamp = read_cache(root / (tool + "-quota.json"), root)
                 scan.files += 1
-                rows.extend(fizeau_quota.events({tool: cache}, stamp))
+                rows.extend(fizeau_quota.events({tool: cache}, stamp, rejects))
+    # Rejected windows degrade their source instead of crashing the store;
+    # they never silence the rows and sources around them.
+    scan.errors += len(rejects)
     for row in rows:
         collect.emit(row)
     scan.status("fizeau_quota", "Quota windows cached locally by fizeau.")

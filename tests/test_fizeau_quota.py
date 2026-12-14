@@ -272,6 +272,35 @@ class FizeauQuota(unittest.TestCase):
         )
         self.assertIsNone(rows[0]["used_percent"])
 
+    def test_hostile_values_are_rejected_and_reported(self):
+        # Unpaired surrogates and integers past SQLite's signed 64-bit domain
+        # crash the store's binds downstream, so their windows are dropped
+        # before emission and reported for degraded-source counting.
+        rejects = []
+        caches = {
+            "claude": {
+                "windows": [
+                    {"name": "5h\ud800", "used_percent": 1.0},
+                    {"name": "ok", "used_percent": 2.0},
+                    {"name": "big-clock", "resets_at_unix": 2**63},
+                    {"name": "big-percent", "used_percent": 2**64},
+                    {"name": "big-minutes", "window_minutes": 2**70},
+                ]
+            }
+        }
+        rows = fizeau_quota.events(caches, TS, rejects)
+        self.assertEqual([r["window"] for r in rows], ["ok"])
+        self.assertEqual(rejects, [("claude", 0), ("claude", 2), ("claude", 3), ("claude", 4)])
+
+    def test_hostile_plan_degrades_every_window(self):
+        # The plan label rides on every row of a cache, so one hostile label
+        # drops all of that cache's windows and reports each position.
+        cache = {"windows": [{"name": "a"}, {"name": "b"}], "account": {"plan_type": "max\ud800"}}
+        rejects = []
+        rows = fizeau_quota.events({"grok": cache}, TS, rejects)
+        self.assertEqual(rows, [])
+        self.assertEqual(rejects, [("grok", 0), ("grok", 1)])
+
     def test_identity_and_money_sentinels_not_stored(self):
         # Go's decoder ignores unknown JSON keys, so a cache file can carry
         # fields beyond AccountInfo; none of them may surface in a row.

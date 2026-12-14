@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Optional
 from unittest.mock import patch
 
 from erg import accounting, cli, collect, fizeau_caches, store
@@ -23,9 +24,12 @@ DOLLARS = "$9.99-USD-PRIVATE-SENTINEL"
 
 CAPTURED = "2026-10-16T12:00:00Z"
 STALE = "2020-01-02T03:04:05Z"
+# Hostile values a crafted cache can carry; neither may reach the store.
+SURROGATE = "\ud800"
+HUGE_INT = 2**63
 
 
-def snapshot(captured=CAPTURED, windows=None, **extra):
+def snapshot(captured: Optional[str] = CAPTURED, windows=None, **extra):
     """Synthetic fizeau snapshot in the v0.17.5 on-disk shape."""
     cache = {
         "windows": (
@@ -259,6 +263,94 @@ class FizeauQuotaCaches(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             cli.sync_one(db, None, offline=True)
         self.assertEqual(list(accounting.rows(db, "quota_events")), [])
+
+    def test_surrogate_text_rejects_window_and_degrades_source(self):
+        # An unpaired surrogate crashes the store's UTF-8 bind downstream, so
+        # the window is rejected before emission while its neighbours survive.
+        self.write_cache(
+            "claude",
+            snapshot(
+                windows=[
+                    {"name": "5h" + SURROGATE, "limit_id": "five_hour"},
+                    {"name": "7d", "limit_id": "weekly", "window_minutes": 10080},
+                ]
+            ),
+        )
+        self.write_cache("codex", snapshot())
+        rows, skipped = self.run_collect()
+        quota = self.quota(rows)
+        self.assertEqual(
+            [(r["tool"], r["window"]) for r in quota],
+            [("claude", "7d"), ("codex", "5h")],
+        )
+        status = self.source_row(rows)
+        self.assertEqual((status["files"], status["errors"], status["skipped"]), (2, 1, 0))
+        self.assertEqual(status["status"], "partial")
+        db = store.connect(str(self.root / "ledger.db"))
+        self.addCleanup(db.close)
+        store.ingest(db, list(map(json.dumps, rows)), machine="host")
+        stored = accounting.rows(db, "quota_events")
+        self.assertEqual(
+            [(r["tool"], r["window"]) for r in stored],
+            [("claude", "7d"), ("codex", "5h")],
+        )
+
+    def test_surrogate_plan_degrades_every_window_of_its_cache(self):
+        # The plan label rides on every row, so one hostile label degrades the
+        # whole cache while another tool's cache still collects.
+        cache = snapshot(windows=[{"name": "5h"}, {"name": "7d"}])
+        cache["account"]["plan_type"] = "max" + SURROGATE
+        self.write_cache("claude", cache)
+        self.write_cache("grok", snapshot())
+        rows, _ = self.run_collect()
+        self.assertEqual([r["tool"] for r in self.quota(rows)], ["grok"])
+        status = self.source_row(rows)
+        self.assertEqual((status["files"], status["errors"]), (2, 2))
+        self.assertEqual(status["status"], "partial")
+
+    def test_oversized_integers_reject_windows_and_degrade_source(self):
+        # Integers past SQLite's signed 64-bit domain overflow the INTEGER
+        # bind; each such window is rejected instead of crashing collection.
+        self.write_cache(
+            "claude",
+            snapshot(
+                windows=[
+                    {"name": "5h", "resets_at_unix": HUGE_INT},
+                    {"name": "7d", "used_percent": 2**64},
+                    {"name": "daily", "window_minutes": 2**70},
+                    {"name": "weekly", "limit_id": "weekly", "used_percent": 10.0},
+                ]
+            ),
+        )
+        self.write_cache("gemini", snapshot())
+        rows, _ = self.run_collect()
+        self.assertEqual(
+            [(r["tool"], r["window"]) for r in self.quota(rows)],
+            [("claude", "weekly"), ("gemini", "5h")],
+        )
+        status = self.source_row(rows)
+        self.assertEqual((status["files"], status["errors"]), (2, 3))
+        self.assertEqual(status["status"], "partial")
+
+    def test_sync_one_survives_hostile_caches(self):
+        # The crash surfaced downstream in cli.sync_one/store.ingest; hostile
+        # caches now degrade without breaking the sync or losing clean rows.
+        self.write_cache(
+            "claude",
+            snapshot(
+                windows=[
+                    {"name": "5h" + SURROGATE, "used_percent": 1.0},
+                    {"name": "7d", "used_percent": 2.0},
+                ]
+            ),
+        )
+        self.write_cache("codex", snapshot(windows=[{"name": "5h", "used_percent": HUGE_INT}]))
+        db = store.connect(str(self.root / "ledger.db"))
+        self.addCleanup(db.close)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.sync_one(db, None, offline=True)
+        stored = accounting.rows(db, "quota_events")
+        self.assertEqual([(r["tool"], r["window"]) for r in stored], [("claude", "7d")])
 
 
 if __name__ == "__main__":

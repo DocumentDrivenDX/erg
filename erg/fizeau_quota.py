@@ -27,6 +27,14 @@ into a row, ``account_key``/``subscription_key`` stay empty strings, and
 each window's list position joins the uid digest so duplicate or unnamed
 windows never collide. Timestamps follow the erg contract (Unix seconds);
 fizeau's ``resets_at_unix`` is already a Unix epoch.
+
+A cache file is attacker-influenceable local state, so a value SQLite cannot
+bind intact never becomes a row: text carrying an unpaired UTF-16 surrogate
+raises UnicodeEncodeError at bind time, and an integer outside the signed
+64-bit domain raises OverflowError, both downstream in store.ingest instead
+of here. Each such window is rejected before emission and reported through
+the caller's ``rejects`` list so its source degrades while every other row
+and source still collects.
 """
 
 from typing import Any, Dict
@@ -35,9 +43,26 @@ from . import accounting
 
 PROVENANCE = "fizeau_quota_cache"
 
+# SQLite binds integers inside a signed 64-bit domain; anything larger
+# overflows the store rather than the reader.
+INT64_MIN = -(2**63)
+INT64_MAX = 2**63 - 1
+
 # The four tools whose fizeau quota caches are projected. Other keys in the
 # caches dict (or caches that are not snapshot dicts) are ignored.
 TOOLS = ("claude", "codex", "gemini", "grok")
+
+
+def _hostile(value):
+    """True when a retained row value cannot reach the store intact."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return True
+    elif isinstance(value, int) and not isinstance(value, bool):
+        return not INT64_MIN <= value <= INT64_MAX
+    return False
 
 
 def _plan(cache):
@@ -90,7 +115,7 @@ def _row(tool, plan, limit_id, window, ts, position) -> Dict[str, Any]:
     )
 
 
-def events(caches, ts):
+def events(caches, ts, rejects=None):
     """Quota event rows for parsed fizeau quota cache objects.
 
     ``caches`` is a dict keyed by tool ("claude", "codex", "gemini", "grok")
@@ -104,6 +129,12 @@ def events(caches, ts):
     windows with the same limit_id and name, or two unnamed windows, never
     collide. Raises ValueError when ``ts`` is not a positive number or
     ``caches`` is not a dict.
+
+    A window whose retained values include text with an unpaired UTF-16
+    surrogate or an integer outside SQLite's signed 64-bit domain is dropped
+    instead of crashing collection; when ``rejects`` is a list, each dropped
+    window appends its ``(tool, position)`` so the caller can count the
+    source as degraded while other rows still emit.
     """
     stamp = accounting.number(ts)
     if stamp is None or stamp <= 0:
@@ -125,11 +156,20 @@ def events(caches, ts):
                 continue
             limit_id = accounting.text(window.get("limit_id")) or None
             name = accounting.text(window.get("name")) or None
+            used = _used(window)
+            minutes = _minutes(window)
+            reset = _reset_unix(window)
+            retained = (plan, limit_id, name, used, minutes, reset)
+            if any(_hostile(value) for value in retained):
+                # Reject before emitting a row; the caller degrades its source.
+                if rejects is not None:
+                    rejects.append((tool, position))
+                continue
             row = _row(tool, plan, limit_id, name, ts, position)
             row.update(
-                used_percent=_used(window),
-                window_minutes=_minutes(window),
-                resets_at=_reset_unix(window),
+                used_percent=used,
+                window_minutes=minutes,
+                resets_at=reset,
                 event="snapshot",
             )
             rows.append(row)
