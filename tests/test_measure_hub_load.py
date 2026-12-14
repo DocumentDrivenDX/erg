@@ -1,8 +1,10 @@
 """The hub load harness must pace ADR-004's gate and explain its own monitor failures."""
 
+import http.client
 import importlib.util
 import io
 import json
+import math
 import subprocess
 import tempfile
 import threading
@@ -125,6 +127,7 @@ class ResourceMonitor(unittest.TestCase):
                 raise OSError(35, "temporary resource busy")
             return dict(
                 rss=1,
+                hwm=1,
                 cgroup_memory=1,
                 wal=0,
                 cpu_usec=0,
@@ -376,6 +379,98 @@ class ClosingPassReport(unittest.TestCase):
         self.assertIn("daily closing failed", log)
 
 
+class FakeBatchClient:
+    """Answers batch submits like the hub, optionally failing attempts with a 503."""
+
+    def __init__(self, size, failures=0, delay=0.0, stop=None, stop_after=None, always_fail=False):
+        self.size = size
+        self.failures = failures
+        self.delay = delay
+        self.stop = stop
+        self.stop_after = stop_after
+        self.always_fail = always_fail
+        self.attempts = 0
+        self.accepted = 0
+
+    def submit(self, raw, digest, *, sent_at=None, version=None):
+        self.attempts += 1
+        if self.always_fail or self.failures > 0:
+            if self.failures > 0:
+                self.failures -= 1
+            time.sleep(self.delay)
+            raise http.client.HTTPException("simulated 503")
+        time.sleep(self.delay)
+        sequences = list(range(self.accepted * self.size + 1, (self.accepted + 1) * self.size + 1))
+        self.accepted += 1
+        if self.stop is not None and self.accepted >= (self.stop_after or 0):
+            self.stop.set()
+        return {"batch_sha256": digest, "accepted_delivery_seqs": sequences}
+
+
+class BatchTiming(unittest.TestCase):
+    """ADR-004 lets a batch get a 503 and be resent: the gate's batch tail must time
+    each batch from its first send until it is accepted, retries included, while the
+    per-attempt figures stay recorded."""
+
+    def profile(self):
+        return harness.Workload(
+            calls=1000,
+            jobs=4,
+            selected=1,
+            seconds=5,
+            senders=1,
+            batch=10,
+            pairs_per_minute=0,
+            score_interval=1,
+            rate=0,
+            backup=False,
+            small_senders=0,
+        )
+
+    def enrollment(self):
+        return dict(
+            enrollment_id="enrollment",
+            installation_id="installation",
+            destination_generation="1",
+        )
+
+    def test_a_retried_batch_is_timed_from_first_send_to_acceptance(self):
+        profile = self.profile()
+        stop = threading.Event()
+        client = FakeBatchClient(profile.batch, failures=1, delay=0.05, stop=stop, stop_after=3)
+        samples, batch_times, offered, acknowledged = harness.usage(
+            client, self.enrollment(), profile, 0, time.monotonic() + 10, stop
+        )
+        self.assertEqual(len(samples), 4)  # three batches plus one resent 503
+        self.assertEqual(len(batch_times), 3)
+        self.assertTrue(all(math.isfinite(value) for value in batch_times))
+        # The resent batch spans its failed attempt and the wait before the resend.
+        self.assertGreater(batch_times[0], max(batch_times[1:]))
+        summary = harness.batch_summary(samples, batch_times, 0.99)
+        # One attempt in four failed, yet the batch tail still ranks: the old code
+        # returned None here and failed a compliant run.
+        self.assertIsNotNone(summary["percentile"])
+        self.assertAlmostEqual(summary["percentile"], max(batch_times), places=5)
+        self.assertEqual(summary["attempts"], 4)
+        self.assertEqual(sum(summary["failures"].values()), 1)
+        # Retries re-offer the same batch, so offered counts each batch once.
+        self.assertEqual(offered, 30)
+        self.assertEqual(acknowledged, 30)
+
+    def test_a_batch_never_accepted_counts_as_over_the_limit(self):
+        profile = self.profile()
+        client = FakeBatchClient(profile.batch, always_fail=True)
+        _samples, batch_times, offered, acknowledged = harness.usage(
+            client, self.enrollment(), profile, 0, time.monotonic() + 0.3, threading.Event()
+        )
+        self.assertGreaterEqual(len(batch_times), 1)
+        self.assertTrue(math.isinf(batch_times[-1]))
+        self.assertEqual(offered, profile.batch)
+        self.assertEqual(acknowledged, 0)
+        tail = harness.tail_percentile(batch_times, 0.99)
+        self.assertGreaterEqual(tail, harness.GATE_BATCH_SECONDS)
+
+
 class GateVerdict(unittest.TestCase):
     def held(self):
         return dict(ran=True, closed=9, skip_reason=None, ok=True, deleted=harness.GATE_MIN_DELETED)
@@ -418,7 +513,7 @@ class GateVerdict(unittest.TestCase):
 
 class RunVerdict(unittest.TestCase):
     """The run-level ADR-004 checks: exact totals, matched scorecards, answered requests,
-    the accepted-call rate, the latency tails, memory and the journal."""
+    every offered call accepted, the latency tails, memory and the journal."""
 
     def result(self, **overrides):
         base = dict(
@@ -427,9 +522,10 @@ class RunVerdict(unittest.TestCase):
             scorecards=dict(failures={}, percentile=0.3),
             work=dict(failures={}, percentile=0.4),
             acknowledged=180_000,
+            offered=180_000,
             runtime=1800.0,
             batches=dict(percentile=1.5),
-            rss=200_000_000,
+            hwm=200_000_000,
             memory=400_000_000,
             wal=500_000_000,
         )
@@ -454,19 +550,22 @@ class RunVerdict(unittest.TestCase):
         work = harness.run_gate(self.result(work=dict(failures={"ConnectionError": 1})))
         self.assertIn("work", work)
 
-    def test_accepted_calls_below_the_offered_rate_fail_the_run(self):
-        # 98 of the offered 100 a second: whole calls were not accepted.
-        verdict = harness.run_gate(self.result(acknowledged=176_400))
-        self.assertIn("98", verdict)
+    def test_unaccepted_offered_calls_fail_the_run(self):
+        # 899 of 180,000 offered calls went unaccepted: 99.5 calls a second rounds to
+        # the offered 100, so only counting offered against accepted catches this.
+        verdict = harness.run_gate(self.result(acknowledged=179_101))
+        self.assertIn("899", verdict)
         self.assertIn("offered", verdict)
+        short = harness.run_gate(self.result(acknowledged=176_400))
+        self.assertIn("3,600", short)
 
-    def test_a_rate_rounding_to_the_offer_counts_as_all_accepted(self):
-        # 99.9 of 100 with every offered call acknowledged still passes the gate.
-        passed = harness.run_gate(self.result(acknowledged=179_820))
+    def test_every_offered_call_accepted_passes_the_run(self):
+        # All 180,000 offered calls acknowledged: the gate counts, it does not round.
+        passed = harness.run_gate(self.result(acknowledged=180_000, offered=180_000))
         self.assertIsNone(passed)
 
     def test_missing_acceptance_figures_fail_the_run(self):
-        for missing in ({"acknowledged": None}, {"runtime": None}, {"runtime": 0}):
+        for missing in ({"acknowledged": None}, {"offered": None}):
             verdict = harness.run_gate(self.result(**missing))
             self.assertIn("did not record", verdict)
 
@@ -498,16 +597,17 @@ class RunVerdict(unittest.TestCase):
             self.assertIn("did not record", verdict)
 
     def test_memory_at_or_over_the_limit_fails_the_run(self):
-        # The cap is on program memory, so the gate reads the resident set.
+        # The cap is on program memory, so the gate reads the peak resident set (VmHWM),
+        # which cannot miss a spike the way sampled VmRSS can.
         for memory in (harness.MEMORY_LIMIT, harness.MEMORY_LIMIT + 1):
-            verdict = harness.run_gate(self.result(rss=memory))
+            verdict = harness.run_gate(self.result(hwm=memory))
             self.assertIn("memory", verdict)
             self.assertIn("not under", verdict)
 
     def test_the_cgroup_peak_is_recorded_but_never_gated(self):
         # Page cache fills to MemoryMax in every run, so a run at the cap on the cgroup
-        # peak with a modest resident set still passes; the peak is evidence only.
-        passed = harness.run_gate(self.result(rss=195_000_000, memory=harness.MEMORY_LIMIT + 1))
+        # peak with a modest peak resident set still passes; the peak is evidence only.
+        passed = harness.run_gate(self.result(hwm=195_000_000, memory=harness.MEMORY_LIMIT + 1))
         self.assertIsNone(passed)
 
     def test_journal_at_or_over_the_limit_fails_the_run(self):
@@ -517,7 +617,7 @@ class RunVerdict(unittest.TestCase):
             self.assertIn("not under", verdict)
 
     def test_missing_resource_figures_fail_the_run(self):
-        for missing in ({"rss": None}, {"wal": None}):
+        for missing in ({"hwm": None}, {"wal": None}):
             verdict = harness.run_gate(self.result(**missing))
             self.assertIn("did not record", verdict)
 
@@ -565,12 +665,14 @@ class KilledHubExitStatus(unittest.TestCase):
             return dict(
                 runtime=1800.0,
                 acknowledged=180_000,
+                offered=180_000,
                 work_accepted=0,
                 exact_scorecards=True,
                 scorecards=dict(failures={}, percentile=0.3),
                 work=dict(failures={}, percentile=0.4),
                 batches=dict(percentile=1.5),
                 rss=200_000_000,
+                hwm=200_000_000,
                 memory=harness.MEMORY_LIMIT + 1,
                 wal=500_000_000,
                 stop=None,

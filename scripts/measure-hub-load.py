@@ -53,10 +53,9 @@ SEED_TIME_LIMIT = 45 * 60
 PROBE_RETRIES = 3
 # ADR-004's gate needs one daily closing that deletes at least this many calls.
 GATE_MIN_DELETED = 30_000
-# ADR-004's gate offers 100 calls a second; a measured rate rounded to whole calls per
-# second counts as the offered rate, so 99.9 of 100 with every offered call answered
-# passes while any clearer shortfall fails.
-GATE_OFFERED_RATE = 100
+# ADR-004's gate requires every call the senders offer to come back accepted. Counting
+# acknowledged calls against offered calls catches any shortfall a rounded
+# accepted-per-second rate would hide; the offered pace itself rides on Workload.rate.
 # The slowest 1% of batches must stay under 5 s and the slowest 5% of scorecards and of
 # work requests under 2 s; the journal (WAL) must stay under 1 GB beside the 512 MB
 # memory cap in MEMORY_LIMIT.
@@ -573,13 +572,15 @@ def run_gate(result):
 
     Totals must be exact afterwards and every scorecard answer must match the merged
     expectation, so a batch may get a 503 and be resent but every scorecard and work
-    request must be answered. Calls must then have been accepted at the offered rate,
-    the slowest tail of batches, scorecards and work requests must stay under their
+    request must be answered. Every call the senders offered must then have been
+    accepted: counting acknowledged calls against offered calls catches any shortfall,
+    where a rounded accepted-per-second rate lets hundreds of unaccepted calls pass.
+    The slowest tail of batches, scorecards and work requests must stay under their
     limits, and program memory and the journal must stay under theirs. The memory cap
-    is a cap on program memory, so the gate reads the resident set: the cgroup peak
-    includes page cache, which fills to MemoryMax in every run, and is recorded as
-    evidence but never gated on. A figure the run never recorded fails just like an
-    exceeded limit does. These limits ride on the
+    is a cap on program memory, so the gate reads the hub's peak resident set (VmHWM):
+    a sampled VmRSS can miss a spike between probes, and the cgroup peak includes page
+    cache, which fills to MemoryMax in every run and stays evidence only. A figure the
+    run never recorded fails just like an exceeded limit does. These limits ride on the
     same exit status as ``gate_stop``, and only an adr-mode run reaches them.
     """
     if not result["totals"]["exact"]:
@@ -591,12 +592,11 @@ def run_gate(result):
         if unanswered:
             return f"{unanswered:,} {kind} requests went unanswered"
     accepted = result.get("acknowledged")
-    runtime = result.get("runtime")
-    if accepted is None or not runtime:
-        return "the run did not record its accepted calls and runtime"
-    rate = round(accepted / runtime)
-    if rate < GATE_OFFERED_RATE:
-        return f"calls were accepted at {rate} a second, fewer than the offered {GATE_OFFERED_RATE}"
+    offered = result.get("offered")
+    if accepted is None or offered is None:
+        return "the run did not record its offered and accepted calls"
+    if accepted < offered:
+        return f"{offered - accepted:,} of the {offered:,} offered calls were never accepted"
     for field, percent, limit in (
         ("batches", 1, GATE_BATCH_SECONDS),
         ("scorecards", 5, GATE_REQUEST_SECONDS),
@@ -607,14 +607,12 @@ def run_gate(result):
             return f"the run did not record the slowest {percent}% of {field}"
         if slowest >= limit:
             return f"the slowest {percent}% of {field} took {slowest} s, not under {limit} s"
-    memory = result.get("rss")
+    memory = result.get("hwm")
     wal = result.get("wal")
     if memory is None or wal is None:
         return "the run did not record its memory and journal peaks"
     if memory >= MEMORY_LIMIT:
-        return (
-            f"program memory (resident set) peaked at {memory:,} bytes, not under {MEMORY_LIMIT:,}"
-        )
+        return f"program memory peaked at {memory:,} bytes (VmHWM), not under {MEMORY_LIMIT:,}"
     if wal >= GATE_WAL_BYTES:
         return f"the journal grew to {wal:,} bytes, not under {GATE_WAL_BYTES:,}"
     return None
@@ -685,6 +683,8 @@ def request(action):
 
 def usage(client, enrollment, profile, sender_number, deadline, stop):
     samples = []
+    batch_times = []
+    offered = 0
     first = 1
     size = sender_batches(profile)[sender_number]
     interval = sender_interval(profile, sender_number)
@@ -716,7 +716,13 @@ def usage(client, enrollment, profile, sender_number, deadline, stop):
             items.extend(wire.record_items(record, seq))
         raw = wire.batch(enrollment, items)
         digest = wire.digest(raw)
+        # A batch may get a 503 and be resent: time it from its first send until it is
+        # accepted, retries included. A batch never accepted counts as over the limit.
+        started = None
+        completed = None
         while time.monotonic() < deadline and not stop.is_set():
+            if started is None:
+                started = time.monotonic()
             sample = request(
                 lambda: client.submit(raw, digest, sent_at=int(time.time()), version="load")
             )
@@ -729,9 +735,13 @@ def usage(client, enrollment, profile, sender_number, deadline, stop):
                 ):
                     raise RuntimeError("invalid batch receipt")
                 first += size
+                completed = sample.completed
                 break
             stop.wait(0.05)
-    return samples, first - 1
+        if started is not None:
+            offered += size
+            batch_times.append(completed - started if completed is not None else math.inf)
+    return samples, batch_times, offered, first - 1
 
 
 def paced(action, interval, until, stop):
@@ -790,6 +800,9 @@ def resources(directory, pid):
     proc = Path("/proc") / str(pid)
     status = (proc / "status").read_text().splitlines()
     rss = next(int(line.split()[1]) * 1024 for line in status if line.startswith("VmRSS:"))
+    # VmHWM is the kernel-tracked peak resident set, so a spike between samples cannot
+    # slip past the gate the way a VmRSS sample can.
+    hwm = next(int(line.split()[1]) * 1024 for line in status if line.startswith("VmHWM:"))
     cgroup = Path("/sys/fs/cgroup") / (proc / "cgroup").read_text().strip().split("::")[1].lstrip(
         "/"
     )
@@ -802,6 +815,7 @@ def resources(directory, pid):
         wal_bytes = 0
     return dict(
         rss=rss,
+        hwm=hwm,
         cgroup_memory=total,
         wal=wal_bytes,
         cpu_usec=int(stats["usage_usec"]),
@@ -816,6 +830,31 @@ def percentile(samples, fraction):
     if not times or len(times) / len(samples) < fraction:
         return None
     return round(times[math.ceil(fraction * len(samples)) - 1], 6)
+
+
+def tail_percentile(values, fraction):
+    """The ``fraction`` tail of ``values``, or None when nothing was recorded.
+
+    Callers pre-filter what they rank; an ``inf`` entry -- a batch that was never
+    accepted -- simply ranks as the slowest and fails the gate on its own.
+    """
+    if not values:
+        return None
+    ordered = sorted(values)
+    return round(ordered[math.ceil(fraction * len(ordered)) - 1], 6)
+
+
+def batch_summary(samples, batch_times, fraction):
+    """Per-attempt figures plus the gate's batch-level tail.
+
+    Each batch is timed from its first send until it is accepted, retries included,
+    so a resent 503 does not erase a compliant batch's figure nor hand a non-compliant
+    run a None the gate cannot read. A batch never accepted carries ``inf`` and lands
+    in the slowest tail, counting as over the limit.
+    """
+    return dict(
+        series_summary(samples, fraction), percentile=tail_percentile(batch_times, fraction)
+    )
 
 
 def totals(directory, profile, acknowledged, work, deleted=0):
@@ -983,12 +1022,14 @@ def mixed(directory, profile, settings, process, shared):
         elapsed = min(profile.seconds, time.monotonic() - started)
         accepted = [writer.result() for writer in writers]
         work_results, score_results = work.result(), score.result()
-    batches = [sample for results, _ in accepted for sample in results]
-    acknowledged = sum(n for _, n in accepted)
+    batches = [sample for results, _times, _offered, _count in accepted for sample in results]
+    batch_times = [value for _results, times, _offered, _count in accepted for value in times]
+    acknowledged = sum(count for _results, _times, _offered, count in accepted)
+    offered = sum(count for _results, _times, count, _count in accepted)
     sizes = sender_batches(profile)
     timed_count = sum(
         size
-        for size, (results, _) in zip(sizes, accepted)
+        for size, (results, _times, _offered, _count) in zip(sizes, accepted)
         for sample in results
         if not sample.error and sample.completed <= until
     )
@@ -996,7 +1037,7 @@ def mixed(directory, profile, settings, process, shared):
     before = pre_backup[-1] if pre_backup else first
     before_count = sum(
         size
-        for size, (results, _) in zip(sizes, accepted)
+        for size, (results, _times, _offered, _count) in zip(sizes, accepted)
         for sample in results
         if not sample.error and sample.completed <= before["at"]
     )
@@ -1005,15 +1046,18 @@ def mixed(directory, profile, settings, process, shared):
     return dict(
         runtime=round(elapsed, 3),
         throughput=round(timed_count / elapsed, 3),
-        batches=series_summary(batches, 0.99),
+        batches=batch_summary(batches, batch_times, 0.99),
         scorecards=series_summary(score_results, 0.95),
         work=series_summary(work_results, 0.95),
         acknowledged=acknowledged,
+        offered=offered,
         work_accepted=sum(not sample.error for sample in work_results),
         exact_scorecards=check_scores(profile, score_results, acknowledged),
-        # run_gate checks rss against MEMORY_LIMIT: the cgroup peak includes page cache,
-        # which fills to MemoryMax in every run. The peak is recorded for evidence only.
+        # run_gate checks hwm -- the hub's peak resident set -- against MEMORY_LIMIT: a
+        # sampled VmRSS can miss a spike between probes, and the cgroup peak includes
+        # page cache, which fills to MemoryMax in every run. Both stay evidence only.
         rss=max(row["rss"] for row in samples),
+        hwm=max(row["hwm"] for row in samples),
         memory=max(row["cgroup_memory"] for row in samples),
         wal=max(row["wal"] for row in samples),
         disk=disk,
