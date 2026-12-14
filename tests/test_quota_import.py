@@ -85,6 +85,18 @@ class QuotaImport(unittest.TestCase):
             self.assertEqual(json.loads(payloads[0][0])["model"], "fixture-model")
             self.assertNotIn("fixture-ignored", payloads[1][0])
 
+    def test_import_does_not_shorten_the_next_collection(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = store.connect(str(Path(temp) / "ledger.db"))
+            self.addCleanup(db.close)
+            snapshot = b'{"ts":1790812800,"machine":"%s","rateLimits":{"codex":{"weekly":{}}}}\n'
+            quota_import.ingest(db, io.BytesIO(snapshot % b"never-synced"))
+            self.assertIsNone(store.last_sync(db, "never-synced"))
+            with db:
+                db.execute("INSERT INTO machines(machine,last_sync) VALUES('synced',5)")
+            quota_import.ingest(db, io.BytesIO(snapshot % b"synced"))
+            self.assertEqual(store.last_sync(db, "synced"), 5)
+
     def test_invalid_line_rolls_back_earlier_rows(self):
         with tempfile.TemporaryDirectory() as temp:
             db = store.connect(str(Path(temp) / "ledger.db"))

@@ -75,7 +75,13 @@ def ingest(db, stream):
             try:
                 machine, rows = _snapshot(line)
                 if rows:
-                    store.ingest(db, map(json.dumps, rows), machine=machine, transaction=False)
+                    store.ingest(
+                        db,
+                        map(json.dumps, rows),
+                        machine=machine,
+                        transaction=False,
+                        synced=False,
+                    )
                     count += len(rows)
             except (ValueError, OverflowError, RecursionError, sqlite3.IntegrityError) as exc:
                 raise ValueError("invalid quota snapshot on line %d" % index) from exc

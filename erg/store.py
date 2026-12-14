@@ -299,8 +299,12 @@ def ingest_gateway(db, rows, machine):
     ).fetchone()[0]
 
 
-def ingest(db, lines, machine=None, transaction=True):
-    """Upsert NDJSON events. Returns (machine, counts)."""
+def ingest(db, lines, machine=None, transaction=True, synced=True):
+    """Upsert NDJSON events. Returns (machine, counts).
+
+    last_sync sizes the next collection's lookback, so an ingest that did not
+    collect the machine passes synced=False and leaves it alone.
+    """
     counts, batch, info = {}, {}, {}
     for ln in lines:
         ln = ln.strip()
@@ -469,8 +473,8 @@ def ingest(db, lines, machine=None, transaction=True):
             unified.record(db, machine, [dict(r, t=t) for r in rows])
             counts[t] = len(rows)
         db.execute(
-            "INSERT INTO machines(machine,os,ncpu,last_sync) VALUES(?,?,?,?) ON CONFLICT(machine) DO UPDATE SET os=COALESCE(excluded.os,machines.os),ncpu=COALESCE(excluded.ncpu,machines.ncpu),last_sync=excluded.last_sync",
-            (machine, info.get("os"), info.get("ncpu"), int(time.time())),
+            "INSERT INTO machines(machine,os,ncpu,last_sync) VALUES(?,?,?,?) ON CONFLICT(machine) DO UPDATE SET os=COALESCE(excluded.os,machines.os),ncpu=COALESCE(excluded.ncpu,machines.ncpu),last_sync=COALESCE(excluded.last_sync,machines.last_sync)",
+            (machine, info.get("os"), info.get("ncpu"), int(time.time()) if synced else None),
         )
     return machine, counts
 
