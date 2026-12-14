@@ -399,14 +399,20 @@ class GateVerdict(unittest.TestCase):
 
 
 class RunVerdict(unittest.TestCase):
-    """The run-level ADR-004 checks: exact totals, matched scorecards, answered requests."""
+    """The run-level ADR-004 checks: exact totals, matched scorecards, answered requests,
+    the accepted-call rate, the latency tails, memory and the journal."""
 
     def result(self, **overrides):
         base = dict(
             totals={"exact": True},
             exact_scorecards=True,
-            scorecards=dict(failures={}),
-            work=dict(failures={}),
+            scorecards=dict(failures={}, percentile=0.3),
+            work=dict(failures={}, percentile=0.4),
+            acknowledged=180_000,
+            runtime=1800.0,
+            batches=dict(percentile=1.5),
+            memory=400_000_000,
+            wal=500_000_000,
         )
         base.update(overrides)
         return base
@@ -428,6 +434,66 @@ class RunVerdict(unittest.TestCase):
         self.assertIn("2", scorecards)
         work = harness.run_gate(self.result(work=dict(failures={"ConnectionError": 1})))
         self.assertIn("work", work)
+
+    def test_accepted_calls_below_the_offered_rate_fail_the_run(self):
+        # 98 of the offered 100 a second: whole calls were not accepted.
+        verdict = harness.run_gate(self.result(acknowledged=176_400))
+        self.assertIn("98", verdict)
+        self.assertIn("offered", verdict)
+
+    def test_a_rate_rounding_to_the_offer_counts_as_all_accepted(self):
+        # 99.9 of 100 with every offered call acknowledged still passes the gate.
+        passed = harness.run_gate(self.result(acknowledged=179_820))
+        self.assertIsNone(passed)
+
+    def test_missing_acceptance_figures_fail_the_run(self):
+        for missing in ({"acknowledged": None}, {"runtime": None}, {"runtime": 0}):
+            verdict = harness.run_gate(self.result(**missing))
+            self.assertIn("did not record", verdict)
+
+    def test_a_slow_batch_tail_fails_the_run(self):
+        for slowest in (harness.GATE_BATCH_SECONDS, harness.GATE_BATCH_SECONDS + 0.1):
+            verdict = harness.run_gate(self.result(batches=dict(percentile=slowest)))
+            self.assertIn("batches", verdict)
+            self.assertIn("not under", verdict)
+        self.assertIsNone(
+            harness.run_gate(self.result(batches=dict(percentile=harness.GATE_BATCH_SECONDS - 0.1)))
+        )
+
+    def test_a_slow_scorecard_or_work_tail_fails_the_run(self):
+        scorecards = harness.run_gate(
+            self.result(scorecards=dict(failures={}, percentile=harness.GATE_REQUEST_SECONDS))
+        )
+        self.assertIn("scorecards", scorecards)
+        work = harness.run_gate(
+            self.result(work=dict(failures={}, percentile=harness.GATE_REQUEST_SECONDS + 0.5))
+        )
+        self.assertIn("work", work)
+
+    def test_a_missing_latency_figure_fails_the_run(self):
+        # series_summary leaves the percentile None when too few calls succeeded to rank.
+        for field in ("batches", "scorecards", "work"):
+            summary = dict(failures={}, percentile=None)
+            verdict = harness.run_gate(self.result(**{field: summary}))
+            self.assertIn(field, verdict)
+            self.assertIn("did not record", verdict)
+
+    def test_memory_at_or_over_the_limit_fails_the_run(self):
+        for memory in (harness.MEMORY_LIMIT, harness.MEMORY_LIMIT + 1):
+            verdict = harness.run_gate(self.result(memory=memory))
+            self.assertIn("memory", verdict)
+            self.assertIn("not under", verdict)
+
+    def test_journal_at_or_over_the_limit_fails_the_run(self):
+        for wal in (harness.GATE_WAL_BYTES, harness.GATE_WAL_BYTES + 1):
+            verdict = harness.run_gate(self.result(wal=wal))
+            self.assertIn("journal", verdict)
+            self.assertIn("not under", verdict)
+
+    def test_missing_resource_figures_fail_the_run(self):
+        for missing in ({"memory": None}, {"wal": None}):
+            verdict = harness.run_gate(self.result(**missing))
+            self.assertIn("did not record", verdict)
 
 
 class SeriesExitStatus(unittest.TestCase):

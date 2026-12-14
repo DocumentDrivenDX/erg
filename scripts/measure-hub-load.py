@@ -53,6 +53,16 @@ SEED_TIME_LIMIT = 45 * 60
 PROBE_RETRIES = 3
 # ADR-004's gate needs one daily closing that deletes at least this many calls.
 GATE_MIN_DELETED = 30_000
+# ADR-004's gate offers 100 calls a second; a measured rate rounded to whole calls per
+# second counts as the offered rate, so 99.9 of 100 with every offered call answered
+# passes while any clearer shortfall fails.
+GATE_OFFERED_RATE = 100
+# The slowest 1% of batches must stay under 5 s and the slowest 5% of scorecards and of
+# work requests under 2 s; the journal (WAL) must stay under 1 GB beside the 512 MB
+# memory cap in MEMORY_LIMIT.
+GATE_BATCH_SECONDS = 5
+GATE_REQUEST_SECONDS = 2
+GATE_WAL_BYTES = 1_000_000_000
 # Seed data older than the retention window, so the gate's closing has calls to delete.
 OLD_CALLS = 40_000
 OLD_SESSIONS = 40
@@ -563,7 +573,11 @@ def run_gate(result):
 
     Totals must be exact afterwards and every scorecard answer must match the merged
     expectation, so a batch may get a 503 and be resent but every scorecard and work
-    request must be answered. These limits ride on the same exit status as ``gate_stop``.
+    request must be answered. Calls must then have been accepted at the offered rate,
+    the slowest tail of batches, scorecards and work requests must stay under their
+    limits, and program memory and the journal must stay under theirs. A figure the
+    run never recorded fails just like an exceeded limit does. These limits ride on the
+    same exit status as ``gate_stop``, and only an adr-mode run reaches them.
     """
     if not result["totals"]["exact"]:
         return "totals were not exact after the load"
@@ -573,6 +587,31 @@ def run_gate(result):
         unanswered = sum(result[kind]["failures"].values())
         if unanswered:
             return f"{unanswered:,} {kind} requests went unanswered"
+    accepted = result.get("acknowledged")
+    runtime = result.get("runtime")
+    if accepted is None or not runtime:
+        return "the run did not record its accepted calls and runtime"
+    rate = round(accepted / runtime)
+    if rate < GATE_OFFERED_RATE:
+        return f"calls were accepted at {rate} a second, fewer than the offered {GATE_OFFERED_RATE}"
+    for field, percent, limit in (
+        ("batches", 1, GATE_BATCH_SECONDS),
+        ("scorecards", 5, GATE_REQUEST_SECONDS),
+        ("work", 5, GATE_REQUEST_SECONDS),
+    ):
+        slowest = (result.get(field) or {}).get("percentile")
+        if slowest is None:
+            return f"the run did not record the slowest {percent}% of {field}"
+        if slowest >= limit:
+            return f"the slowest {percent}% of {field} took {slowest} s, not under {limit} s"
+    memory = result.get("memory")
+    wal = result.get("wal")
+    if memory is None or wal is None:
+        return "the run did not record its memory and journal peaks"
+    if memory >= MEMORY_LIMIT:
+        return f"program memory peaked at {memory:,} bytes, not under {MEMORY_LIMIT:,}"
+    if wal >= GATE_WAL_BYTES:
+        return f"the journal grew to {wal:,} bytes, not under {GATE_WAL_BYTES:,}"
     return None
 
 
@@ -1053,7 +1092,8 @@ def run(scratch, profile, template, gate):
             directory, profile, result["acknowledged"], result["work_accepted"], deleted
         )
         # Every ADR-004 release-gate check rides on this stop: the passes above and
-        # the run's own totals, scorecard answers and answered requests.
+        # the run's own totals, scorecard answers, answered requests, accepted-call
+        # rate, latency tails, memory and journal.
         if gate and result["stop"] is None:
             result["stop"] = gate_stop(result["closing"], result["backup"]) or run_gate(result)
         backup_db = directory / "backup.db"
