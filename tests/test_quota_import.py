@@ -8,7 +8,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from erg import cli, quota_import, store
+from erg import accounting, cli, quota_import, store
 
 
 class QuotaImport(unittest.TestCase):
@@ -96,6 +96,23 @@ class QuotaImport(unittest.TestCase):
                 db.execute("INSERT INTO machines(machine,last_sync) VALUES('synced',5)")
             quota_import.ingest(db, io.BytesIO(snapshot % b"synced"))
             self.assertEqual(store.last_sync(db, "synced"), 5)
+
+    def test_one_reset_grant_counts_once_across_labels(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = store.connect(str(Path(temp) / "ledger.db"))
+            self.addCleanup(db.close)
+            limits = {"codex": {"rateLimitResetCredits": {"availableCount": 1}}}
+            lines = [
+                dict(ts=1790812800, machine="one", project="fixture-a", rateLimits=limits),
+                dict(ts=1790812860, machine="two", project="fixture-b", rateLimits=limits),
+            ]
+            quota_import.ingest(db, io.BytesIO("\n".join(map(json.dumps, lines)).encode()))
+            grants = [
+                row
+                for row in accounting.rows(db, "quota_events")
+                if row["event"] == "reset_credit_granted"
+            ]
+            self.assertEqual([row["project"] for row in grants], [None])
 
     def test_invalid_line_rolls_back_earlier_rows(self):
         with tempfile.TemporaryDirectory() as temp:

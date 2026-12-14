@@ -527,6 +527,7 @@ Quota imports read one UTF-8 JSON object per line with an explicit observation
 `ts` in Unix seconds. Use the same persisted `machine` ID as session collection
 when known. Omit it for the unknown host bucket. Include `project` and `model`
 only when the snapshot explicitly applies to them.
+Reset grants are account-wide, so they take neither label.
 
 ```jsonl
 {"ts":1790812800,"machine":"fixture-host","tool":"codex","windows":[{"name":"weekly","used_percent":28,"window_minutes":10080}]}

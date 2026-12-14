@@ -53,6 +53,10 @@ def _snapshot(line):
     rows = _rows(snapshot, ts)
     occurrences: Counter = Counter()
     for row in rows:
+        # A reset grant belongs to the account. Its own uid keeps one grant
+        # from counting once per snapshot label.
+        if row["window"] == "reset_history" and row["event"] == "reset_credit_granted":
+            continue
         source_uid = row["uid"]
         row.update(
             uid=accounting.digest(source_uid, machine, project, model, occurrences[source_uid]),
