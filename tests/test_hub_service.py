@@ -127,6 +127,73 @@ class HubServiceTest(unittest.TestCase):
         )
         self.assertEqual(hub_service._backup_files(self.backup_dir), [first, second])
 
+    def test_online_copy_pins_read_snapshot_and_copies_in_one_step(self):
+        """Online copy holds a read snapshot and uses pages=-1 so writes cannot restart it."""
+        self.seed_basic()
+        observed = []
+
+        class RecordingConnection(sqlite3.Connection):
+            def backup(self, target, *, pages=-1, progress=None, name="main", sleep=0.25):
+                observed.append((self.in_transaction, pages, sleep))
+                return super().backup(
+                    target, pages=pages, progress=progress, name=name, sleep=sleep
+                )
+
+        dst = self.path.parent / "snapshot.db"
+        src = sqlite3.connect(
+            self.path.resolve().as_uri() + "?mode=ro",
+            uri=True,
+            timeout=30.0,
+            factory=RecordingConnection,
+        )
+        try:
+            src.execute("PRAGMA query_only=ON")
+            hub_service._online_copy_from_conn(src, dst)
+            self.assertEqual(observed, [(True, -1, 0.25)])
+            self.assertFalse(src.in_transaction)
+        finally:
+            src.close()
+
+    def test_backup_completes_under_continuous_concurrent_writes(self):
+        """Concurrent WAL commits during backup never restart or fail the online copy."""
+        self.seed_basic()
+        stop = threading.Event()
+        errors = []
+        committed = [1]
+
+        def writer():
+            conn = hub_store.connect(self.path)
+            try:
+                seq = 2
+                while not stop.is_set():
+                    accept(conn, batch([call(f"x:w-{seq}", out=1)], first=seq, revision=seq))
+                    committed[0] = seq
+                    seq += 1
+                    time.sleep(0.001)
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                hub_store.close(conn)
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        try:
+            # Give the writer a head start so commits overlap the entire backup.
+            time.sleep(0.02)
+            result = hub_service.backup(self.path, self.backup_dir, now=TS)
+        finally:
+            stop.set()
+            thread.join()
+
+        self.assertEqual(errors, [])
+        self.assertGreater(committed[0], 5)
+        backup_path = Path(result["path"])
+        with closing(store.open_readonly(str(backup_path))) as snap:
+            self.assertEqual(snap.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            count = snap.execute("SELECT COUNT(*) FROM calls").fetchone()[0]
+            self.assertGreaterEqual(count, 1)
+            self.assertLessEqual(count, committed[0])
+
     def test_restore_refuses_newer_data(self):
         """Restore refuses when healthy live hub.db has received batches, work, or closings since backup."""
         cases = ("batch", "job_revision", "review", "closing")

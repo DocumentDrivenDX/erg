@@ -434,6 +434,24 @@ def fixture(directory, profile):
     return settings
 
 
+def _terminate_backup(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def _backup_started(directory):
+    backup_dir = directory / "backups"
+    try:
+        return any(path.name.startswith((".hub-backup-", "hub-")) for path in backup_dir.iterdir())
+    except OSError:
+        return False
+
+
 def backup(directory, finished, stop, scratch, shared, serving=None):
     def finish(report):
         # A copy completing after serving stopped overran the load; the flag travels
@@ -443,35 +461,55 @@ def backup(directory, finished, stop, scratch, shared, serving=None):
         finished.write_text(json.dumps(report))
 
     try:
-        with closing(store.open_readonly(str(directory / "hub.db"))) as source, closing(
-            sqlite3.connect(directory / "backup.db")
-        ) as target:
-            next_check = 0
-            next_time = 0
-
-            def progress(status, remaining, total):
-                nonlocal next_check, next_time
+        if stop.is_set():
+            raise RuntimeError("backup interrupted")
+        env = os.environ.copy()
+        existing = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{existing}" if existing else str(ROOT)
+        command = [
+            sys.executable,
+            "-m",
+            "erg.cli",
+            "hub",
+            "backup",
+            "--database",
+            str(directory / "hub.db"),
+            "--backup-dir",
+            str(directory / "backups"),
+        ]
+        proc = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
+        )
+        try:
+            next_time = 0.0
+            while True:
                 if stop.is_set():
                     raise RuntimeError("backup interrupted")
                 free_space(scratch)
-                copied_pages = total - remaining
                 now = time.monotonic()
                 # A multi-second shared-tree walk sampled often starves the copy under the
                 # hub's CPU quota; the monitor walks the tree on its own cadence, so this
                 # samples rarely and only guards the disk stop with enough promptness.
-                if copied_pages >= next_check or now >= next_time or not remaining:
+                if now >= next_time:
                     try:
                         disk_sample(scratch, shared)
                     except subprocess.SubprocessError:
                         # A walk that outruns its timeout skips this sample; the free-space
                         # floor above still guards the copy and the monitor samples on its own.
                         pass
-                    next_check = copied_pages + 65_536
                     next_time = now + 15.0
-
-            source.backup(target, pages=256, progress=progress, sleep=0.01)
-            ok = target.execute("PRAGMA quick_check").fetchall() == [("ok",)]
-        finish({"ok": ok})
+                if proc.poll() is not None:
+                    break
+                stop.wait(0.1)
+        except BaseException:
+            _terminate_backup(proc)
+            raise
+        stdout, stderr = proc.communicate()
+        if proc.returncode:
+            detail = (stderr or stdout or f"erg hub backup exited with {proc.returncode}").strip()
+            raise RuntimeError(detail)
+        details = json.loads(stdout)
+        finish({"ok": True, **details})
     except DiskStop as error:
         finish({"ok": False, "error": "disk safety stop", "disk": error.used, "free": error.free})
         stop.set()
@@ -821,7 +859,7 @@ def resources(directory, pid):
         cpu_usec=int(stats["usage_usec"]),
         at=time.monotonic(),
         write_bytes=write_bytes(pid),
-        backup_started=(directory / "backup.db").exists(),
+        backup_started=_backup_started(directory),
     )
 
 
@@ -1147,7 +1185,8 @@ def run(scratch, profile, template, gate):
         # rate, latency tails, memory and journal.
         if gate and result["stop"] is None:
             result["stop"] = gate_stop(result["closing"], result["backup"]) or run_gate(result)
-        backup_db = directory / "backup.db"
+        backup_path = (result["backup"] or {}).get("path")
+        backup_db = Path(backup_path) if backup_path else directory / "backup.db"
         if backup_db.exists():
             result["backup_bytes"] = backup_db.stat().st_size
         result["hub_exit"] = process.returncode

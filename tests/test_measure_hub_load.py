@@ -204,23 +204,47 @@ class BackupFailureReporting(unittest.TestCase):
                 harness.backup(directory, finished, threading.Event(), directory, False)
                 result = json.loads(finished.read_text())
                 self.assertTrue(result["ok"])
+                self.assertTrue(Path(result["path"]).is_file())
+                self.assertEqual(Path(result["backup_dir"]), directory / "backups")
+                self.assertTrue(harness._backup_started(directory))
         finally:
             harness.free_space, harness.disk_sample = saved
 
     def test_a_failed_backup_keeps_its_message_and_traceback(self):
+        saved = harness.free_space
+        harness.free_space = lambda directory: 80_000_000_000
+        try:
+            with tempfile.TemporaryDirectory() as temp:
+                directory = Path(temp)
+                finished = directory / "backup.json"
+                captured = io.StringIO()
+                with redirect_stderr(captured):
+                    harness.backup(directory, finished, threading.Event(), directory, False)
+                result = json.loads(finished.read_text())
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"], "RuntimeError")
+                self.assertIn("hub database file does not exist", result["message"])
+                self.assertIn("Traceback (most recent call last)", result["traceback"])
+                # The same detail reaches the server log, not just the report.
+                self.assertIn("RuntimeError", captured.getvalue())
+        finally:
+            harness.free_space = saved
+
+    def test_interrupted_backup_reports_failure_and_overrun_status(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
             finished = directory / "backup.json"
-            captured = io.StringIO()
-            with redirect_stderr(captured):
-                harness.backup(directory, finished, threading.Event(), directory, False)
+            stop = threading.Event()
+            stop.set()
+            serving = threading.Event()
+            serving.set()
+            with redirect_stderr(io.StringIO()):
+                harness.backup(directory, finished, stop, directory, False, serving)
             result = json.loads(finished.read_text())
             self.assertFalse(result["ok"])
-            self.assertEqual(result["error"], "OperationalError")
-            self.assertIn("unable to open database file", result["message"])
-            self.assertIn("Traceback (most recent call last)", result["traceback"])
-            # The same detail reaches the server log, not just the report.
-            self.assertIn("OperationalError", captured.getvalue())
+            self.assertEqual(result["error"], "RuntimeError")
+            self.assertIn("interrupted", result["message"])
+            self.assertTrue(result["overrun"])
 
 
 class GracefulShutdown(unittest.TestCase):

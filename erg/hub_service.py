@@ -19,8 +19,7 @@ from . import hub_store
 
 KEEP_BACKUPS = 7
 MIN_FREE_BYTES = hub_store.MIN_FREE_BYTES
-BACKUP_PAGES = 256
-BACKUP_SLEEP = 0.01
+BACKUP_PAGES = -1
 MANIFEST_NAME = ".hub-manifest.json"
 REQUIRED_TABLES = frozenset(
     {
@@ -246,9 +245,14 @@ def _backup_data_rank(db):
 def _online_copy_from_conn(src, dst_path):
     """Copy an open SQLite database connection into a standalone 0600 file and verify it."""
     _create_private_file(dst_path)
+    started_tx = not src.in_transaction
     try:
+        if started_tx:
+            # Pin a WAL read snapshot and copy in one step so concurrent writers never restart it.
+            src.execute("BEGIN")
+            src.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
         with closing(sqlite3.connect(str(dst_path), timeout=30)) as dst:
-            src.backup(dst, pages=BACKUP_PAGES, sleep=BACKUP_SLEEP)
+            src.backup(dst, pages=BACKUP_PAGES)
             dst.execute("PRAGMA journal_mode=DELETE")
             _validate_open_hub_db(dst)
             rank = _backup_data_rank(dst)
@@ -260,6 +264,12 @@ def _online_copy_from_conn(src, dst_path):
         _unlink_quiet(Path(str(dst_path) + "-wal"))
         _unlink_quiet(Path(str(dst_path) + "-shm"))
         raise
+    finally:
+        if started_tx and src.in_transaction:
+            try:
+                src.rollback()
+            except sqlite3.Error:
+                pass
 
 
 def _online_copy(src_path, dst_path):
