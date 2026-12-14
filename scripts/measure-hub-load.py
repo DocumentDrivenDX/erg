@@ -535,8 +535,9 @@ def gate_stop(closing, backup):
     """Why the ADR-004 gate fails, or None when every check holds.
 
     The closing must run inside the measured load: an interrupted pass or one that
-    overruns the window fails the gate even when it deleted enough calls, and so does
-    a backup finishing after the load stopped.
+    overruns the window fails the gate even when it deleted enough calls. The backup
+    must exist and pass its own quick check, and neither pass may outlive the load;
+    a missing report or a failed check fails the gate just like an overrun does.
     """
     closing = closing or {}
     if closing.get("skip_reason") == "stopped":
@@ -546,8 +547,32 @@ def gate_stop(closing, backup):
     deleted = closing.get("deleted", 0)
     if deleted < GATE_MIN_DELETED:
         return f"daily closing deleted {deleted:,} calls, fewer than {GATE_MIN_DELETED:,}"
-    if (backup or {}).get("overrun"):
+    backup = backup or {}
+    if not backup:
+        return "the backup never finished; no backup report exists"
+    if not backup.get("ok"):
+        detail = backup.get("message") or backup.get("error") or "unknown error"
+        return f"backup failed its check: {detail}"
+    if backup.get("overrun"):
         return "backup finished after the load ended"
+    return None
+
+
+def run_gate(result):
+    """Why the measured run itself fails ADR-004, past the closing and backup checks.
+
+    Totals must be exact afterwards and every scorecard answer must match the merged
+    expectation, so a batch may get a 503 and be resent but every scorecard and work
+    request must be answered. These limits ride on the same exit status as ``gate_stop``.
+    """
+    if not result["totals"]["exact"]:
+        return "totals were not exact after the load"
+    if not result["exact_scorecards"]:
+        return "the scorecard answers did not match the expected totals"
+    for kind in ("scorecards", "work"):
+        unanswered = sum(result[kind]["failures"].values())
+        if unanswered:
+            return f"{unanswered:,} {kind} requests went unanswered"
     return None
 
 
@@ -1023,12 +1048,14 @@ def run(scratch, profile, template, gate):
         )
         backup_status = directory / "backup.json"
         result["backup"] = json.loads(backup_status.read_text()) if backup_status.exists() else None
-        if gate and result["stop"] is None:
-            result["stop"] = gate_stop(result["closing"], result["backup"])
         deleted = (result["closing"] or {}).get("deleted", 0)
         result["totals"] = totals(
             directory, profile, result["acknowledged"], result["work_accepted"], deleted
         )
+        # Every ADR-004 release-gate check rides on this stop: the passes above and
+        # the run's own totals, scorecard answers and answered requests.
+        if gate and result["stop"] is None:
+            result["stop"] = gate_stop(result["closing"], result["backup"]) or run_gate(result)
         backup_db = directory / "backup.db"
         if backup_db.exists():
             result["backup_bytes"] = backup_db.stat().st_size

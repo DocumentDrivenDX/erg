@@ -381,6 +381,54 @@ class GateVerdict(unittest.TestCase):
         self.assertIn("fewer than", harness.gate_stop(short, None))
         self.assertIn("fewer than", harness.gate_stop(None, {"ok": True}))
 
+    def test_a_missing_backup_report_fails_the_gate(self):
+        # A backup that never wrote its report must not pass on silence alone.
+        self.assertIn("backup", harness.gate_stop(self.held(), None))
+        self.assertIn("backup", harness.gate_stop(self.held(), {}))
+
+    def test_a_failed_backup_fails_even_when_it_finished_in_time(self):
+        failed = {
+            "ok": False,
+            "error": "sqlite3.Error",
+            "message": "disk I/O error",
+            "overrun": False,
+        }
+        verdict = harness.gate_stop(self.held(), failed)
+        self.assertIn("failed its check", verdict)
+        self.assertIn("disk I/O error", verdict)
+
+
+class RunVerdict(unittest.TestCase):
+    """The run-level ADR-004 checks: exact totals, matched scorecards, answered requests."""
+
+    def result(self, **overrides):
+        base = dict(
+            totals={"exact": True},
+            exact_scorecards=True,
+            scorecards=dict(failures={}),
+            work=dict(failures={}),
+        )
+        base.update(overrides)
+        return base
+
+    def test_a_clean_run_passes_the_gate(self):
+        self.assertIsNone(harness.run_gate(self.result()))
+
+    def test_inexact_totals_fail_the_run(self):
+        verdict = harness.run_gate(self.result(totals={"exact": False}))
+        self.assertIn("not exact", verdict)
+
+    def test_unmatched_scorecard_answers_fail_the_run(self):
+        verdict = harness.run_gate(self.result(exact_scorecards=False))
+        self.assertIn("scorecard", verdict)
+
+    def test_unanswered_scorecards_or_work_requests_fail_the_run(self):
+        scorecards = harness.run_gate(self.result(scorecards=dict(failures={"http_503": 2})))
+        self.assertIn("scorecards", scorecards)
+        self.assertIn("2", scorecards)
+        work = harness.run_gate(self.result(work=dict(failures={"ConnectionError": 1})))
+        self.assertIn("work", work)
+
 
 class SeriesExitStatus(unittest.TestCase):
     def series(self, scratch, stop):
@@ -408,6 +456,11 @@ class SeriesExitStatus(unittest.TestCase):
                 f"daily closing deleted 12,000 calls, fewer than {harness.GATE_MIN_DELETED:,}",
                 "daily closing was interrupted before the load ended",
                 "backup finished after the load ended",
+                "the backup never finished; no backup report exists",
+                "backup failed its check: disk I/O error",
+                "totals were not exact after the load",
+                "the scorecard answers did not match the expected totals",
+                "1 scorecard requests went unanswered",
                 "resource monitor failed: probe boom",
                 "hub exited",
             )
