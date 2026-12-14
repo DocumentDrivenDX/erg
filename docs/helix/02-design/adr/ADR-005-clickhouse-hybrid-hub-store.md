@@ -35,10 +35,11 @@ Accepted by the owner on 2026-12-14 (item 103), superseding ADR-004's SQLite-onl
      `ORDER BY (call_key, computer)`. Every `calls FINAL` read pins
      `do_not_merge_across_partitions_select_final=1` so same-session cross-month moves cannot let
      cross-partition `FINAL` suppress live rows or hide stale copies.
-   - **Tiny local SQLite (`meta.db`, `META_LAYOUT = 3`, <20 MB)** stores the low-volume
+   - **Tiny local SQLite (`meta.db`, `META_LAYOUT = 4`, <20 MB)** stores the low-volume
      transactional state: `computers`, `receipts`, `pending_batches` (keyed per `computer`,
      storing at most one authenticated compressed batch payload `<= MAX_BATCH + 1` = 2 MiB + 1 B,
-     compressed `undo` snapshot `<= 256 KiB + 1 B`, and `last_error`), `hub_state`, `hub_jobs`,
+     compressed `undo` snapshot `<= 256 KiB + 1 B`, persisted write `query_ids` (`<= 64`),
+     compressed `attempted` locations `<= 256 KiB + 1 B`, and `last_error`), `hub_state`, `hub_jobs`,
      `hub_reviews`, `hub_job_sessions`, `sessions`, `session_copies`, `models`, `review_prices`
      (bound to each call's `content_hash`), `review_models`, `closed_calls`, `closed_jobs`,
      `closed_ambiguous`, `late_calls`, and `hub_closing`. `access.db` stays separate and unchanged.
@@ -159,17 +160,25 @@ pairs/min, one ≥30k-call daily closing, and one online backup:
   over stdlib HTTP + `RowBinary`.
 - Cross-store writes (`calls` in ClickHouse, receipts/work/closing in `meta.db`) are not a single
   ACID commit; crash safety relies on persisting a per-computer bounded row in `pending_batches`
-  (payload `<= 2 MiB + 1 B`, pre-batch `undo` snapshot `<= 256 KiB + 1 B`, validated before insert)
-  and monotonic `ver` (`tomb_ver < live_ver`) in `meta.db` before idempotent
-  `ReplacingMergeTree(ver)` writes (with `is_deleted` tombstones and full peer `apart`
-  reconciliation). On startup (`initialize()`, non-fatal and surfaced in `health()`) and before
-  that computer's next `accept_batch()` under the `(meta.db, ClickHouse)` writer lock, transient
-  `503` failures retry cleanly while permanent errors isolate only that computer (`last_error`
-  persisted) until resolved or rolled back with `discard_pending_batch(machine)` (restoring prior
-  live rows and peer `apart` flags without clobbering newer peer commits), committing
-  `receipts`/`review_prices` and clearing `pending_batches` atomically on success, filtering
-  `is_deleted = 0` with `do_not_merge_across_partitions_select_final=1` on `calls FINAL` reads, and
-  committing `closed_calls` tombstones before ClickHouse closing deletes.
+  (payload `<= 2 MiB + 1 B`, pre-batch `undo` snapshot `<= 256 KiB + 1 B`, persisted `query_ids`
+  `<= 64`, compressed `attempted` locations `<= 256 KiB + 1 B`, validated before insert) and
+  monotonic `ver` (`tomb_ver < live_ver`) in `meta.db` before idempotent `ReplacingMergeTree(ver)`
+  writes (with explicit `query_id`, `is_deleted` tombstones, and full peer `apart`
+  reconciliation). Startup (`initialize()`, non-fatal and surfaced in `health()`) lists only
+  computer IDs via `pending_computers` (and `health()` reads `pending_summary`) before decoding each
+  computer's pending row one at a time inside `_recover_computer`'s error handler, so one corrupt
+  row (including malformed `touched_sessions`) never aborts startup, health, or other computers. On
+  startup and before that computer's next `accept_batch()` under the `(meta.db, ClickHouse)` writer
+  lock, transient `503` failures retry cleanly while permanent errors isolate only that computer
+  (`last_error` persisted) until resolved or rolled back with `discard_pending_batch(machine)`—which
+  runs `settle_queries` (`KILL QUERY ... SYNC`, `SYSTEM FLUSH ASYNC INSERT QUEUE`, and
+  `system.processes` / `system.asynchronous_inserts` verification) before reading ClickHouse, keeps
+  the pending entry with an error if ClickHouse cannot confirm queries settled, and fences every
+  attempted own location and peer copy above `max_attempted_ver` while restoring prior live rows
+  without clobbering newer peer commits—committing `receipts`/`review_prices` and clearing
+  `pending_batches` atomically on success, filtering `is_deleted = 0` with
+  `do_not_merge_across_partitions_select_final=1` on `calls FINAL` reads, and committing
+  `closed_calls` tombstones before ClickHouse closing deletes.
 - Single-box installs now require Podman or Docker (or a pre-existing local ClickHouse package)
   and 1.5 GB RAM instead of 512 MB.
 - The SQLite WAL checkpoint workaround stack from `easel/erg-hub-load-harness` (`2165651..93a2e90`)
