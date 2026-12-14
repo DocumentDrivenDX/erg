@@ -17,7 +17,7 @@ from typing import cast
 from urllib.parse import parse_qs, urlsplit
 
 from . import delivery_protocol as wire
-from . import hub_prices, hub_scorecard, hub_store, store
+from . import hub_prices, hub_store, store
 from .hub_fields import BEARER_TOKEN, HubError
 
 ROLES = {
@@ -192,10 +192,9 @@ class Handler(BaseHTTPRequestHandler):
             work = wire.decode(raw)
             if not isinstance(work, dict) or work.keys() != {"records"}:
                 raise HubError(400, "bad_request")
-            return 200, hub_store.accept_work(self.server.writer, work["records"])
+            return 200, self.server.backend.accept_work(work["records"])
         try:
-            receipt = hub_store.accept_batch(
-                self.server.writer,
+            receipt = self.server.backend.accept_batch(
                 raw,
                 digest,
                 enrollment=grant.enrollment,
@@ -209,25 +208,21 @@ class Handler(BaseHTTPRequestHandler):
         return 202, receipt
 
     def _get(self, path, query, grant):
-        with self.server.readonly() as db:
-            if path == "/v1/delivery/status":
-                row = db.execute(
-                    "SELECT delivered_through FROM computers WHERE machine=? AND generation=?",
-                    (grant.machine, grant.generation),
-                ).fetchone()
-                return 200, dict(
-                    destination_generation=str(grant.generation),
-                    delivered_through=row[0] if row else 0,
-                )
-            params = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=2)
-            if params.keys() != {"from", "to"} or any(
-                len(values) != 1 or not re.fullmatch(r"-?[0-9]{1,19}", values[0])
-                for values in params.values()
-            ):
-                raise HubError(400, "bad_request")
-            return 200, hub_scorecard.scorecard(
-                db, int(params["from"][0]), int(params["to"][0]), self.server.card
+        if path == "/v1/delivery/status":
+            delivered = self.server.backend.delivery_status(grant.machine, grant.generation)
+            return 200, dict(
+                destination_generation=str(grant.generation),
+                delivered_through=delivered,
             )
+        params = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=2)
+        if params.keys() != {"from", "to"} or any(
+            len(values) != 1 or not re.fullmatch(r"-?[0-9]{1,19}", values[0])
+            for values in params.values()
+        ):
+            raise HubError(400, "bad_request")
+        return 200, self.server.backend.scorecard(
+            int(params["from"][0]), int(params["to"][0]), self.server.card
+        )
 
     def _dispatch(self, method):
         try:
@@ -279,7 +274,7 @@ class Server(ThreadingHTTPServer):
     request_queue_size = 128  # Connections beyond our places wait here.
     close_interval = DAILY_CLOSE_INTERVAL
 
-    def __init__(self, address, database, context, grants):
+    def __init__(self, address, database, context, grants, *, backend=None):
         ip = ipaddress.ip_address(address[0])
         if not ip.is_loopback:
             raise ValueError("hub requires a numeric loopback address")
@@ -303,44 +298,25 @@ class Server(ThreadingHTTPServer):
         self._last_checkpoint_at = None
         self._last_checkpoint_attempt_at = None
         self._last_fallback_at = -CHECKPOINT_FALLBACK_INTERVAL
-        self._readers_lock = threading.Lock()
-        self._readers = []
-        self._closed = False
         self.start_wall = time.time()
         self.start_monotonic = time.monotonic()
         self.card = hub_prices.load()
-        hub_store.initialize(database, self.card)
+        if backend is None:
+            backend = hub_store.SQLiteHubStore(
+                database,
+                card=self.card,
+                read_cache_kib=READ_CACHE_KIB,
+                autocheckpoint=0,
+                open_readonly=lambda path: store.open_readonly(path, check_same_thread=False),
+            )
+        self.backend = backend
+        self.backend.initialize(self.card)
         super().__init__(address, Handler)
-        # Keep the single writer open with autocheckpoint off; a background connection runs
-        # non-blocking PASSIVE checkpoints so write commits never stall behind WAL flushes.
-        self.writer = hub_store.connect(database)
-        self.writer.execute("PRAGMA wal_autocheckpoint=0")
+        self.writer = getattr(self.backend, "writer", None)
+        self._readers = getattr(self.backend, "_readers", [])
 
-    @contextmanager
     def readonly(self):
-        with self._readers_lock:
-            db = self._readers.pop() if self._readers else None
-        if db is None:
-            db = store.open_readonly(str(self.database), check_same_thread=False)
-            db.execute(f"PRAGMA cache_size=-{READ_CACHE_KIB}")
-        broken = False
-        try:
-            yield db
-        except sqlite3.Error:
-            broken = True
-            raise
-        finally:
-            if db.in_transaction:
-                try:
-                    db.rollback()
-                except sqlite3.Error:
-                    broken = True
-            with self._readers_lock:
-                keep = not broken and not self._closed
-                if keep:
-                    self._readers.append(db)
-            if not keep:
-                db.close()
+        return self.backend.readonly()
 
     def _wal_path(self):
         return Path(os.path.realpath(self.database) + "-wal")
@@ -352,15 +328,18 @@ class Server(ThreadingHTTPServer):
             return 0
 
     def status(self):
-        with self._checkpoint_lock:
-            last_checkpoint_at = self._last_checkpoint_at
-            last_checkpoint_attempt_at = self._last_checkpoint_attempt_at
-        return {
-            "status": "ok",
-            "wal_bytes": self._wal_bytes(),
-            "last_checkpoint_at": last_checkpoint_at,
-            "last_checkpoint_attempt_at": last_checkpoint_attempt_at,
-        }
+        info = {"status": "ok", **self.backend.health()}
+        if self.writer is not None:
+            with self._checkpoint_lock:
+                last_checkpoint_at = self._last_checkpoint_at
+                last_checkpoint_attempt_at = self._last_checkpoint_attempt_at
+            return {
+                **info,
+                "wal_bytes": self._wal_bytes(),
+                "last_checkpoint_at": last_checkpoint_at,
+                "last_checkpoint_attempt_at": last_checkpoint_attempt_at,
+            }
+        return info
 
     def _record_checkpoint(self, result, *, seq=None, truncated=False):
         busy = bool(result.get("busy") or result.get("state") == "busy")
@@ -377,6 +356,8 @@ class Server(ThreadingHTTPServer):
                 self._checkpointed_seq = seq
 
     def _start_checkpoint_worker(self):
+        if self.writer is None:
+            return
         with self._checkpoint_lock:
             if self._checkpoint_stop.is_set():
                 return
@@ -388,10 +369,14 @@ class Server(ThreadingHTTPServer):
             thread.start()
 
     def note_write(self):
+        if self.writer is None:
+            return
         with self._checkpoint_lock:
             self._write_seq += 1
 
     def before_write(self):
+        if self.writer is None:
+            return
         if self._checkpoint_started and not self._checkpoint_stop.is_set():
             thread = self._checkpoint_thread
             if thread is None or not thread.is_alive():
@@ -434,14 +419,11 @@ class Server(ThreadingHTTPServer):
             pass
 
     def close_expired(self, now):
-        """Settle old groups at the price card this process loaded at start.
-
-        The group scan reads its own snapshot. This writer stays behind the write lock.
-        """
+        """Settle old groups at the price card this process loaded at start."""
         with self._closing_lock:
             self.before_write()
             try:
-                return hub_store.close_expired(self.writer, now, self.card)
+                return self.backend.close_expired(now, self.card)
             finally:
                 self.note_write()
 
@@ -452,8 +434,7 @@ class Server(ThreadingHTTPServer):
         try:
             self.before_write()
             try:
-                return hub_store.run_daily_closing(
-                    self.writer,
+                return self.backend.run_daily_closing(
                     now=time.time(),
                     monotonic=time.monotonic(),
                     start_wall=self.start_wall,
@@ -505,17 +486,10 @@ class Server(ThreadingHTTPServer):
         self._stop_background("_closing_stop", "_closing_thread")
         self._stop_background("_checkpoint_stop", "_checkpoint_thread")
         super().server_close()
-        readers_lock = getattr(self, "_readers_lock", None)
-        if readers_lock is not None:
-            with readers_lock:
-                self._closed = True
-                readers = list(self._readers)
-                self._readers.clear()
-            for db in readers:
-                db.close()
-        writer = getattr(self, "writer", None)
-        if writer is not None:
-            hub_store.close(writer)
+        backend = getattr(self, "backend", None)
+        if backend is not None:
+            backend.close()
+        self.writer = None
 
     def process_request(self, request, client_address):
         self.slots.acquire()  # Every place is freed within its request deadline.

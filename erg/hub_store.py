@@ -1194,3 +1194,138 @@ def status(db, now=None):
         return _status_snapshot(db, current)
     finally:
         db.rollback()
+
+
+def _open_readonly(path):
+    db = sqlite3.connect(
+        Path(path).resolve().as_uri() + "?mode=ro",
+        uri=True,
+        timeout=30,
+        check_same_thread=False,
+    )
+    db.execute("PRAGMA query_only=ON")
+    return db
+
+
+class SQLiteHubStore:
+    """HubStore adapter backed by the legacy single-file SQLite layout."""
+
+    def __init__(
+        self,
+        database,
+        *,
+        card=None,
+        read_cache_kib=16 * 1024,
+        autocheckpoint=None,
+        open_readonly=None,
+    ):
+        self.database = database
+        self._card = card
+        self._read_cache_kib = read_cache_kib
+        self._autocheckpoint = autocheckpoint
+        self._open_readonly = open_readonly or _open_readonly
+        self._readers_lock = threading.Lock()
+        self._readers = []
+        self._closed = False
+        self.writer = None
+
+    def initialize(self, card=None):
+        if card is not None:
+            self._card = card
+        initialize(self.database, self._card)
+        if self.writer is None:
+            self.writer = connect(self.database)
+            if self._autocheckpoint is not None:
+                self.writer.execute(f"PRAGMA wal_autocheckpoint={int(self._autocheckpoint)}")
+
+    def _require_writer(self):
+        if self.writer is None:
+            raise RuntimeError("SQLiteHubStore is not initialized")
+        return self.writer
+
+    @contextmanager
+    def readonly(self):
+        with self._readers_lock:
+            db = self._readers.pop() if self._readers else None
+        if db is None:
+            db = self._open_readonly(str(self.database))
+            db.execute(f"PRAGMA cache_size=-{self._read_cache_kib}")
+        broken = False
+        try:
+            yield db
+        except sqlite3.Error:
+            broken = True
+            raise
+        finally:
+            if db.in_transaction:
+                try:
+                    db.rollback()
+                except sqlite3.Error:
+                    broken = True
+            with self._readers_lock:
+                keep = not broken and not self._closed
+                if keep:
+                    self._readers.append(db)
+            if not keep:
+                db.close()
+
+    def accept_batch(self, raw, digest, *, enrollment, machine, generation, card=None):
+        return accept_batch(
+            self._require_writer(),
+            raw,
+            digest,
+            enrollment=enrollment,
+            machine=machine,
+            generation=generation,
+            card=card or self._card,
+        )
+
+    def accept_work(self, records):
+        return accept_work(self._require_writer(), records)
+
+    def delivery_status(self, machine, generation):
+        with self.readonly() as db:
+            row = db.execute(
+                "SELECT delivered_through FROM computers WHERE machine=? AND generation=?",
+                (machine, generation),
+            ).fetchone()
+            return row[0] if row else 0
+
+    def scorecard(self, start, end, card=None):
+        with self.readonly() as db:
+            return hub_scorecard.scorecard(db, start, end, card or self._card)
+
+    def close_expired(self, now, card=None, *, stop=None):
+        return close_expired(self._require_writer(), now, card or self._card, stop=stop)
+
+    def run_daily_closing(
+        self, *, now, monotonic, start_wall, start_monotonic, card=None, stop=None
+    ):
+        return run_daily_closing(
+            self._require_writer(),
+            now=now,
+            monotonic=monotonic,
+            start_wall=start_wall,
+            start_monotonic=start_monotonic,
+            card=card or self._card,
+            stop=stop,
+        )
+
+    def status(self, now=None):
+        with self.readonly() as db:
+            return status(db, now)
+
+    def health(self):
+        return {"status": "ok"}
+
+    def close(self):
+        with self._readers_lock:
+            self._closed = True
+            readers = list(self._readers)
+            self._readers.clear()
+        for db in readers:
+            db.close()
+        if self.writer is not None:
+            writer = self.writer
+            self.writer = None
+            close(writer)
