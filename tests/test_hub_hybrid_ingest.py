@@ -5,7 +5,9 @@ import re
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -619,10 +621,12 @@ class HybridIngestTest(unittest.TestCase):
                 )
 
         with self.store.meta.readonly() as db:
-            rows = db.execute("SELECT id,length(payload) FROM pending_batches").fetchall()
+            rows = db.execute(
+                "SELECT computer,length(payload),length(undo) FROM pending_batches"
+            ).fetchall()
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0][0], 1)
         self.assertLessEqual(rows[0][1], delivery_protocol.MAX_BATCH + 1)
+        self.assertLessEqual(rows[0][2], hub_hybrid.MAX_UNDO_BYTES + 1)
 
         # Different batch reusing seq=1 triggers recovery of Batch A first, then 409 resync_required.
         raw_b, dig_b = _make_batch(
@@ -955,4 +959,129 @@ class HybridIngestTest(unittest.TestCase):
         with self.store.meta.readonly() as db:
             saved = db.execute("SELECT low,high FROM review_prices").fetchall()
         self.assertEqual(saved, [("20", "20")])
+
+    def test_bounded_pending_decompression_rejects_oversized_stream_without_full_allocation(self):
+        bomb = b"\x01" + zlib.compress(b"\x00" * (24 * 1024 * 1024), level=9)
+        self.assertLess(len(bomb), 100 * 1024)
+        tracemalloc.start()
+        try:
+            with self.assertRaises(ValueError):
+                hub_hybrid._unpack_pending_raw(bomb)
+            _current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 8 * 1024 * 1024)
+
+    def test_failing_pending_batch_isolates_computer_and_operator_discard_restores_shared_keys(
+        self,
+    ):
+        s1 = "00000000-0000-4000-8000-000000000801"
+        s2 = "00000000-0000-4000-8000-000000000802"
+        s3 = "00000000-0000-4000-8000-000000000803"
+        k_existing_uid = "x:00000000-0000-4000-8000-000000000811"
+        k_new_uid = "x:00000000-0000-4000-8000-000000000812"
+        k_existing = hub_hybrid._call_key("codex", k_existing_uid)
+        k_new = hub_hybrid._call_key("codex", k_new_uid)
+        enroll_b, mach_b = hub_fields.new_machine_id(), hub_fields.new_machine_id()
+
+        # Initial committed state: A has k_existing in S1 (out=10); B has k_existing and k_new in S1.
+        ra1, da1 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [dict(call(k_existing_uid, out=10), session=s1)],
+            start_seq=1,
+            revisions=[1],
+        )
+        self.store.accept_batch(
+            ra1, da1, enrollment=self.enrollment, machine=self.machine, generation=1
+        )
+        rb1, db1 = _make_batch(
+            enroll_b,
+            mach_b,
+            [
+                dict(call(k_existing_uid, out=5), session=s1),
+                dict(call(k_new_uid, out=5), session=s1),
+            ],
+            start_seq=1,
+            revisions=[1, 1],
+        )
+        self.store.accept_batch(rb1, db1, enrollment=enroll_b, machine=mach_b, generation=1)
+        self.assertEqual([r.apart for r in self.ch._final_rows()], [0, 0, 0])
+
+        # A moves k_existing to S2 (out=99) and adds k_new in S2 (out=77), crashing at record_receipt.
+        ra2, da2 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [
+                dict(call(k_existing_uid, out=99), session=s2),
+                dict(call(k_new_uid, out=77), session=s2),
+            ],
+            start_seq=2,
+            revisions=[2, 2],
+        )
+        with patch.object(self.store.meta, "record_receipt", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.store.accept_batch(
+                    ra2, da2, enrollment=self.enrollment, machine=self.machine, generation=1
+                )
+
+        # Corrupt A's pending payload so recovery permanently fails on A.
+        with self.store.meta.write() as db:
+            db.execute("UPDATE pending_batches SET payload=?", (b"\x01\xff\xff",))
+
+        # Startup does not abort and reports degraded health with failed pending count.
+        restarted = hub_hybrid.HybridStore(self.root / "meta.db", self.ch)
+        restarted.initialize()
+        self.addCleanup(restarted.close)
+        health = restarted.health()
+        self.assertEqual(health["status"], "degraded")
+        self.assertEqual(health["pending_batches"], 1)
+        self.assertEqual(health["failed_pending_batches"], 1)
+
+        # Computer B is completely unblocked and updates k_existing to S3 (out=50).
+        rb2, db2 = _make_batch(
+            enroll_b,
+            mach_b,
+            [dict(call(k_existing_uid, out=50), session=s3)],
+            start_seq=3,
+            revisions=[2],
+        )
+        restarted.accept_batch(rb2, db2, enrollment=enroll_b, machine=mach_b, generation=1)
+        self.assertEqual(restarted.delivery_status(mach_b, 1), 3)
+
+        # Computer A remains blocked until operator discards its broken pending batch.
+        ra_next, da_next = _make_batch(
+            self.enrollment,
+            self.machine,
+            [dict(call("x:00000000-0000-4000-8000-000000000813", out=3), session=s1)],
+            start_seq=2,
+        )
+        with self.assertRaises(HubError) as blocked_a:
+            restarted.accept_batch(
+                ra_next, da_next, enrollment=self.enrollment, machine=self.machine, generation=1
+            )
+        self.assertEqual((blocked_a.exception.status, blocked_a.exception.code), (409, "conflict"))
+
+        # Operator discards A's pending batch: rolls back A cleanly while preserving B's S3 commit.
+        self.assertTrue(restarted.discard_pending_batch(self.machine))
+        self.assertFalse(restarted.discard_pending_batch(self.machine))
+        self.assertEqual(restarted.health()["status"], "ok")
+        self.assertEqual(restarted.health()["pending_batches"], 0)
+
+        live = self.ch._final_rows()
+        by_key = {}
+        for row in live:
+            by_key.setdefault(row.call_key, []).append(row)
+        self.assertEqual(len(by_key[k_new]), 1)
+        self.assertEqual((by_key[k_new][0].out, by_key[k_new][0].apart), (5, 0))
+        self.assertEqual(sorted((r.out, r.apart) for r in by_key[k_existing]), [(10, 1), (50, 1)])
+
+        # Computer A accepts subsequent batches normally again.
+        self.assertEqual(
+            restarted.accept_batch(
+                ra_next, da_next, enrollment=self.enrollment, machine=self.machine, generation=1
+            )["materialized_through"],
+            2,
+        )
+        self.assertEqual(restarted.delivery_status(self.machine, 1), 2)
         _ = TS

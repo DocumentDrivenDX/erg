@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import re
+import struct
+import sys
 import threading
 import time
 import uuid
@@ -19,6 +21,8 @@ _KINDS = hub_calls.KINDS
 _USAGE_KINDS = hub_calls.USAGE_KINDS
 _MAIN = hub_fields.MAIN_TOKENS
 _SUMS = hub_calls.SUMS
+MAX_UNDO_BYTES = 256 * 1024  # <= 500 32-byte keys (16 KB) + <= 500 prior CallRows (~91 KB)
+_U32 = struct.Struct("<I")
 
 
 def _call_key(tool, uid):
@@ -98,27 +102,68 @@ def _latest_row(rows):
     return max(rows, key=lambda r: (r.generation, r.revision, r.ver), default=None)
 
 
-def _pack_pending_raw(raw):
-    if len(raw) > delivery_protocol.MAX_BATCH:
+def _pack_blob(raw, max_bytes):
+    if len(raw) > max_bytes:
         raise HubError(413, "too_large")
     compressed = zlib.compress(raw, level=1)
     return b"\x01" + compressed if len(compressed) < len(raw) else b"\x00" + raw
 
 
-def _unpack_pending_raw(blob):
+def _unpack_blob(blob, max_bytes):
     if not isinstance(blob, (bytes, bytearray, memoryview)) or not blob:
         raise ValueError("corrupt pending batch payload")
     raw_bytes = bytes(blob)
     flag, body = raw_bytes[0], raw_bytes[1:]
     if flag == 0:
-        raw = body
-    elif flag == 1:
-        raw = zlib.decompress(body)
-    else:
-        raise ValueError("invalid pending batch encoding")
-    if len(raw) > delivery_protocol.MAX_BATCH:
-        raise ValueError("pending batch exceeds size bound")
-    return raw
+        if len(body) > max_bytes:
+            raise ValueError("pending batch exceeds size bound")
+        return body
+    if flag == 1:
+        dec = zlib.decompressobj()
+        raw = dec.decompress(body, max_bytes + 1)
+        if len(raw) > max_bytes or dec.unconsumed_tail:
+            raise ValueError("pending batch exceeds size bound")
+        raw += dec.flush(max_bytes + 1 - len(raw))
+        if len(raw) > max_bytes or not dec.eof:
+            raise ValueError("pending batch exceeds size bound")
+        return raw
+    raise ValueError("invalid pending batch encoding")
+
+
+def _pack_pending_raw(raw):
+    return _pack_blob(raw, delivery_protocol.MAX_BATCH)
+
+
+def _unpack_pending_raw(blob):
+    return _unpack_blob(blob, delivery_protocol.MAX_BATCH)
+
+
+def _encode_undo(keys, prior_rows):
+    parts = [_U32.pack(len(keys)), *keys, hub_clickhouse.encode_calls(prior_rows)]
+    return _pack_blob(b"".join(parts), MAX_UNDO_BYTES)
+
+
+def _decode_undo(blob):
+    raw = _unpack_blob(blob, MAX_UNDO_BYTES)
+    if len(raw) < _U32.size:
+        raise ValueError("truncated pending undo header")
+    count = _U32.unpack_from(raw, 0)[0]
+    key_end = _U32.size + count * 32
+    if key_end > len(raw):
+        raise ValueError("truncated pending undo keys")
+    keys = [raw[_U32.size + i * 32 : _U32.size + (i + 1) * 32] for i in range(count)]
+    prior_rows = hub_clickhouse.decode_calls(raw[key_end:])
+    return keys, prior_rows
+
+
+def _build_undo(live_keys, computer, ch_copies):
+    keys = list(dict.fromkeys(live_keys))
+    prior_rows = []
+    for key in keys:
+        mine = _latest_row(r for r in ch_copies.get(key, ()) if r.computer == computer)
+        if mine is not None:
+            prior_rows.append(mine)
+    return _encode_undo(keys, prior_rows)
 
 
 _PAIR_LOCKS = weakref.WeakValueDictionary()
@@ -203,7 +248,10 @@ class HybridStore:
         self.meta.initialize()
         self.ch.ensure_schema()
         with self._pair_lock.acquire():
-            self._recover_pending(self._card)
+            with self.meta.readonly() as rdb:
+                pending = self.meta.pending_batches(rdb)
+            for item in pending:
+                self._recover_computer(item["computer"], card=self._card, raise_on_error=False)
 
     def _fetch_copies(self, keys):
         by_key = {}
@@ -414,13 +462,14 @@ class HybridStore:
         stored_digest,
         sequences,
         packed_payload,
+        undo_blob,
         decoded,
         closed,
         live_keys,
         ch_copies,
         staged,
         card,
-        has_pending,
+        recovering,
         saved_touched_sids,
     ):
         with self.meta.write() as db:
@@ -443,6 +492,7 @@ class HybridStore:
                 else:
                     write_ver = self.meta.allocate_ver(db, max_ver + 1)
                     ch_rows = [row._replace(ver=write_ver) for row in ch_rows]
+                hub_clickhouse.encode_calls(ch_rows)
                 self.meta.set_pending_batch(
                     db,
                     computer,
@@ -454,8 +504,10 @@ class HybridStore:
                     sequences[-1],
                     touched_sids,
                     packed_payload,
+                    undo_blob,
+                    last_error=recovering["last_error"] if recovering is not None else None,
                 )
-            elif has_pending and touched_sids != saved_touched_sids:
+            elif recovering is not None and touched_sids != saved_touched_sids:
                 self.meta.set_pending_batch(
                     db,
                     computer,
@@ -467,6 +519,8 @@ class HybridStore:
                     sequences[-1],
                     touched_sids,
                     packed_payload,
+                    undo_blob,
+                    last_error=recovering["last_error"],
                 )
         return computer, id_to_model, ch_rows, session_updates, touched_sids, live_final
 
@@ -546,31 +600,58 @@ class HybridStore:
                         ),
                     )
 
-    def _recover_pending(self, card=None):
-        with self.meta.readonly() as rdb:
-            pending = self.meta.pending_batch(rdb)
-            if pending is None:
-                return
-            row = rdb.execute(
-                "SELECT machine FROM computers WHERE id=?", (pending["computer"],)
-            ).fetchone()
-            if row is None:
-                raise ValueError("pending batch references unknown computer")
-            machine = row[0]
-        raw = _unpack_pending_raw(pending["payload"])
-        digest_hex = hashlib.sha256(raw).hexdigest()
-        if bytes.fromhex(digest_hex) != pending["digest"]:
-            raise ValueError("pending batch digest mismatch")
-        active_card = card or self._card or hub_prices.load()
-        self._apply_batch_locked(
-            raw,
-            digest_hex,
-            enrollment=pending["enrollment"],
-            machine=machine,
-            generation=pending["generation"],
-            card=active_card,
-            recovering=pending,
+    def _record_pending_failure(self, computer, error):
+        detail = f"{type(error).__name__}: {error}"
+        print(
+            f"hub: permanent pending batch failure for computer {computer}: {detail}",
+            file=sys.stderr,
         )
+        with self.meta.write() as db:
+            self.meta.set_pending_error(db, computer, detail)
+
+    def _recover_computer(self, computer, *, card=None, raise_on_error=True):
+        with self.meta.readonly() as rdb:
+            pending = self.meta.pending_batch(rdb, computer)
+            if pending is None:
+                return True
+            row = rdb.execute("SELECT machine FROM computers WHERE id=?", (computer,)).fetchone()
+            machine = row[0] if row is not None else None
+        try:
+            if machine is None:
+                raise ValueError("pending batch references unknown computer")
+            raw = _unpack_pending_raw(pending["payload"])
+            digest_hex = hashlib.sha256(raw).hexdigest()
+            if bytes.fromhex(digest_hex) != pending["digest"]:
+                raise ValueError("pending batch digest mismatch")
+            active_card = card or self._card or hub_prices.load()
+            self._apply_batch_locked(
+                raw,
+                digest_hex,
+                enrollment=pending["enrollment"],
+                machine=machine,
+                generation=pending["generation"],
+                card=active_card,
+                recovering=pending,
+            )
+            return True
+        except HubError as error:
+            if error.status == 503:
+                print(
+                    f"hub: pending batch recovery deferred for computer {computer}: {error}",
+                    file=sys.stderr,
+                )
+                if raise_on_error:
+                    raise
+                return False
+            self._record_pending_failure(computer, error)
+            if raise_on_error:
+                raise HubError(409, "conflict") from None
+            return False
+        except Exception as error:
+            self._record_pending_failure(computer, error)
+            if raise_on_error:
+                raise HubError(409, "conflict") from None
+            return False
 
     def _apply_batch_locked(
         self,
@@ -626,7 +707,7 @@ class HybridStore:
                         recovering["last"],
                     ):
                         raise ValueError("pending batch metadata mismatch")
-                    saved_touched_sids = recovering["touched_sessions"]
+                    saved_touched_sids = set(recovering["touched_sessions"])
                 else:
                     if sequences != list(range(through + 1, through + 1 + len(items))):
                         raise HubError(409, "resync_required")
@@ -643,11 +724,16 @@ class HybridStore:
         if already_committed:
             if recovering is not None:
                 with self.meta.write() as db:
-                    self.meta.clear_pending_batch(db)
+                    self.meta.clear_pending_batch(db, computer)
             return receipt
         if recovering is None:
             self.meta.check_disk()
         packed = _pack_pending_raw(raw)
+        undo_blob = (
+            recovering["undo"]
+            if recovering is not None
+            else _build_undo(live_keys, computer, ch_copies)
+        )
         computer, id_to_model, ch_rows, session_updates, touched_sids, live_final = (
             self._prepare_batch(
                 machine,
@@ -658,13 +744,14 @@ class HybridStore:
                 stored_digest,
                 sequences,
                 packed,
+                undo_blob,
                 decoded,
                 closed,
                 live_keys,
                 ch_copies,
                 staged,
                 card,
-                recovering is not None,
+                recovering,
                 saved_touched_sids,
             )
         )
@@ -682,16 +769,20 @@ class HybridStore:
             self.meta.record_receipt(
                 db, computer, generation, identity, stored_digest, sequences[0], sequences[-1]
             )
-            self.meta.clear_pending_batch(db)
+            self.meta.clear_pending_batch(db, computer)
         return receipt
 
     def accept_batch(self, raw, digest, *, enrollment, machine, generation, card=None):
-        """Validate, recover any pending batch, insert to ClickHouse, and commit receipts/meta."""
+        """Validate, recover any pending batch for this computer, insert, and commit receipts."""
         value = _decode_batch(raw, digest, enrollment, machine, generation)
         decoded = self._decode_items(value["items"], machine)
         active_card = card or self._card or hub_prices.load()
         with self._pair_lock.acquire():
-            self._recover_pending(active_card)
+            with self.meta.readonly() as rdb:
+                row = rdb.execute("SELECT id FROM computers WHERE machine=?", (machine,)).fetchone()
+                computer = row[0] if row is not None else None
+            if computer is not None:
+                self._recover_computer(computer, card=active_card, raise_on_error=True)
             return self._apply_batch_locked(
                 raw,
                 digest,
@@ -702,6 +793,92 @@ class HybridStore:
                 value=value,
                 decoded=decoded,
             )
+
+    def discard_pending_batch(self, machine):
+        """Discard a stuck pending batch for one computer and restore its prior ClickHouse state."""
+        with self._pair_lock.acquire():
+            with self.meta.readonly() as rdb:
+                row = rdb.execute("SELECT id FROM computers WHERE machine=?", (machine,)).fetchone()
+                if row is None:
+                    return False
+                computer = row[0]
+                pending = self.meta.pending_batch(rdb, computer)
+                if pending is None:
+                    return False
+                undo_keys, prior_rows = _decode_undo(pending["undo"])
+                closed = self.meta.closed_keys(rdb, undo_keys)
+                id_to_model = dict(rdb.execute("SELECT id,name FROM models"))
+            prior_by_key = {r.call_key: r for r in prior_rows}
+            ch_copies = self._fetch_copies(undo_keys) if undo_keys else {}
+            ch_rows = []
+            max_ver = 0
+            for key in dict.fromkeys(undo_keys):
+                existing = list(ch_copies.get(key, ()))
+                for existing_row in existing:
+                    if existing_row.ver > max_ver:
+                        max_ver = existing_row.ver
+                mine_rows = [r for r in existing if r.computer == computer]
+                peers_by_comp = {}
+                for existing_row in existing:
+                    if existing_row.computer != computer:
+                        prev = peers_by_comp.get(existing_row.computer)
+                        if prev is None or (
+                            existing_row.generation,
+                            existing_row.revision,
+                            existing_row.ver,
+                        ) > (prev.generation, prev.revision, prev.ver):
+                            peers_by_comp[existing_row.computer] = existing_row
+                peer_rows = list(peers_by_comp.values())
+                prior = None if key in closed else prior_by_key.get(key)
+                emit_tombstone = False
+                if prior is None:
+                    for old_row in mine_rows:
+                        ch_rows.append(old_row._replace(is_deleted=1))
+                        emit_tombstone = True
+                    all_live = peer_rows
+                    expected_apart = _compute_apart(
+                        [_row_to_copy(r) for r in all_live], id_to_model
+                    )
+                else:
+                    target_pk = (prior.session, hub_clickhouse.partition_key(prior.ts))
+                    for old_row in mine_rows:
+                        old_pk = (old_row.session, hub_clickhouse.partition_key(old_row.ts))
+                        if old_pk != target_pk:
+                            ch_rows.append(old_row._replace(is_deleted=1))
+                            emit_tombstone = True
+                    all_live = [*peer_rows, prior]
+                    expected_apart = _compute_apart(
+                        [_row_to_copy(r) for r in all_live], id_to_model
+                    )
+                    matches_prior = (
+                        not emit_tombstone
+                        and len(mine_rows) == 1
+                        and mine_rows[0]._replace(ver=prior.ver, apart=expected_apart, is_deleted=0)
+                        == prior._replace(apart=expected_apart, is_deleted=0)
+                        and mine_rows[0].apart == expected_apart
+                    )
+                    if not matches_prior:
+                        ch_rows.append(prior._replace(apart=expected_apart, is_deleted=0))
+                for peer in peer_rows:
+                    if peer.apart != expected_apart:
+                        ch_rows.append(peer._replace(apart=expected_apart, is_deleted=0))
+            if ch_rows:
+                with self.meta.write() as db:
+                    has_tombstone = any(r.is_deleted == 1 for r in ch_rows)
+                    if has_tombstone:
+                        tomb_ver = self.meta.allocate_ver(db, max_ver + 1, count=2)
+                        live_ver = tomb_ver + 1
+                        ch_rows = [
+                            r._replace(ver=tomb_ver if r.is_deleted == 1 else live_ver)
+                            for r in ch_rows
+                        ]
+                    else:
+                        write_ver = self.meta.allocate_ver(db, max_ver + 1)
+                        ch_rows = [r._replace(ver=write_ver) for r in ch_rows]
+                self.ch.insert_calls(ch_rows, async_insert=True)
+            with self.meta.write() as db:
+                self.meta.clear_pending_batch(db, computer)
+            return True
 
     def accept_work(self, records):
         return self.meta.accept_work(records)
@@ -727,10 +904,14 @@ class HybridStore:
         ch_ok = self.ch.ping()
         with self.meta.readonly() as db:
             db.execute("SELECT 1").fetchone()
+            pending = self.meta.pending_batches(db)
+        failed = sum(1 for item in pending if item["last_error"] is not None)
         return {
-            "status": "ok" if ch_ok else "degraded",
+            "status": "ok" if (ch_ok and not pending) else "degraded",
             "backend": "clickhouse-hybrid",
             "clickhouse": ch_ok,
+            "pending_batches": len(pending),
+            "failed_pending_batches": failed,
         }
 
     def close(self):

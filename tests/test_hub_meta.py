@@ -54,16 +54,17 @@ class MetaStoreTest(unittest.TestCase):
         )
         self.assertEqual(self.meta.db.execute("PRAGMA cache_size").fetchone()[0], -8192)
         self.assertEqual(self.meta.db.execute("PRAGMA wal_autocheckpoint").fetchone()[0], 1000)
-        self.assertEqual(self.meta.db.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(self.meta.db.execute("PRAGMA user_version").fetchone()[0], 3)
 
-        other = Path(self.path).with_name("wrong.db")
-        with sqlite3.connect(other) as raw:
-            raw.execute("CREATE TABLE legacy(id INTEGER)")
-            raw.execute("PRAGMA user_version=1")
-        bad = hub_meta.MetaStore(other)
-        self.addCleanup(bad.close)
-        with self.assertRaises(ValueError):
-            bad.initialize()
+        for legacy_version in (1, 2):
+            other = Path(self.path).with_name(f"wrong-{legacy_version}.db")
+            with sqlite3.connect(other) as raw:
+                raw.execute("CREATE TABLE legacy(id INTEGER)")
+                raw.execute(f"PRAGMA user_version={legacy_version}")
+            bad = hub_meta.MetaStore(other)
+            self.addCleanup(bad.close)
+            with self.assertRaises(ValueError):
+                bad.initialize()
 
     def test_work_revisions_immutability_and_settled_job_conflict(self):
         rec = job()
@@ -159,13 +160,35 @@ class MetaStoreTest(unittest.TestCase):
             self.assertEqual(self.meta.allocate_ver(db, count=2), 2)
             self.assertEqual(self.meta.allocate_ver(db, min_ver=10), 10)
             self.assertEqual(self.meta.allocate_ver(db), 11)
-            self.assertIsNone(self.meta.pending_batch(db))
-            self.meta.set_pending_batch(db, cid, enroll, 1, batch_id, digest, 1, 3, {9, 4}, b"raw1")
-            self.meta.set_pending_batch(db, cid2, enroll, 2, batch_id, digest, 1, 1, {7}, b"raw2")
-            self.assertEqual(db.execute("SELECT count(*) FROM pending_batches").fetchone()[0], 1)
-            pending = self.meta.pending_batch(db)
+            self.assertIsNone(self.meta.pending_batch(db, None))
+            self.assertIsNone(self.meta.pending_batch(db, cid))
+            self.meta.set_pending_batch(
+                db, cid, enroll, 1, batch_id, digest, 1, 3, {9, 4}, b"raw1", b"undo1"
+            )
+            self.meta.set_pending_batch(
+                db, cid2, enroll, 2, batch_id, digest, 1, 1, {7}, b"raw2", b"undo2"
+            )
+            self.meta.set_pending_error(db, cid, "ValueError: bad")
+            all_pending = self.meta.pending_batches(db)
+            self.assertEqual(len(all_pending), 2)
             self.assertEqual(
-                pending,
+                self.meta.pending_batch(db, cid),
+                dict(
+                    computer=cid,
+                    enrollment=enroll,
+                    generation=1,
+                    batch_id=batch_id,
+                    digest=digest,
+                    first=1,
+                    last=3,
+                    touched_sessions={4, 9},
+                    payload=b"raw1",
+                    undo=b"undo1",
+                    last_error="ValueError: bad",
+                ),
+            )
+            self.assertEqual(
+                self.meta.pending_batch(db, cid2),
                 dict(
                     computer=cid2,
                     enrollment=enroll,
@@ -176,7 +199,10 @@ class MetaStoreTest(unittest.TestCase):
                     last=1,
                     touched_sessions={7},
                     payload=b"raw2",
+                    undo=b"undo2",
+                    last_error=None,
                 ),
             )
-            self.meta.clear_pending_batch(db)
-            self.assertIsNone(self.meta.pending_batch(db))
+            self.meta.clear_pending_batch(db, cid)
+            self.assertIsNone(self.meta.pending_batch(db, cid))
+            self.assertEqual([p["computer"] for p in self.meta.pending_batches(db)], [cid2])

@@ -11,7 +11,7 @@ from pathlib import Path
 from . import hub_fields, hub_prices
 from .hub_fields import HubError
 
-META_LAYOUT = 2
+META_LAYOUT = 3
 CACHE_KIB = 8 * 1024
 AUTOCHECKPOINT = 1000
 MIN_FREE_BYTES = 5_000_000_000
@@ -47,10 +47,11 @@ CREATE TABLE IF NOT EXISTS hub_state(
  id INTEGER PRIMARY KEY CHECK (id=1), next_ver INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS pending_batches(
- id INTEGER PRIMARY KEY CHECK (id=1),
- computer INTEGER NOT NULL, enrollment TEXT NOT NULL, generation INTEGER NOT NULL,
+ computer INTEGER PRIMARY KEY,
+ enrollment TEXT NOT NULL, generation INTEGER NOT NULL,
  batch_id BLOB NOT NULL, digest BLOB NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL,
- touched_sessions TEXT NOT NULL DEFAULT '[]', payload BLOB NOT NULL
+ touched_sessions TEXT NOT NULL DEFAULT '[]', payload BLOB NOT NULL,
+ undo BLOB NOT NULL, last_error TEXT
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS closed_calls(key BLOB PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS closed_jobs(
@@ -178,10 +179,10 @@ class MetaStore:
             if self.db is None:
                 self.db = connect(self.path)
             layout = self.db.execute("PRAGMA user_version").fetchone()[0]
-            if (
-                layout != META_LAYOUT
-                and self.db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-            ):
+            has_tables = (
+                self.db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is not None
+            )
+            if layout != META_LAYOUT and (layout != 0 or has_tables):
                 raise ValueError("this file does not hold a hub meta store of this version")
             self.db.executescript(SCHEMA)
             self.db.execute(f"PRAGMA user_version={META_LAYOUT}")
@@ -339,13 +340,7 @@ class MetaStore:
             (computer, generation, batch_id_bytes, digest_bytes, first, last),
         )
 
-    def pending_batch(self, db):
-        row = db.execute(
-            "SELECT computer,enrollment,generation,batch_id,digest,first,last,"
-            "touched_sessions,payload FROM pending_batches WHERE id=1"
-        ).fetchone()
-        if row is None:
-            return None
+    def _pending_row_to_dict(self, row):
         return dict(
             computer=row[0],
             enrollment=row[1],
@@ -356,7 +351,26 @@ class MetaStore:
             last=row[6],
             touched_sessions=set(json.loads(row[7])),
             payload=row[8],
+            undo=row[9],
+            last_error=row[10],
         )
+
+    def pending_batch(self, db, computer):
+        if computer is None:
+            return None
+        row = db.execute(
+            "SELECT computer,enrollment,generation,batch_id,digest,first,last,"
+            "touched_sessions,payload,undo,last_error FROM pending_batches WHERE computer=?",
+            (computer,),
+        ).fetchone()
+        return None if row is None else self._pending_row_to_dict(row)
+
+    def pending_batches(self, db):
+        rows = db.execute(
+            "SELECT computer,enrollment,generation,batch_id,digest,first,last,"
+            "touched_sessions,payload,undo,last_error FROM pending_batches ORDER BY computer"
+        ).fetchall()
+        return [self._pending_row_to_dict(row) for row in rows]
 
     def set_pending_batch(
         self,
@@ -370,10 +384,12 @@ class MetaStore:
         last,
         touched_sessions,
         payload,
+        undo,
+        last_error=None,
     ):
         encoded = json.dumps(sorted(touched_sessions))
         db.execute(
-            "INSERT OR REPLACE INTO pending_batches VALUES(1,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO pending_batches VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (
                 computer,
                 enrollment,
@@ -384,11 +400,19 @@ class MetaStore:
                 last,
                 encoded,
                 payload,
+                undo,
+                last_error,
             ),
         )
 
-    def clear_pending_batch(self, db):
-        db.execute("DELETE FROM pending_batches WHERE id=1")
+    def set_pending_error(self, db, computer, error_text):
+        db.execute(
+            "UPDATE pending_batches SET last_error=? WHERE computer=?",
+            (error_text, computer),
+        )
+
+    def clear_pending_batch(self, db, computer):
+        db.execute("DELETE FROM pending_batches WHERE computer=?", (computer,))
 
     def allocate_ver(self, db, min_ver=1, count=1):
         if count < 1:
