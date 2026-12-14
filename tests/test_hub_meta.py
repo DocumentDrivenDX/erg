@@ -36,8 +36,21 @@ class MetaStoreTest(unittest.TestCase):
         self.assertNotIn("calls", tables)
         self.assertNotIn("session_totals", tables)
         self.assertTrue(
-            {"computers", "receipts", "hub_jobs", "hub_reviews", "closed_calls", "hub_closing"}
+            {
+                "computers",
+                "receipts",
+                "hub_jobs",
+                "hub_reviews",
+                "closed_calls",
+                "hub_closing",
+                "hub_state",
+                "pending_batches",
+            }
             <= tables
+        )
+        review_cols = [row[1] for row in self.meta.db.execute("PRAGMA table_info(review_prices)")]
+        self.assertEqual(
+            review_cols, ["call_key", "computer", "content_hash", "low", "high", "models"]
         )
         self.assertEqual(self.meta.db.execute("PRAGMA cache_size").fetchone()[0], -8192)
         self.assertEqual(self.meta.db.execute("PRAGMA wal_autocheckpoint").fetchone()[0], 1000)
@@ -134,3 +147,30 @@ class MetaStoreTest(unittest.TestCase):
         with self.meta.readonly() as db:
             self.assertFalse(self.meta.closing_state(db)["enabled"])
             self.assertEqual(db.execute("SELECT calls FROM late_calls WHERE id=1").fetchone()[0], 2)
+
+    def test_allocate_ver_and_pending_batch_persistence(self):
+        batch_id = uuid.uuid4().bytes
+        digest = hashlib.sha256(b"pending-1").digest()
+        with self.meta.write() as db:
+            cid = self.meta.ensure_computer(db, hub_fields.new_machine_id(), 0, 0)
+            self.assertEqual(self.meta.allocate_ver(db), 1)
+            self.assertEqual(self.meta.allocate_ver(db), 2)
+            self.assertEqual(self.meta.allocate_ver(db, min_ver=10), 10)
+            self.assertEqual(self.meta.allocate_ver(db), 11)
+            self.assertIsNone(self.meta.pending_batch(db, None))
+            self.assertIsNone(self.meta.pending_batch(db, cid))
+            self.meta.set_pending_batch(db, cid, 1, batch_id, digest, 1, 3, {9, 4})
+            pending = self.meta.pending_batch(db, cid)
+            self.assertEqual(
+                pending,
+                dict(
+                    generation=1,
+                    batch_id=batch_id,
+                    digest=digest,
+                    first=1,
+                    last=3,
+                    touched_sessions={4, 9},
+                ),
+            )
+            self.meta.clear_pending_batch(db, cid)
+            self.assertIsNone(self.meta.pending_batch(db, cid))

@@ -22,14 +22,24 @@ Accepted by the owner on 2026-12-14 (item 103), superseding ADR-004's SQLite-onl
 
 1. **Use a ClickHouse hybrid store** behind a small storage interface:
    - **ClickHouse (`ReplacingMergeTree(ver)`)** stores the high-volume `calls` table, partitioned
-     by month (`PARTITION BY toYYYYMM(toDateTime(ts))`), ordered by `(session, call_key, computer)`,
-     and written with batched HTTP async inserts (`async_insert=1`, `wait_for_async_insert=1`).
+     by UTC month (`PARTITION BY toYYYYMM(toDateTime(if(ts < 4294967295, ts, 4294967295), 'UTC'))`),
+     ordered by `(session, call_key, computer)`, with an `is_deleted UInt8` tombstone column
+     and a strictly monotonic `ver UInt64` write sequence allocated by `meta.db`
+     (`hub_state.next_ver`, keeping the full SQLite `[1, 2^63 - 1]` range for `generation` and
+     `revision` and allowing peer `apart` updates without mutating versions). Moving a call across
+     sessions or UTC months writes a retry-safe `is_deleted = 1` tombstone at the old
+     `(session, month)` alongside the live `is_deleted = 0` row in the same `RowBinary`
+     `async_insert` batch (`async_insert=1`, `wait_for_async_insert=1`), avoiding `DELETE`
+     mutations and preserving `ORDER BY (session, call_key, computer)` so 5,000-job scorecards
+     prune via the primary index instead of scanning all 9M calls under `ORDER BY (call_key, computer)`.
    - **Tiny local SQLite (`meta.db`, <20 MB)** stores the low-volume transactional state:
-     `computers`, `receipts`, `hub_jobs`, `hub_reviews`, `hub_job_sessions`, `sessions`,
-     `session_copies`, `models`, `review_prices`, `review_models`, `closed_calls`, `closed_jobs`,
-     `closed_ambiguous`, `late_calls`, and `hub_closing`. `access.db` stays separate and unchanged.
+     `computers`, `receipts`, `pending_batches`, `hub_state`, `hub_jobs`, `hub_reviews`,
+     `hub_job_sessions`, `sessions`, `session_copies`, `models`, `review_prices` (bound to each
+     call's `content_hash`), `review_models`, `closed_calls`, `closed_jobs`, `closed_ambiguous`,
+     `late_calls`, and `hub_closing`. `access.db` stays separate and unchanged.
    - **Drop `session_totals`.** Scorecards aggregate linked sessions directly from `calls FINAL`
-     in ClickHouse, eliminating transactional rollup churn and price-tier regrouping.
+     (`WHERE ... AND is_deleted = 0`) in ClickHouse, eliminating transactional rollup churn and
+     price-tier regrouping.
 2. **Store binary 32-byte hashes (`FixedString(32)`)** for `call_key` and `content_hash` and
    stream inserts in ClickHouse `RowBinary` over stdlib `http.client`. This preserves
    [ADR-003](ADR-003-local-quality-contract.md)'s zero third-party Python runtime dependencies
@@ -143,9 +153,12 @@ pairs/min, one ≥30k-call daily closing, and one online backup:
 - `erg` retains zero third-party Python runtime dependencies (ADR-003) by talking to ClickHouse
   over stdlib HTTP + `RowBinary`.
 - Cross-store writes (`calls` in ClickHouse, receipts/work/closing in `meta.db`) are not a single
-  ACID commit; crash safety relies on idempotent `ReplacingMergeTree(ver)` writes before `meta.db`
-  receipt commits, `closed_calls` tombstones committed before ClickHouse closing deletes, and
-  sender/closer retry.
+  ACID commit; crash safety relies on persisting `pending_batches` (and monotonic `ver`) in
+  `meta.db` before idempotent `ReplacingMergeTree(ver)` writes (with `is_deleted` tombstones and
+  full peer `apart` reconciliation), committing `receipts`/`review_prices` and clearing
+  `pending_batches` atomically after insert, filtering `is_deleted = 0` on `calls FINAL` reads,
+  committing `closed_calls` tombstones before ClickHouse closing deletes, and sender/closer retry
+  under one writer lock per `(meta.db, ClickHouse)` backend pair.
 - Single-box installs now require Podman or Docker (or a pre-existing local ClickHouse package)
   and 1.5 GB RAM instead of 512 MB.
 - The SQLite WAL checkpoint workaround stack from `easel/erg-hub-load-harness` (`2165651..93a2e90`)
