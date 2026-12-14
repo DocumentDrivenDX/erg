@@ -50,6 +50,7 @@ ASYNC_INSERT_PARAMS = {
     "async_insert_busy_timeout_ms": "200",
     "async_insert_max_data_size": "10485760",
 }
+FINAL_READ_PARAMS = {"do_not_merge_across_partitions_select_final": "1"}
 
 
 class CallRow(NamedTuple):
@@ -329,16 +330,19 @@ class ClickHouseClient:
         self.request(sql, body=encode_calls(rows), params=params)
         return len(rows)
 
-    def query_tsv(self, sql: str) -> List[List[str]]:
+    def query_tsv(self, sql: str, *, params: Optional[Mapping[str, str]] = None) -> List[List[str]]:
+        merged = dict(params or {})
+        if re.search(r"\bFINAL\b", sql, re.IGNORECASE):
+            merged.update(FINAL_READ_PARAMS)
         body = (sql.rstrip() + " FORMAT TabSeparated").encode("utf-8")
-        raw = self.request(body=body).decode("utf-8")
+        raw = self.request(body=body, params=merged or None).decode("utf-8")
         return [line.split("\t") for line in raw.splitlines() if line]
 
     def query_calls(self, where_sql: str, *, include_deleted: bool = False) -> List[CallRow]:
         cols = ",".join(CALLS_COLUMNS)
         predicate = where_sql if include_deleted else f"({where_sql}) AND is_deleted = 0"
         sql = f"SELECT {cols} FROM {self.database}.{self.table} FINAL WHERE {predicate} FORMAT RowBinary"
-        return decode_calls(self.request(body=sql.encode("utf-8")))
+        return decode_calls(self.request(body=sql.encode("utf-8"), params=FINAL_READ_PARAMS))
 
     def close(self) -> None:
         with self._lock:

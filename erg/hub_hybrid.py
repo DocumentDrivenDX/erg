@@ -356,6 +356,7 @@ class HybridStore:
                 my_final = latest_mine
                 emit_mine = False
 
+            emit_tombstone = False
             if my_final is not None:
                 live_final[key] = (my_final.content_hash, id_to_model[my_final.model])
                 target_pk = (my_final.session, hub_clickhouse.partition_key(my_final.ts))
@@ -363,10 +364,13 @@ class HybridStore:
                     old_pk = (old_row.session, hub_clickhouse.partition_key(old_row.ts))
                     if old_pk != target_pk:
                         ch_rows.append(old_row._replace(is_deleted=1))
+                        emit_tombstone = True
 
             all_live = [*peer_rows, *([my_final] if my_final is not None else [])]
             expected_apart = _compute_apart([_row_to_copy(r) for r in all_live], id_to_model)
-            if my_final is not None and (emit_mine or my_final.apart != expected_apart):
+            if my_final is not None and (
+                emit_mine or emit_tombstone or my_final.apart != expected_apart
+            ):
                 ch_rows.append(my_final._replace(apart=expected_apart, is_deleted=0))
             for peer in peer_rows:
                 if peer.apart != expected_apart:
@@ -400,8 +404,17 @@ class HybridStore:
             )
             touched_sids |= saved_touched_sids
             if ch_rows:
-                write_ver = self.meta.allocate_ver(db, max_ver + 1)
-                ch_rows = [row._replace(ver=write_ver) for row in ch_rows]
+                has_tombstone = any(row.is_deleted == 1 for row in ch_rows)
+                if has_tombstone:
+                    tomb_ver = self.meta.allocate_ver(db, max_ver + 1, count=2)
+                    live_ver = tomb_ver + 1
+                    ch_rows = [
+                        row._replace(ver=tomb_ver if row.is_deleted == 1 else live_ver)
+                        for row in ch_rows
+                    ]
+                else:
+                    write_ver = self.meta.allocate_ver(db, max_ver + 1)
+                    ch_rows = [row._replace(ver=write_ver) for row in ch_rows]
                 self.meta.set_pending_batch(
                     db,
                     computer,
@@ -466,7 +479,8 @@ class HybridStore:
                 for cols in self.ch.query_tsv(
                     f"SELECT DISTINCT model FROM {self.ch.database}.{self.ch.table} FINAL "
                     f"WHERE session = {int(parent_row[0])} AND computer = {int(computer)} "
-                    f"AND model != {int(reviewer)} AND is_deleted = 0"
+                    f"AND model != {int(reviewer)} AND is_deleted = 0",
+                    params=hub_clickhouse.FINAL_READ_PARAMS,
                 )
             ]
             db.executemany(

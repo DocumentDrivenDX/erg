@@ -31,6 +31,7 @@ class FakeClickHouse:
 
     def __init__(self):
         self.rows = []  # All inserted CallRows (preserving history before FINAL).
+        self.tsv_params = []
         self.fail_insert = False
         self.closed = False
 
@@ -46,14 +47,18 @@ class FakeClickHouse:
         self.rows.extend(rows)
         return len(rows)
 
-    def _final_rows(self, *, include_deleted=False):
+    def _final_rows(self, *, include_deleted=False, per_partition=True):
         latest = {}
         for row in self.rows:
             pk = (
-                hub_clickhouse.partition_key(row.ts),
-                row.session,
-                row.call_key,
-                row.computer,
+                (
+                    hub_clickhouse.partition_key(row.ts),
+                    row.session,
+                    row.call_key,
+                    row.computer,
+                )
+                if per_partition
+                else (row.session, row.call_key, row.computer)
             )
             prev = latest.get(pk)
             if prev is None or row.ver >= prev.ver:
@@ -64,7 +69,13 @@ class FakeClickHouse:
         return rows
 
     def query_calls(self, where_sql, *, include_deleted=False):
-        final = self._final_rows(include_deleted=include_deleted)
+        per_partition = (
+            getattr(hub_clickhouse, "FINAL_READ_PARAMS", {}).get(
+                "do_not_merge_across_partitions_select_final"
+            )
+            == "1"
+        )
+        final = self._final_rows(include_deleted=include_deleted, per_partition=per_partition)
         hexes = re.findall(r"unhex\('([0-9a-f]{64})'\)", where_sql)
         if hexes:
             wanted = {bytes.fromhex(h) for h in hexes}
@@ -75,16 +86,20 @@ class FakeClickHouse:
             return [r for r in final if (r.session, r.computer, r.model) == (s, c, mod)]
         return final
 
-    def query_tsv(self, sql):
+    def query_tsv(self, sql, *, params=None):
+        self.tsv_params.append(dict(params or {}))
         m = re.search(r"session = (\d+) AND computer = (\d+) AND model != (\d+)", sql)
         if not m:
             return []
         s, c, mod = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
         include_deleted = "is_deleted = 0" not in sql
+        per_partition = (params or {}).get("do_not_merge_across_partitions_select_final") == "1"
         models = sorted(
             {
                 r.model
-                for r in self._final_rows(include_deleted=include_deleted)
+                for r in self._final_rows(
+                    include_deleted=include_deleted, per_partition=per_partition
+                )
                 if r.session == s and r.computer == c and r.model != mod
             }
         )
@@ -348,6 +363,130 @@ class HybridIngestTest(unittest.TestCase):
         live = self.ch._final_rows()
         self.assertEqual(len(live), 1)
         self.assertEqual((live[0].out, live[0].ts), (7, jan_ts))
+
+    def test_same_session_month_move_and_tombstone_only_crash_and_final_setting(self):
+        s1 = "00000000-0000-4000-8000-000000000111"
+        child = "00000000-0000-4000-8000-000000000112"
+        jan_ts = 1769903900  # 2026-01-31 UTC
+        feb_ts = 1769904100  # 2026-02-01 UTC
+        uid = "x:00000000-0000-4000-8000-000000000110"
+        uid_key = hub_hybrid._call_key("codex", uid)
+        rev_uid = "x:00000000-0000-4000-8000-000000000113"
+        card = _review_card()
+
+        def live_for_uid(*, per_partition=True):
+            return [
+                r for r in self.ch._final_rows(per_partition=per_partition) if r.call_key == uid_key
+            ]
+
+        r1, d1 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [
+                _session_event("codex", child, parent_session=s1),
+                dict(call(uid, out=5), session=s1, ts=jan_ts, model="gpt-5.5"),
+                dict(call(rev_uid, out=10), session=child, model="codex-auto-review", fresh_in=0),
+            ],
+            start_seq=1,
+            revisions=[1, 1, 1],
+        )
+        self.store.accept_batch(
+            r1, d1, enrollment=self.enrollment, machine=self.machine, generation=1, card=card
+        )
+        self.assertEqual(
+            self.ch.tsv_params[-1].get("do_not_merge_across_partitions_select_final"), "1"
+        )
+        with self.store.meta.readonly() as db:
+            self.assertEqual(
+                db.execute("SELECT low,high FROM review_prices").fetchall(), [("20", "20")]
+            )
+
+        # Same-session cross-month move: tombstone and live row have distinct ver (live > tomb).
+        r2, d2 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [dict(call(uid, out=6), session=s1, ts=feb_ts, model="gpt-5.5")],
+            start_seq=4,
+            revisions=[2],
+        )
+        self.store.accept_batch(
+            r2, d2, enrollment=self.enrollment, machine=self.machine, generation=1, card=card
+        )
+        self.assertEqual(len(live_for_uid(per_partition=True)), 1)
+        self.assertEqual(len(live_for_uid(per_partition=False)), 1)
+        live = live_for_uid(per_partition=True)[0]
+        tomb = max((r for r in self.ch.rows if r.is_deleted == 1), key=lambda r: r.ver)
+        self.assertEqual((live.out, live.ts), (6, feb_ts))
+        self.assertGreater(live.ver, tomb.ver)
+
+        # Same-session month move back to Jan with live-only crash, then replay.
+        r3, d3 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [dict(call(uid, out=7), session=s1, ts=jan_ts, model="gpt-5.5")],
+            start_seq=5,
+            revisions=[3],
+        )
+        orig_insert = self.ch.insert_calls
+
+        def live_only_insert(rows, *, async_insert=True):
+            orig_insert([r for r in rows if r.is_deleted == 0], async_insert=async_insert)
+            raise HubError(503, "unavailable")
+
+        with patch.object(self.ch, "insert_calls", side_effect=live_only_insert):
+            with self.assertRaises(HubError):
+                self.store.accept_batch(
+                    r3,
+                    d3,
+                    enrollment=self.enrollment,
+                    machine=self.machine,
+                    generation=1,
+                    card=card,
+                )
+        self.assertEqual(len(live_for_uid(per_partition=True)), 2)
+
+        self.store.accept_batch(
+            r3, d3, enrollment=self.enrollment, machine=self.machine, generation=1, card=card
+        )
+        self.assertEqual(len(live_for_uid(per_partition=True)), 1)
+        self.assertEqual(len(live_for_uid(per_partition=False)), 1)
+        live = live_for_uid(per_partition=True)[0]
+        tomb = max((r for r in self.ch.rows if r.is_deleted == 1), key=lambda r: r.ver)
+        self.assertEqual((live.out, live.ts), (7, jan_ts))
+        self.assertGreater(live.ver, tomb.ver)
+
+        # Same-session month move to Feb with tombstone-only crash, then replay.
+        r4, d4 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [dict(call(uid, out=8), session=s1, ts=feb_ts, model="gpt-5.5")],
+            start_seq=6,
+            revisions=[4],
+        )
+
+        def tombstone_only_insert(rows, *, async_insert=True):
+            orig_insert([r for r in rows if r.is_deleted == 1], async_insert=async_insert)
+            raise HubError(503, "unavailable")
+
+        with patch.object(self.ch, "insert_calls", side_effect=tombstone_only_insert):
+            with self.assertRaises(HubError):
+                self.store.accept_batch(
+                    r4,
+                    d4,
+                    enrollment=self.enrollment,
+                    machine=self.machine,
+                    generation=1,
+                    card=card,
+                )
+        self.assertEqual(len(live_for_uid(per_partition=True)), 0)
+
+        self.store.accept_batch(
+            r4, d4, enrollment=self.enrollment, machine=self.machine, generation=1, card=card
+        )
+        self.assertEqual(len(live_for_uid(per_partition=True)), 1)
+        self.assertEqual(len(live_for_uid(per_partition=False)), 1)
+        live = live_for_uid(per_partition=True)[0]
+        self.assertEqual((live.out, live.ts), (8, feb_ts))
 
     def test_peer_apart_reconciles_both_directions_and_on_replay(self):
         s1 = "00000000-0000-4000-8000-000000000201"

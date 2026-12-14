@@ -369,13 +369,15 @@ class MetaStore:
     def clear_pending_batch(self, db, computer):
         db.execute("DELETE FROM pending_batches WHERE computer=?", (computer,))
 
-    def allocate_ver(self, db, min_ver=1):
+    def allocate_ver(self, db, min_ver=1, count=1):
+        if count < 1:
+            raise ValueError("count must be >= 1")
         row = db.execute("SELECT next_ver FROM hub_state WHERE id=1").fetchone()
         ver = max(1 if row is None else row[0], min_ver)
         db.execute(
             "INSERT INTO hub_state(id,next_ver) VALUES(1,?) "
             "ON CONFLICT(id) DO UPDATE SET next_ver=excluded.next_ver",
-            (ver + 1,),
+            (ver + count,),
         )
         return ver
 
