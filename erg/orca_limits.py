@@ -14,7 +14,7 @@ millisecond epochs, which are converted here.
 
 from typing import Any, Dict
 
-from . import accounting
+from . import accounting, fizeau_quota
 
 PROVENANCE = "orca_account_list"
 
@@ -39,7 +39,13 @@ def _epoch_seconds(value):
         return None
     if number >= 1e11:
         number /= 1000.0
-    return int(number)
+    return int(number) if 1 <= number <= fizeau_quota.RESET_UNIX_MAX else None
+
+
+def _reading(value, minimum):
+    """A number below ``minimum`` is not a reading and stays unknown."""
+    number = accounting.number(value)
+    return None if number is None or number < minimum else number
 
 
 def _plan(reading):
@@ -82,8 +88,8 @@ def _row(provider, plan, limit_id, window, ts, uid_parts) -> Dict[str, Any]:
 def _window_row(provider, plan, window, w, ts):
     row = _row(provider, plan, provider, window, ts, (provider, provider, window, ts))
     row.update(
-        used_percent=accounting.number(w.get("usedPercent")),
-        window_minutes=accounting.number(w.get("windowMinutes")),
+        used_percent=_reading(w.get("usedPercent"), 0),
+        window_minutes=_reading(w.get("windowMinutes"), 1),
         resets_at=_epoch_seconds(w.get("resetsAt")),
         event="snapshot",
     )
