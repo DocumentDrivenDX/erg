@@ -38,11 +38,19 @@ CREATE TABLE IF NOT EXISTS session_copies(
 CREATE INDEX IF NOT EXISTS session_copies_by_parent ON session_copies(parent,computer)
  WHERE parent IS NOT NULL;
 CREATE TABLE IF NOT EXISTS review_prices(
- call_key BLOB NOT NULL, computer INTEGER NOT NULL,
+ call_key BLOB NOT NULL, computer INTEGER NOT NULL, content_hash BLOB NOT NULL,
  low TEXT NOT NULL, high TEXT NOT NULL, models TEXT NOT NULL,
  PRIMARY KEY(call_key,computer)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS review_models(model INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS hub_state(
+ id INTEGER PRIMARY KEY CHECK (id=1), next_ver INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS pending_batches(
+ computer INTEGER PRIMARY KEY, generation INTEGER NOT NULL, batch_id BLOB NOT NULL,
+ digest BLOB NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL,
+ touched_sessions TEXT NOT NULL DEFAULT '[]'
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS closed_calls(key BLOB PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS closed_jobs(
  job_id TEXT PRIMARY KEY, calls INTEGER NOT NULL,
@@ -329,6 +337,47 @@ class MetaStore:
             "INSERT INTO receipts VALUES(?,?,?,?,?,?)",
             (computer, generation, batch_id_bytes, digest_bytes, first, last),
         )
+
+    def pending_batch(self, db, computer):
+        if computer is None:
+            return None
+        row = db.execute(
+            "SELECT generation,batch_id,digest,first,last,touched_sessions "
+            "FROM pending_batches WHERE computer=?",
+            (computer,),
+        ).fetchone()
+        if row is None:
+            return None
+        return dict(
+            generation=row[0],
+            batch_id=row[1],
+            digest=row[2],
+            first=row[3],
+            last=row[4],
+            touched_sessions=set(json.loads(row[5])),
+        )
+
+    def set_pending_batch(
+        self, db, computer, generation, batch_id_bytes, digest_bytes, first, last, touched_sessions
+    ):
+        encoded = json.dumps(sorted(touched_sessions))
+        db.execute(
+            "INSERT OR REPLACE INTO pending_batches VALUES(?,?,?,?,?,?,?)",
+            (computer, generation, batch_id_bytes, digest_bytes, first, last, encoded),
+        )
+
+    def clear_pending_batch(self, db, computer):
+        db.execute("DELETE FROM pending_batches WHERE computer=?", (computer,))
+
+    def allocate_ver(self, db, min_ver=1):
+        row = db.execute("SELECT next_ver FROM hub_state WHERE id=1").fetchone()
+        ver = max(1 if row is None else row[0], min_ver)
+        db.execute(
+            "INSERT INTO hub_state(id,next_ver) VALUES(1,?) "
+            "ON CONFLICT(id) DO UPDATE SET next_ver=excluded.next_ver",
+            (ver + 1,),
+        )
+        return ver
 
     def closed_keys(self, db, keys):
         found = set()

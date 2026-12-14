@@ -3,6 +3,8 @@
 import hashlib
 import re
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -44,22 +46,30 @@ class FakeClickHouse:
         self.rows.extend(rows)
         return len(rows)
 
-    def _final_rows(self):
+    def _final_rows(self, *, include_deleted=False):
         latest = {}
         for row in self.rows:
-            pk = (row.session, row.call_key, row.computer)
+            pk = (
+                hub_clickhouse.partition_key(row.ts),
+                row.session,
+                row.call_key,
+                row.computer,
+            )
             prev = latest.get(pk)
             if prev is None or row.ver >= prev.ver:
                 latest[pk] = row
-        return list(latest.values())
+        rows = list(latest.values())
+        if not include_deleted:
+            rows = [r for r in rows if r.is_deleted == 0]
+        return rows
 
-    def query_calls(self, where_sql):
-        final = self._final_rows()
+    def query_calls(self, where_sql, *, include_deleted=False):
+        final = self._final_rows(include_deleted=include_deleted)
         hexes = re.findall(r"unhex\('([0-9a-f]{64})'\)", where_sql)
         if hexes:
             wanted = {bytes.fromhex(h) for h in hexes}
             return [r for r in final if r.call_key in wanted]
-        m = re.match(r"session = (\d+) AND computer = (\d+) AND model = (\d+)", where_sql)
+        m = re.search(r"session = (\d+) AND computer = (\d+) AND model = (\d+)", where_sql)
         if m:
             s, c, mod = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
             return [r for r in final if (r.session, r.computer, r.model) == (s, c, mod)]
@@ -70,10 +80,11 @@ class FakeClickHouse:
         if not m:
             return []
         s, c, mod = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        include_deleted = "is_deleted = 0" not in sql
         models = sorted(
             {
                 r.model
-                for r in self._final_rows()
+                for r in self._final_rows(include_deleted=include_deleted)
                 if r.session == s and r.computer == c and r.model != mod
             }
         )
@@ -83,7 +94,7 @@ class FakeClickHouse:
         self.closed = True
 
 
-def _make_batch(enrollment, machine, events, *, start_seq=1, gen=1, revisions=None):
+def _make_batch(enrollment, machine, events, *, start_seq=1, gen=1, revisions=None, batch_id=None):
     items = []
     for offset, event in enumerate(events):
         seq = start_seq + offset
@@ -105,8 +116,32 @@ def _make_batch(enrollment, machine, events, *, start_seq=1, gen=1, revisions=No
     raw = delivery_protocol.batch(
         dict(enrollment_id=enrollment, installation_id=machine, destination_generation=str(gen)),
         items,
+        batch_id=batch_id,
     )
     return raw, delivery_protocol.digest(raw)
+
+
+def _review_card():
+    return {
+        "reviewer_valuation": "observed_parent_model_range.v1",
+        "entries": [
+            {
+                "model": "gpt-5.5",
+                "as_of": "2026-01-01",
+                "source": "fixture",
+                "input": 1,
+                "cache_read": 0,
+                "output": 2,
+            }
+        ],
+    }
+
+
+def _session_event(tool, session, parent_session=None, ts=TS):
+    ev = dict(t="session", uid=f"{tool}:{session}", ts=ts, tool=tool, session=session)
+    if parent_session is not None:
+        ev["parent_session"] = parent_session
+    return ev
 
 
 class HybridIngestTest(unittest.TestCase):
@@ -226,8 +261,9 @@ class HybridIngestTest(unittest.TestCase):
         self.store.accept_batch(
             raw_other, dig_other, enrollment=other_enroll, machine=other_mach, generation=1
         )
-        self.assertEqual(self.ch.rows[-1].apart, 1)
-        self.assertEqual(self.ch.rows[-1].ver, hub_clickhouse.version_key(1, 1))
+        live = self.ch._final_rows()
+        self.assertEqual(sorted(r.apart for r in live), [1, 1])
+        self.assertTrue(all(r.ver >= 1 for r in live))
 
     def test_clickhouse_failure_leaves_meta_unchanged_for_retry(self):
         raw, digest = _make_batch(
@@ -248,4 +284,432 @@ class HybridIngestTest(unittest.TestCase):
             1,
         )
         self.assertEqual(self.store.delivery_status(self.machine, 1), 1)
+
+    def test_session_move_and_month_move_replace_old_row_and_heal_on_replay(self):
+        s1 = "00000000-0000-4000-8000-000000000101"
+        s2 = "00000000-0000-4000-8000-000000000102"
+        jan_ts = 1769903900  # 2026-01-31 UTC
+        feb_ts = 1769904100  # 2026-02-01 UTC
+        uid = "x:00000000-0000-4000-8000-000000000100"
+
+        raw1, dig1 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [dict(call(uid, out=5), session=s1, ts=jan_ts)],
+            start_seq=1,
+            revisions=[1],
+        )
+        self.store.accept_batch(
+            raw1, dig1, enrollment=self.enrollment, machine=self.machine, generation=1
+        )
+        self.assertEqual(len(self.ch._final_rows()), 1)
+
+        # Move to another session and another UTC month -> old row tombstoned, 1 live row.
+        raw2, dig2 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [dict(call(uid, out=6), session=s2, ts=feb_ts)],
+            start_seq=2,
+            revisions=[2],
+        )
+        self.store.accept_batch(
+            raw2, dig2, enrollment=self.enrollment, machine=self.machine, generation=1
+        )
+        live = self.ch._final_rows()
+        self.assertEqual(len(live), 1)
+        self.assertEqual((live[0].out, live[0].ts), (6, feb_ts))
+
+        # Move back to s1/jan_ts, simulating a partial write that dropped the tombstone before crash.
+        raw3, dig3 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [dict(call(uid, out=7), session=s1, ts=jan_ts)],
+            start_seq=3,
+            revisions=[3],
+        )
+        orig_insert = self.ch.insert_calls
+
+        def partial_insert(rows, *, async_insert=True):
+            live_only = [r for r in rows if r.is_deleted == 0]
+            orig_insert(live_only, async_insert=async_insert)
+            raise HubError(503, "unavailable")
+
+        with patch.object(self.ch, "insert_calls", side_effect=partial_insert):
+            with self.assertRaises(HubError):
+                self.store.accept_batch(
+                    raw3, dig3, enrollment=self.enrollment, machine=self.machine, generation=1
+                )
+        self.assertEqual(len(self.ch._final_rows()), 2)
+
+        # Replay heals the partial write by emitting the tombstone for the stale row.
+        self.store.accept_batch(
+            raw3, dig3, enrollment=self.enrollment, machine=self.machine, generation=1
+        )
+        live = self.ch._final_rows()
+        self.assertEqual(len(live), 1)
+        self.assertEqual((live[0].out, live[0].ts), (7, jan_ts))
+
+    def test_peer_apart_reconciles_both_directions_and_on_replay(self):
+        s1 = "00000000-0000-4000-8000-000000000201"
+        s2 = "00000000-0000-4000-8000-000000000202"
+        uid = "x:00000000-0000-4000-8000-000000000200"
+        other_enroll, other_mach = hub_fields.new_machine_id(), hub_fields.new_machine_id()
+
+        r1, d1 = _make_batch(
+            self.enrollment, self.machine, [dict(call(uid, out=5), session=s1)], start_seq=1
+        )
+        self.store.accept_batch(
+            r1, d1, enrollment=self.enrollment, machine=self.machine, generation=1
+        )
+        self.assertEqual([r.apart for r in self.ch._final_rows()], [0])
+
+        # Second computer reports same call_key in s2 -> both live copies reconcile 0 -> 1.
+        r2, d2 = _make_batch(other_enroll, other_mach, [dict(call(uid, out=5), session=s2)])
+        self.store.accept_batch(r2, d2, enrollment=other_enroll, machine=other_mach, generation=1)
+        self.assertEqual(sorted(r.apart for r in self.ch._final_rows()), [1, 1])
+
+        # Second computer moves its copy back into s1 -> both live copies reconcile 1 -> 0.
+        r3, d3 = _make_batch(
+            other_enroll, other_mach, [dict(call(uid, out=5), session=s1)], start_seq=2
+        )
+        self.store.accept_batch(r3, d3, enrollment=other_enroll, machine=other_mach, generation=1)
+        self.assertEqual(sorted(r.apart for r in self.ch._final_rows()), [0, 0])
+
+        # Partial write drops peer A's 0->1 update before crash; replay reconciles peer A to 1.
+        r4, d4 = _make_batch(
+            other_enroll, other_mach, [dict(call(uid, out=5), session=s2)], start_seq=3
+        )
+        orig_insert = self.ch.insert_calls
+
+        def drop_peer_update(rows, *, async_insert=True):
+            only_comp2 = [r for r in rows if r.computer == 2]
+            orig_insert(only_comp2, async_insert=async_insert)
+            raise HubError(503, "unavailable")
+
+        with patch.object(self.ch, "insert_calls", side_effect=drop_peer_update):
+            with self.assertRaises(HubError):
+                self.store.accept_batch(
+                    r4, d4, enrollment=other_enroll, machine=other_mach, generation=1
+                )
+        self.assertEqual(sorted(r.apart for r in self.ch._final_rows()), [0, 1])
+
+        self.store.accept_batch(r4, d4, enrollment=other_enroll, machine=other_mach, generation=1)
+        self.assertEqual(sorted(r.apart for r in self.ch._final_rows()), [1, 1])
+
+    def test_priced_revision_crash_and_leaving_reviewer_model_invalidate_stale_review_prices(self):
+        parent = "00000000-0000-4000-8000-000000000301"
+        child = "00000000-0000-4000-8000-000000000302"
+        rev_uid = "x:00000000-0000-4000-8000-000000000303"
+        card = _review_card()
+        rev_ev1 = dict(call(rev_uid, out=10), session=child, model="codex-auto-review", fresh_in=0)
+        r1, d1 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [
+                _session_event("codex", child, parent_session=parent),
+                dict(
+                    call("x:00000000-0000-4000-8000-000000000304", out=1),
+                    session=parent,
+                    model="gpt-5.5",
+                ),
+                rev_ev1,
+            ],
+            start_seq=1,
+        )
+        self.store.accept_batch(
+            r1, d1, enrollment=self.enrollment, machine=self.machine, generation=1, card=card
+        )
+        with self.store.meta.readonly() as db:
+            saved = db.execute("SELECT low,high FROM review_prices").fetchall()
+        self.assertEqual(saved, [("20", "20")])
+
+        # Revise review call (out=100 -> price 200), crash before meta commit, then replay.
+        rev_ev2 = dict(rev_ev1, out=100)
+        r2, d2 = _make_batch(self.enrollment, self.machine, [rev_ev2], start_seq=4, revisions=[4])
+        with patch.object(self.store.meta, "record_receipt", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.store.accept_batch(
+                    r2,
+                    d2,
+                    enrollment=self.enrollment,
+                    machine=self.machine,
+                    generation=1,
+                    card=card,
+                )
+        self.store.accept_batch(
+            r2, d2, enrollment=self.enrollment, machine=self.machine, generation=1, card=card
+        )
+        with self.store.meta.readonly() as db:
+            saved = db.execute("SELECT low,high FROM review_prices").fetchall()
+        self.assertEqual(saved, [("200", "200")])
+
+        # Revise call away from reviewer model, crash before meta commit, then replay -> purged.
+        rev_ev3 = dict(rev_ev2, model="gpt-5.5")
+        r3, d3 = _make_batch(self.enrollment, self.machine, [rev_ev3], start_seq=5, revisions=[5])
+        with patch.object(self.store.meta, "record_receipt", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.store.accept_batch(
+                    r3,
+                    d3,
+                    enrollment=self.enrollment,
+                    machine=self.machine,
+                    generation=1,
+                    card=card,
+                )
+        self.store.accept_batch(
+            r3, d3, enrollment=self.enrollment, machine=self.machine, generation=1, card=card
+        )
+        with self.store.meta.readonly() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM review_prices").fetchone()[0], 0)
+
+    def test_competing_batch_rejected_until_pending_batch_finishes(self):
+        raw_a, dig_a = _make_batch(
+            self.enrollment,
+            self.machine,
+            [
+                call("x:00000000-0000-4000-8000-000000000401", out=5),
+                call("x:00000000-0000-4000-8000-000000000402", out=6),
+            ],
+            start_seq=1,
+        )
+        batch_a_id = delivery_protocol.decode(raw_a)["batch_id"]
+        with patch.object(self.store.meta, "record_receipt", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.store.accept_batch(
+                    raw_a, dig_a, enrollment=self.enrollment, machine=self.machine, generation=1
+                )
+
+        # Different batch reusing seq=1 must be rejected as 409 conflict without writing rows.
+        raw_b, dig_b = _make_batch(
+            self.enrollment,
+            self.machine,
+            [call("x:00000000-0000-4000-8000-000000000403", out=99)],
+            start_seq=1,
+        )
+        with self.assertRaises(HubError) as err_b:
+            self.store.accept_batch(
+                raw_b, dig_b, enrollment=self.enrollment, machine=self.machine, generation=1
+            )
+        self.assertEqual((err_b.exception.status, err_b.exception.code), (409, "conflict"))
+        self.assertEqual(len(self.ch._final_rows()), 2)
+
+        # Same batch_id with altered payload or higher generation while pending -> 409 conflict.
+        raw_same_id, dig_same_id = _make_batch(
+            self.enrollment,
+            self.machine,
+            [call("x:00000000-0000-4000-8000-000000000403", out=99)],
+            start_seq=1,
+            batch_id=batch_a_id,
+        )
+        with self.assertRaises(HubError) as err_id:
+            self.store.accept_batch(
+                raw_same_id,
+                dig_same_id,
+                enrollment=self.enrollment,
+                machine=self.machine,
+                generation=1,
+            )
+        self.assertEqual((err_id.exception.status, err_id.exception.code), (409, "conflict"))
+
+        raw_gen2, dig_gen2 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [call("x:00000000-0000-4000-8000-000000000403", out=99)],
+            start_seq=1,
+            gen=2,
+        )
+        with self.assertRaises(HubError) as err_gen:
+            self.store.accept_batch(
+                raw_gen2, dig_gen2, enrollment=self.enrollment, machine=self.machine, generation=2
+            )
+        self.assertEqual((err_gen.exception.status, err_gen.exception.code), (409, "conflict"))
+
+        # Original pending batch finishes cleanly, allowing subsequent batches.
+        receipt_a = self.store.accept_batch(
+            raw_a, dig_a, enrollment=self.enrollment, machine=self.machine, generation=1
+        )
+        self.assertEqual(receipt_a["materialized_through"], 2)
+        self.assertEqual(self.store.delivery_status(self.machine, 1), 2)
+
+        raw_c, dig_c = _make_batch(
+            self.enrollment,
+            self.machine,
+            [call("x:00000000-0000-4000-8000-000000000403", out=99)],
+            start_seq=3,
+        )
+        receipt_c = self.store.accept_batch(
+            raw_c, dig_c, enrollment=self.enrollment, machine=self.machine, generation=1
+        )
+        self.assertEqual(receipt_c["materialized_through"], 3)
+
+    def test_backend_pair_lock_serializes_multiple_hybrid_store_instances(self):
+        store2 = hub_hybrid.HybridStore(self.root / "meta.db", self.ch)
+        store2.initialize()
+        self.addCleanup(store2.close)
+
+        uid = "x:00000000-0000-4000-8000-000000000501"
+        s1 = "00000000-0000-4000-8000-000000000502"
+        s2 = "00000000-0000-4000-8000-000000000503"
+        r1, d1 = _make_batch(self.enrollment, self.machine, [dict(call(uid, out=5), session=s1)])
+        e2, m2 = hub_fields.new_machine_id(), hub_fields.new_machine_id()
+        r2, d2 = _make_batch(e2, m2, [dict(call(uid, out=5), session=s2)])
+
+        entered = threading.Event()
+        orig_insert = self.ch.insert_calls
+        guard = threading.Lock()
+        active = 0
+        max_active = 0
+
+        def tracked_insert(rows, *, async_insert=True):
+            nonlocal active, max_active
+            with guard:
+                active += 1
+                max_active = max(max_active, active)
+            entered.set()
+            time.sleep(0.08)
+            try:
+                return orig_insert(rows, async_insert=async_insert)
+            finally:
+                with guard:
+                    active -= 1
+
+        errors = []
+
+        def run1():
+            try:
+                self.store.accept_batch(
+                    r1, d1, enrollment=self.enrollment, machine=self.machine, generation=1
+                )
+            except BaseException as exc:  # pragma: no cover - test failure capture
+                errors.append(exc)
+
+        def run2():
+            try:
+                store2.accept_batch(r2, d2, enrollment=e2, machine=m2, generation=1)
+            except BaseException as exc:  # pragma: no cover - test failure capture
+                errors.append(exc)
+
+        with patch.object(self.ch, "insert_calls", side_effect=tracked_insert):
+            t1 = threading.Thread(target=run1)
+            t1.start()
+            self.assertTrue(entered.wait(timeout=5.0))
+            t2 = threading.Thread(target=run2)
+            t2.start()
+            t1.join(timeout=10.0)
+            t2.join(timeout=10.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(max_active, 1)
+        self.assertEqual(sorted(r.apart for r in self.ch._final_rows()), [1, 1])
+        c1 = hub_clickhouse.ClickHouseClient("http://127.0.0.1:18123")
+        c2 = hub_clickhouse.ClickHouseClient("http://127.0.0.1:18123")
+        self.addCleanup(c1.close)
+        self.addCleanup(c2.close)
+        self.assertEqual(
+            hub_hybrid._backend_pair_key(self.root / "meta.db", c1),
+            hub_hybrid._backend_pair_key(self.root / "meta.db", c2),
+        )
+
+    def test_sqlite_valid_large_generation_and_revision_versions(self):
+        uid = "x:00000000-0000-4000-8000-000000000601"
+        r1, d1 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [call(uid, out=5)],
+            start_seq=1,
+            gen=2**24,
+            revisions=[2**40],
+        )
+        self.store.accept_batch(
+            r1, d1, enrollment=self.enrollment, machine=self.machine, generation=2**24
+        )
+        max_val = 2**63 - 1
+        r2, d2 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [call(uid, out=42)],
+            start_seq=1,
+            gen=max_val,
+            revisions=[max_val],
+        )
+        self.store.accept_batch(
+            r2, d2, enrollment=self.enrollment, machine=self.machine, generation=max_val
+        )
+        live = self.ch._final_rows()
+        self.assertEqual(len(live), 1)
+        self.assertEqual(
+            (live[0].generation, live[0].revision, live[0].out), (max_val, max_val, 42)
+        )
+
+        # Lower revision at same max generation must not overwrite.
+        r3, d3 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [call(uid, out=99)],
+            start_seq=2,
+            gen=max_val,
+            revisions=[max_val - 1],
+        )
+        self.store.accept_batch(
+            r3, d3, enrollment=self.enrollment, machine=self.machine, generation=max_val
+        )
+        live = self.ch._final_rows()
+        self.assertEqual(
+            (live[0].generation, live[0].revision, live[0].out), (max_val, max_val, 42)
+        )
+
+    def test_old_session_kept_in_review_refresh_across_replay(self):
+        parent = "00000000-0000-4000-8000-000000000701"
+        other_sess = "00000000-0000-4000-8000-000000000702"
+        child = "00000000-0000-4000-8000-000000000703"
+        blocker_uid = "x:00000000-0000-4000-8000-000000000704"
+        rev_uid = "x:00000000-0000-4000-8000-000000000705"
+        card = _review_card()
+
+        r1, d1 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [
+                _session_event("codex", child, parent_session=parent),
+                dict(
+                    call("x:00000000-0000-4000-8000-000000000706", out=1),
+                    session=parent,
+                    model="gpt-5.5",
+                ),
+                dict(call(blocker_uid, out=1), session=parent, model="other"),
+                dict(call(rev_uid, out=10), session=child, model="codex-auto-review", fresh_in=0),
+            ],
+            start_seq=1,
+            revisions=[1, 1, 1, 1],
+        )
+        self.store.accept_batch(
+            r1, d1, enrollment=self.enrollment, machine=self.machine, generation=1, card=card
+        )
+        with self.store.meta.readonly() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM review_prices").fetchone()[0], 0)
+
+        # Move the unpriced blocker out of parent into other_sess, crash at record_receipt, replay.
+        r2, d2 = _make_batch(
+            self.enrollment,
+            self.machine,
+            [dict(call(blocker_uid, out=1), session=other_sess, model="other")],
+            start_seq=5,
+            revisions=[2],
+        )
+        with patch.object(self.store.meta, "record_receipt", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.store.accept_batch(
+                    r2,
+                    d2,
+                    enrollment=self.enrollment,
+                    machine=self.machine,
+                    generation=1,
+                    card=card,
+                )
+        self.store.accept_batch(
+            r2, d2, enrollment=self.enrollment, machine=self.machine, generation=1, card=card
+        )
+        with self.store.meta.readonly() as db:
+            saved = db.execute("SELECT low,high FROM review_prices").fetchall()
+        self.assertEqual(saved, [("20", "20")])
         _ = TS

@@ -14,9 +14,6 @@ from .hub_fields import HubError
 DATABASE = "erg_hub"
 CALLS_TABLE = "calls"
 DEFAULT_PORT = 18123
-VER_SHIFT = 40
-MAX_REVISION = (1 << VER_SHIFT) - 1
-MAX_GENERATION = (1 << (64 - VER_SHIFT)) - 1
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _HEAD = struct.Struct("<32sIQQQ32sQQI")
 _OPT_U8 = struct.Struct("<BB")
@@ -84,12 +81,6 @@ def _ident(name: str) -> str:
     if not _IDENT.fullmatch(name):
         raise ValueError(f"invalid ClickHouse identifier: {name!r}")
     return name
-
-
-def version_key(generation: int, revision: int) -> int:
-    if not (0 <= generation <= MAX_GENERATION and 0 <= revision <= MAX_REVISION):
-        raise ValueError("version out of ReplacingMergeTree UInt64 bounds")
-    return (generation << VER_SHIFT) | revision
 
 
 def partition_key(ts: int) -> int:

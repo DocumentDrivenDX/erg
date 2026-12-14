@@ -1,10 +1,15 @@
 """ClickHouse + SQLite hybrid HubStore implementation (ADR-005)."""
 
+import fcntl
 import hashlib
 import json
+import os
 import re
 import threading
+import time
 import uuid
+import weakref
+from contextlib import contextmanager
 
 from . import delivery_protocol, hub_calls, hub_clickhouse, hub_fields, hub_meta, hub_prices
 from .hub_fields import HubError
@@ -88,6 +93,77 @@ def _row_to_copy(row):
     )
 
 
+def _latest_row(rows):
+    return max(rows, key=lambda r: (r.generation, r.revision, r.ver), default=None)
+
+
+_PAIR_LOCKS = weakref.WeakValueDictionary()
+_PAIR_LOCKS_GUARD = threading.Lock()
+
+
+def _backend_pair_key(meta_path, ch_client):
+    meta_key = os.path.realpath(os.fspath(meta_path))
+    host = getattr(ch_client, "host", None)
+    port = getattr(ch_client, "port", None)
+    database = getattr(ch_client, "database", "")
+    table = getattr(ch_client, "table", "")
+    if host is not None and port is not None:
+        ch_key = ("http", str(host), int(port), str(database), str(table))
+    else:
+        ch_key = ("obj", id(ch_client), str(database), str(table))
+    return meta_key, ch_key
+
+
+class _PairLock:
+    """Process-local + cross-process lock serializing batches per (meta.db, ClickHouse)."""
+
+    def __init__(self, lock_path):
+        self._lock_path = lock_path
+        self._thread_lock = threading.RLock()
+        self._depth = 0
+        self._fd = None
+
+    @contextmanager
+    def acquire(self):
+        with self._thread_lock:
+            if self._depth == 0:
+                fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                deadline = time.monotonic() + 30.0
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            os.close(fd)
+                            raise HubError(503, "unavailable") from None
+                        time.sleep(0.005)
+                self._fd = fd
+            self._depth += 1
+            try:
+                yield
+            finally:
+                self._depth -= 1
+                if self._depth == 0 and self._fd is not None:
+                    fd = self._fd
+                    self._fd = None
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(fd)
+
+
+def _get_pair_lock(meta_path, ch_client):
+    key = _backend_pair_key(meta_path, ch_client)
+    lock_path = key[0] + ".ingest.lock"
+    with _PAIR_LOCKS_GUARD:
+        lock = _PAIR_LOCKS.get(key)
+        if lock is None:
+            lock = _PairLock(lock_path)
+            _PAIR_LOCKS[key] = lock
+        return lock
+
+
 class HybridStore:
     """HubStore combining ClickHouse calls storage with tiny SQLite meta.db."""
 
@@ -95,7 +171,7 @@ class HybridStore:
         self.meta = hub_meta.MetaStore(meta_path)
         self.ch = ch_client
         self._card = card
-        self._batch_lock = threading.RLock()
+        self._pair_lock = _get_pair_lock(meta_path, ch_client)
 
     def initialize(self, card=None):
         if card is not None:
@@ -128,47 +204,45 @@ class HybridStore:
             decoded.append((record, event))
         return decoded
 
-    def _preallocate_ids(self, machine, computer, decoded, closed, card):
-        """Pin stable integer IDs in meta.db before ClickHouse insert without advancing cursors."""
-        with self.meta.write() as db:
-            if computer is None:
-                row = db.execute("SELECT id FROM computers WHERE machine=?", (machine,)).fetchone()
-                computer = (
-                    row[0]
-                    if row is not None
-                    else db.execute(
-                        "INSERT INTO computers(machine,generation,delivered_through) VALUES(?,0,0)",
-                        (machine,),
-                    ).lastrowid
-                )
-            sessions = {}
-            models = {}
-            for _rec, event in decoded:
-                if event["t"] == "llm":
-                    if _call_key(event["tool"], event["uid"]) in closed:
-                        continue
-                    sid_key = (event["tool"], event["session"])
-                    if sid_key not in sessions:
-                        sessions[sid_key] = self.meta.ensure_session(db, *sid_key)
-                    mname = event["model"]
-                    if mname not in models:
-                        models[mname] = self.meta.ensure_model(db, mname, card)
-                else:
-                    sid_key = (event["tool"], event["session"])
-                    if sid_key not in sessions:
-                        sessions[sid_key] = self.meta.ensure_session(db, *sid_key)
-                    parent = event.get("parent_session")
-                    if parent:
-                        pkey = (event["tool"], parent)
-                        if pkey not in sessions:
-                            sessions[pkey] = self.meta.ensure_session(db, *pkey)
-            id_to_model = dict(db.execute("SELECT id,name FROM models"))
+    def _preallocate_ids(self, db, machine, computer, decoded, closed, card):
+        """Pin stable integer IDs in meta.db inside the caller's write transaction."""
+        if computer is None:
+            row = db.execute("SELECT id FROM computers WHERE machine=?", (machine,)).fetchone()
+            computer = (
+                row[0]
+                if row is not None
+                else db.execute(
+                    "INSERT INTO computers(machine,generation,delivered_through) VALUES(?,0,0)",
+                    (machine,),
+                ).lastrowid
+            )
+        sessions = {}
+        models = {}
+        for _rec, event in decoded:
+            if event["t"] == "llm":
+                if _call_key(event["tool"], event["uid"]) in closed:
+                    continue
+                sid_key = (event["tool"], event["session"])
+                if sid_key not in sessions:
+                    sessions[sid_key] = self.meta.ensure_session(db, *sid_key)
+                mname = event["model"]
+                if mname not in models:
+                    models[mname] = self.meta.ensure_model(db, mname, card)
+            else:
+                sid_key = (event["tool"], event["session"])
+                if sid_key not in sessions:
+                    sessions[sid_key] = self.meta.ensure_session(db, *sid_key)
+                parent = event.get("parent_session")
+                if parent:
+                    pkey = (event["tool"], parent)
+                    if pkey not in sessions:
+                        sessions[pkey] = self.meta.ensure_session(db, *pkey)
+        id_to_model = dict(db.execute("SELECT id,name FROM models"))
         return computer, sessions, models, id_to_model
 
     def _stage_events(self, db, decoded, computer, generation, closed, ch_copies):
         pending = {}
         late = [0, 0, 0, 0, 0]
-        touched_sessions = set()
         for record, event in decoded:
             if event["t"] == "llm":
                 key = _call_key(event["tool"], event["uid"])
@@ -177,18 +251,13 @@ class HybridStore:
                     for idx, field in enumerate(_MAIN, 1):
                         late[idx] += _token_int(event, field)
                     continue
-                touched_sessions.add((event["tool"], event["session"]))
             record_id = record["record_id"]
             previous = pending.get(record_id)
             if previous is not None:
                 before = previous[0]
             elif event["t"] == "llm":
                 key = _call_key(event["tool"], event["uid"])
-                mine = max(
-                    (r for r in ch_copies.get(key, ()) if r.computer == computer),
-                    key=lambda r: (r.generation, r.revision),
-                    default=None,
-                )
+                mine = _latest_row(r for r in ch_copies.get(key, ()) if r.computer == computer)
                 before = (mine.generation, mine.revision, mine.content_hash) if mine else None
             else:
                 before = self.meta.session_version(db, computer, event["tool"], event["session"])
@@ -203,12 +272,12 @@ class HybridStore:
                 continue
             original = previous[2] if previous is not None else before
             pending[record_id] = (current, event, original)
-        return list(pending.values()), late, touched_sessions
+        return list(pending.values()), late
 
-    def _build_call_rows(self, staged, computer, sessions, models, id_to_model, ch_copies):
-        ch_rows = []
+    def _plan_writes(self, staged, live_keys, computer, sessions, models, id_to_model, ch_copies):
+        staged_calls = {}
         session_updates = []
-        reset_review_keys = []
+        touched_sids = set()
         for version, event, original in staged:
             same = original is not None and original[2] == version[2]
             if event["t"] != "llm":
@@ -216,49 +285,157 @@ class HybridStore:
                 parent_name = event.get("parent_session")
                 parent_id = sessions[event["tool"], parent_name] if parent_name else None
                 session_updates.append((sid, version, parent_id, same))
+                if not same:
+                    touched_sids.add(sid)
                 continue
             key = _call_key(event["tool"], event["uid"])
+            staged_calls[key] = (version, event, same)
+
+        ch_rows = []
+        live_final = {}
+        max_ver = 0
+        for key in dict.fromkeys(live_keys):
             existing = list(ch_copies.get(key, ()))
-            mine = max(
-                (r for r in existing if r.computer == computer),
-                key=lambda r: (r.generation, r.revision),
-                default=None,
+            for row in existing:
+                if row.ver > max_ver:
+                    max_ver = row.ver
+            mine_rows = [r for r in existing if r.computer == computer]
+            latest_mine = _latest_row(mine_rows)
+            peers_by_comp = {}
+            for row in existing:
+                if row.computer != computer:
+                    prev = peers_by_comp.get(row.computer)
+                    if prev is None or (row.generation, row.revision, row.ver) > (
+                        prev.generation,
+                        prev.revision,
+                        prev.ver,
+                    ):
+                        peers_by_comp[row.computer] = row
+            peer_rows = list(peers_by_comp.values())
+
+            item = staged_calls.get(key)
+            if item is not None:
+                version, event, same = item
+                if same and latest_mine is not None:
+                    my_final = latest_mine._replace(generation=version[0], revision=version[1])
+                else:
+                    sid = sessions[event["tool"], event["session"]]
+                    model_id = models[event["model"]]
+                    kind = _KINDS.index(event["kind"]) if "kind" in event else None
+                    ukind = (
+                        _USAGE_KINDS.index(event["usage_kind"]) if "usage_kind" in event else None
+                    )
+                    my_final = hub_clickhouse.CallRow(
+                        call_key=key,
+                        computer=computer,
+                        generation=version[0],
+                        revision=version[1],
+                        ver=0,
+                        content_hash=version[2],
+                        session=sid,
+                        ts=event["ts"],
+                        model=model_id,
+                        kind=kind,
+                        usage_kind=ukind,
+                        fresh_in=event.get("fresh_in"),
+                        cache_read=event.get("cache_read"),
+                        cache_write=event.get("cache_write"),
+                        out=event.get("out"),
+                        reasoning=event.get("reasoning"),
+                        cache_write_5m=event.get("cache_write_5m"),
+                        cache_write_1h=event.get("cache_write_1h"),
+                        apart=0,
+                        is_deleted=0,
+                    )
+                emit_mine = True
+                if not same:
+                    for old_row in mine_rows:
+                        touched_sids.add(old_row.session)
+                    touched_sids.add(my_final.session)
+            else:
+                my_final = latest_mine
+                emit_mine = False
+
+            if my_final is not None:
+                live_final[key] = (my_final.content_hash, id_to_model[my_final.model])
+                target_pk = (my_final.session, hub_clickhouse.partition_key(my_final.ts))
+                for old_row in mine_rows:
+                    old_pk = (old_row.session, hub_clickhouse.partition_key(old_row.ts))
+                    if old_pk != target_pk:
+                        ch_rows.append(old_row._replace(is_deleted=1))
+
+            all_live = [*peer_rows, *([my_final] if my_final is not None else [])]
+            expected_apart = _compute_apart([_row_to_copy(r) for r in all_live], id_to_model)
+            if my_final is not None and (emit_mine or my_final.apart != expected_apart):
+                ch_rows.append(my_final._replace(apart=expected_apart, is_deleted=0))
+            for peer in peer_rows:
+                if peer.apart != expected_apart:
+                    ch_rows.append(peer._replace(apart=expected_apart, is_deleted=0))
+
+        return ch_rows, session_updates, touched_sids, live_final, max_ver
+
+    def _prepare_batch(
+        self,
+        machine,
+        computer,
+        generation,
+        identity,
+        stored_digest,
+        sequences,
+        decoded,
+        closed,
+        live_keys,
+        ch_copies,
+        staged,
+        card,
+        has_pending,
+        saved_touched_sids,
+    ):
+        with self.meta.write() as db:
+            computer, sessions, models, id_to_model = self._preallocate_ids(
+                db, machine, computer, decoded, closed, card
             )
-            ver = hub_clickhouse.version_key(version[0], version[1])
-            if same and mine is not None:
-                ch_rows.append(mine._replace(generation=version[0], revision=version[1], ver=ver))
-                continue
-            if mine is not None:
-                reset_review_keys.append((key, computer))
-            sid = sessions[event["tool"], event["session"]]
-            model_id = models[event["model"]]
-            kind = _KINDS.index(event["kind"]) if "kind" in event else None
-            ukind = _USAGE_KINDS.index(event["usage_kind"]) if "usage_kind" in event else None
-            new_row = hub_clickhouse.CallRow(
-                call_key=key,
-                computer=computer,
-                generation=version[0],
-                revision=version[1],
-                ver=ver,
-                content_hash=version[2],
-                session=sid,
-                ts=event["ts"],
-                model=model_id,
-                kind=kind,
-                usage_kind=ukind,
-                fresh_in=event.get("fresh_in"),
-                cache_read=event.get("cache_read"),
-                cache_write=event.get("cache_write"),
-                out=event.get("out"),
-                reasoning=event.get("reasoning"),
-                cache_write_5m=event.get("cache_write_5m"),
-                cache_write_1h=event.get("cache_write_1h"),
-                apart=0,
+            ch_rows, session_updates, touched_sids, live_final, max_ver = self._plan_writes(
+                staged, live_keys, computer, sessions, models, id_to_model, ch_copies
             )
-            others = [_row_to_copy(r) for r in existing if r.computer != computer]
-            apart = _compute_apart([*others, _row_to_copy(new_row)], id_to_model)
-            ch_rows.append(new_row._replace(apart=apart))
-        return ch_rows, session_updates, reset_review_keys
+            touched_sids |= saved_touched_sids
+            if ch_rows:
+                write_ver = self.meta.allocate_ver(db, max_ver + 1)
+                ch_rows = [row._replace(ver=write_ver) for row in ch_rows]
+                self.meta.set_pending_batch(
+                    db,
+                    computer,
+                    generation,
+                    identity,
+                    stored_digest,
+                    sequences[0],
+                    sequences[-1],
+                    touched_sids,
+                )
+            elif has_pending and touched_sids != saved_touched_sids:
+                self.meta.set_pending_batch(
+                    db,
+                    computer,
+                    generation,
+                    identity,
+                    stored_digest,
+                    sequences[0],
+                    sequences[-1],
+                    touched_sids,
+                )
+        return computer, id_to_model, ch_rows, session_updates, touched_sids, live_final
+
+    def _invalidate_review_prices(self, db, computer, live_final):
+        for key, (content_hash, model_name) in live_final.items():
+            if model_name != hub_prices.REVIEWER:
+                db.execute(
+                    "DELETE FROM review_prices WHERE call_key=? AND computer=?", (key, computer)
+                )
+            else:
+                db.execute(
+                    "DELETE FROM review_prices WHERE call_key=? AND computer=? AND content_hash!=?",
+                    (key, computer, content_hash),
+                )
 
     def _refresh_reviews(self, db, computer, touched_sids, id_to_model, card):
         reviewer = next(
@@ -289,7 +466,7 @@ class HybridStore:
                 for cols in self.ch.query_tsv(
                     f"SELECT DISTINCT model FROM {self.ch.database}.{self.ch.table} FINAL "
                     f"WHERE session = {int(parent_row[0])} AND computer = {int(computer)} "
-                    f"AND model != {int(reviewer)}"
+                    f"AND model != {int(reviewer)} AND is_deleted = 0"
                 )
             ]
             db.executemany(
@@ -297,21 +474,34 @@ class HybridStore:
             )
             names = sorted(id_to_model[m] for m in parent_models if m in id_to_model)
             for row in rows:
-                if db.execute(
-                    "SELECT 1 FROM review_prices WHERE call_key=? AND computer=?",
+                saved = db.execute(
+                    "SELECT content_hash FROM review_prices WHERE call_key=? AND computer=?",
                     (row.call_key, computer),
-                ).fetchone():
-                    continue
+                ).fetchone()
+                if saved is not None:
+                    if saved[0] == row.content_hash:
+                        continue
+                    db.execute(
+                        "DELETE FROM review_prices WHERE call_key=? AND computer=?",
+                        (row.call_key, computer),
+                    )
                 call = dict(_row_to_copy(row), model=id_to_model[row.model])
                 price = hub_prices.review(call, names, card, complete=True)
                 if price is not None:
                     db.execute(
-                        "INSERT INTO review_prices VALUES(?,?,?,?,?)",
-                        (row.call_key, computer, str(price[0]), str(price[1]), json.dumps(names)),
+                        "INSERT INTO review_prices VALUES(?,?,?,?,?,?)",
+                        (
+                            row.call_key,
+                            computer,
+                            row.content_hash,
+                            str(price[0]),
+                            str(price[1]),
+                            json.dumps(names),
+                        ),
                     )
 
     def accept_batch(self, raw, digest, *, enrollment, machine, generation, card=None):
-        """Validate, insert calls to ClickHouse, then commit receipts/metadata in meta.db."""
+        """Validate, persist pending batch, insert to ClickHouse, then commit receipts/meta."""
         value = _decode_batch(raw, digest, enrollment, machine, generation)
         batch_id, items = value["batch_id"], value["items"]
         sequences = [item["delivery_seq"] for item in items]
@@ -329,48 +519,69 @@ class HybridStore:
         )
         decoded = self._decode_items(items, machine)
         active_card = card or self._card or hub_prices.load()
-        with self._batch_lock:
+        with self._pair_lock.acquire():
             with self.meta.readonly() as rdb:
                 computer, through = self.meta.computer_state(rdb, machine, generation)
                 if self.meta.check_receipt(rdb, computer, generation, identity, stored_digest):
                     return receipt
-                if sequences != list(range(through + 1, through + 1 + len(items))):
-                    raise HubError(409, "resync_required")
+                pending_batch = self.meta.pending_batch(rdb, computer)
+                if pending_batch is not None:
+                    if generation < pending_batch["generation"]:
+                        raise HubError(409, "resync_required")
+                    if (generation, identity, stored_digest) != (
+                        pending_batch["generation"],
+                        pending_batch["batch_id"],
+                        pending_batch["digest"],
+                    ):
+                        raise HubError(409, "conflict")
+                    saved_touched_sids = pending_batch["touched_sessions"]
+                else:
+                    if sequences != list(range(through + 1, through + 1 + len(items))):
+                        raise HubError(409, "resync_required")
+                    saved_touched_sids = set()
                 call_keys = [
                     _call_key(ev["tool"], ev["uid"]) for _r, ev in decoded if ev["t"] == "llm"
                 ]
                 closed = self.meta.closed_keys(rdb, call_keys)
                 live_keys = [k for k in call_keys if k not in closed]
                 ch_copies = self._fetch_copies(live_keys) if live_keys else {}
-                staged, late, touched_keys = self._stage_events(
+                staged, late = self._stage_events(
                     rdb, decoded, computer, generation, closed, ch_copies
                 )
             self.meta.check_disk()
-            computer, sessions, models, id_to_model = self._preallocate_ids(
-                machine, computer, decoded, closed, active_card
-            )
-            ch_rows, session_updates, reset_reviews = self._build_call_rows(
-                staged, computer, sessions, models, id_to_model, ch_copies
+            computer, id_to_model, ch_rows, session_updates, touched_sids, live_final = (
+                self._prepare_batch(
+                    machine,
+                    computer,
+                    generation,
+                    identity,
+                    stored_digest,
+                    sequences,
+                    decoded,
+                    closed,
+                    live_keys,
+                    ch_copies,
+                    staged,
+                    active_card,
+                    pending_batch is not None,
+                    saved_touched_sids,
+                )
             )
             if ch_rows:
                 self.ch.insert_calls(ch_rows, async_insert=True)
             with self.meta.write() as db:
                 self.meta.ensure_computer(db, machine, generation, sequences[-1])
                 self.meta.add_late(db, *late)
-                for key, comp in reset_reviews:
-                    db.execute(
-                        "DELETE FROM review_prices WHERE call_key=? AND computer=?", (key, comp)
-                    )
-                touched_sids = {sessions[k] for k in touched_keys if k in sessions}
+                self._invalidate_review_prices(db, computer, live_final)
                 for sid, version, parent_id, same in session_updates:
                     self.meta.upsert_session_copy(
                         db, sid, computer, version[0], version[1], version[2], parent_id, same=same
                     )
-                    touched_sids.add(sid)
                 self._refresh_reviews(db, computer, touched_sids, id_to_model, active_card)
                 self.meta.record_receipt(
                     db, computer, generation, identity, stored_digest, sequences[0], sequences[-1]
                 )
+                self.meta.clear_pending_batch(db, computer)
         return receipt
 
     def accept_work(self, records):

@@ -12,7 +12,7 @@ def sample_row(**overrides):
         computer=3,
         generation=2,
         revision=41,
-        ver=ch.version_key(2, 41),
+        ver=41,
         content_hash=hashlib.sha256(b"body-1").digest(),
         session=99,
         ts=1796083200,
@@ -72,12 +72,9 @@ class RowBinaryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ch.decode_calls(raw[:10])
 
-    def test_version_key_ordering_and_bounds(self):
-        self.assertLess(ch.version_key(1, ch.MAX_REVISION), ch.version_key(2, 0))
-        with self.assertRaises(ValueError):
-            ch.version_key(-1, 0)
-        with self.assertRaises(ValueError):
-            ch.version_key(1, ch.MAX_REVISION + 1)
+    def test_large_sqlite_generation_revision_and_uint64_ver_round_trip(self):
+        row = sample_row(generation=2**63 - 1, revision=2**63 - 1, ver=2**64 - 1)
+        self.assertEqual(ch.decode_calls(ch.encode_calls([row])), [row])
 
     def test_ddl_uses_fixed_string_32_and_replacing_merge_tree(self):
         ddl = ch.calls_ddl("erg_hub", "calls")
