@@ -238,6 +238,26 @@ class FizeauQuota(unittest.TestCase):
         )
         self.assertEqual([r["resets_at"] for r in rows], [None, None])
 
+    def test_fractional_reset_unix_below_one_is_null(self):
+        # A fractional clock is not a reset reading; it must stay null rather
+        # than truncate to zero and record 0 as an available reset clock.
+        rows = fizeau_quota.events(
+            {"codex": {"windows": [{"name": "a", "resets_at_unix": 0.5, "used_percent": 1.0}]}},
+            TS,
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertIsNone(rows[0]["resets_at"])
+
+    def test_reset_unix_beyond_iso_epoch_bound_is_null(self):
+        # Clocks past the portable ISO epoch bound (9999-12-31T23:59:59Z)
+        # stay null instead of being retained as bogus reset figures.
+        rows = fizeau_quota.events(
+            {"codex": {"windows": [{"name": "a", "resets_at_unix": 2**40, "used_percent": 1.0}]}},
+            TS,
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertIsNone(rows[0]["resets_at"])
+
     def test_missing_account_or_plan_type(self):
         window = {"name": "5h", "used_percent": 1.0}
         for account in (None, {}, {"email": EMAIL}, {"plan_type": "  "}):
@@ -289,8 +309,13 @@ class FizeauQuota(unittest.TestCase):
             }
         }
         rows = fizeau_quota.events(caches, TS, rejects)
-        self.assertEqual([r["window"] for r in rows], ["ok"])
-        self.assertEqual(rejects, [("claude", 0), ("claude", 2), ("claude", 3), ("claude", 4)])
+        # The oversized reset clock clamps to null (beyond the portable ISO
+        # epoch bound) instead of rejecting the window; the remaining hostile
+        # values still drop their windows and report their positions.
+        self.assertEqual([r["window"] for r in rows], ["ok", "big-clock"])
+        big_clock = next(r for r in rows if r["window"] == "big-clock")
+        self.assertIsNone(big_clock["resets_at"])
+        self.assertEqual(rejects, [("claude", 0), ("claude", 3), ("claude", 4)])
 
     def test_hostile_plan_degrades_every_window(self):
         # The plan label rides on every row of a cache, so one hostile label

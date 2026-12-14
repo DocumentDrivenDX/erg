@@ -48,6 +48,10 @@ PROVENANCE = "fizeau_quota_cache"
 INT64_MIN = -(2**63)
 INT64_MAX = 2**63 - 1
 
+# Portable ISO epoch bound (9999-12-31T23:59:59Z in Unix seconds); a reset
+# clock past it is not a retained reading.
+RESET_UNIX_MAX = 253402300799
+
 # The four tools whose fizeau quota caches are projected. Other keys in the
 # caches dict (or caches that are not snapshot dicts) are ignored.
 TOOLS = ("claude", "codex", "gemini", "grok")
@@ -72,9 +76,13 @@ def _plan(cache):
 
 
 def _reset_unix(window):
-    """The row reset clock is resets_at_unix only; phrases are never parsed."""
+    """The row reset clock is resets_at_unix only; phrases are never parsed.
+
+    A clock below 1 or beyond the portable ISO epoch bound is not a reset
+    reading and stays null; a fractional value is never truncated to zero.
+    """
     value = accounting.number(window.get("resets_at_unix"))
-    if value is None or value <= 0:
+    if value is None or value < 1 or value > RESET_UNIX_MAX:
         return None
     return int(value)
 
