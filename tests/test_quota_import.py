@@ -114,6 +114,15 @@ class QuotaImport(unittest.TestCase):
             ]
             self.assertEqual([row["project"] for row in grants], [None])
 
+    def test_corrected_reading_replaces_one_still_awaiting_projection(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = store.connect(str(Path(temp) / "ledger.db"))
+            self.addCleanup(db.close)
+            snapshot = b'{"ts":1790812800,"rateLimits":{"codex":{"weekly":{"usedPercent":%d}}}}\n'
+            for used in (1, 2):
+                quota_import.ingest(db, io.BytesIO(snapshot % used))
+            self.assertEqual(db.execute("SELECT used_percent FROM quota_events").fetchall(), [(2,)])
+
     def test_invalid_line_rolls_back_earlier_rows(self):
         with tempfile.TemporaryDirectory() as temp:
             db = store.connect(str(Path(temp) / "ledger.db"))
