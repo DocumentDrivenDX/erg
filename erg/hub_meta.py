@@ -543,6 +543,35 @@ class MetaStore:
             (parents[0][0] if len(parents) == 1 else None, session_id),
         )
 
+    def pending_touch(self, db):
+        """Computers with an unresolved batch, and the sessions that batch already names."""
+        computers = set()
+        sessions = set()
+        for computer, touched in db.execute(
+            "SELECT computer, touched_sessions FROM pending_batches"
+        ):
+            computers.add(computer)
+            sessions.update(_parse_int_set(touched))
+        return computers, sessions
+
+    def settle_closed_group(self, db, figures, ambiguous, keys, late):
+        """Record one closed group. The caller deletes the ClickHouse rows after this commits."""
+        self.add_late(db, *late)
+        db.executemany("INSERT INTO closed_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", figures)
+        db.executemany(
+            "INSERT INTO closed_ambiguous(jobs,calls) VALUES(?,?) "
+            "ON CONFLICT(jobs) DO UPDATE SET calls=calls+excluded.calls",
+            ambiguous,
+        )
+        items = list(dict.fromkeys(keys))
+        for start in range(0, len(items), 500):
+            chunk = items[start : start + 500]
+            db.executemany(
+                "INSERT OR IGNORE INTO closed_calls(key) VALUES(?)", [(key,) for key in chunk]
+            )
+            marks = ",".join("?" * len(chunk))
+            db.execute(f"DELETE FROM review_prices WHERE call_key IN ({marks})", chunk)
+
     def add_late(self, db, calls, fresh_in, cache_read, cache_write, out):
         if not calls:
             return

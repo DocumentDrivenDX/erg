@@ -3,6 +3,7 @@
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import struct
@@ -24,6 +25,19 @@ from . import (
     hub_scorecard,
 )
 from .hub_fields import HubError
+from .hub_store import (
+    _TERMINAL,
+    CLOCK_TOLERANCE_SECONDS,
+    MAX_NEWEST_CALL_AGE,
+    RETENTION_SECONDS,
+    _family_outside,
+    _job_reaches_outside,
+    _named_with_other,
+    _open,
+    _other_job,
+    _primary_holder,
+    _safe_wall_seconds,
+)
 
 _KINDS = hub_calls.KINDS
 _USAGE_KINDS = hub_calls.USAGE_KINDS
@@ -610,6 +624,30 @@ class _HybridCalls:
         return self._bucket[key]
 
 
+def _table(ch):
+    return f"{ch.database}.{ch.table}"
+
+
+def _unsettled(db, job_ids):
+    if not job_ids:
+        return []
+    settled = hub_scorecard._settled_in(db, job_ids)
+    return [job_id for job_id in job_ids if job_id not in settled]
+
+
+def _holds(db, job_ids, cutoff):
+    records = list(hub_scorecard._records_for(db, job_ids))
+    if len(records) != len(job_ids):
+        return True
+    return any(_open(record, cutoff) for record in records)
+
+
+def _tsv_int(rows):
+    if not rows or rows[0][0] in ("", "\\N"):
+        return None
+    return int(rows[0][0])
+
+
 class HybridStore:
     """HubStore combining ClickHouse calls storage with tiny SQLite meta.db."""
 
@@ -630,6 +668,7 @@ class HybridStore:
             for cid in computer_ids:
                 self._recover_computer(cid, card=self._card, raise_on_error=False)
             self._adopt_card(self._card or hub_prices.load())
+            self._sweep_closed_calls()
 
     def _fetch_copies(self, keys):
         by_key = {}
@@ -1327,16 +1366,558 @@ class HybridStore:
                 source = _HybridCalls(self.ch, db, active)
                 return hub_scorecard.scorecard(db, start, end, active, source=source)
 
+    def _query(self, marker, sql):
+        return self.ch.query_tsv(f"/*{marker}*/" + sql)
+
+    def _expired_sessions(self, cutoff):
+        sql = (
+            f"SELECT DISTINCT session FROM {_table(self.ch)} FINAL "
+            f"WHERE ts < {int(cutoff)} AND is_deleted = 0 ORDER BY session"
+        )
+        return [int(row[0]) for row in self._query("erg-expired", sql)]
+
+    def _shared_sessions(self, session):
+        table = _table(self.ch)
+        sql = (
+            f"SELECT DISTINCT session FROM {table} FINAL WHERE is_deleted = 0 "
+            f"AND call_key IN (SELECT DISTINCT call_key FROM {table} FINAL "
+            f"WHERE session = {int(session)} AND is_deleted = 0) AND session != {int(session)}"
+        )
+        return [int(row[0]) for row in self._query("erg-shared", sql)]
+
+    def _session_is_recent(self, session, cutoff):
+        sql = (
+            f"SELECT 1 FROM {_table(self.ch)} FINAL WHERE session = {int(session)} "
+            f"AND ts >= {int(cutoff)} AND is_deleted = 0 LIMIT 1"
+        )
+        return bool(self._query("erg-recent", sql))
+
+    def _has_calls(self, session_ids):
+        table = _table(self.ch)
+        for chunk in hub_scorecard._chunks(session_ids):
+            marks = ",".join(str(int(session)) for session in chunk)
+            sql = (
+                f"SELECT 1 FROM {table} FINAL WHERE session IN ({marks}) AND is_deleted = 0 LIMIT 1"
+            )
+            if self._query("erg-any", sql):
+                return True
+        return False
+
+    def _call_computers(self, session):
+        sql = (
+            f"SELECT DISTINCT computer FROM {_table(self.ch)} FINAL "
+            f"WHERE session = {int(session)} AND is_deleted = 0"
+        )
+        return {int(row[0]) for row in self._query("erg-computers", sql)}
+
+    def _keys_in(self, session_ids):
+        keys = []
+        table = _table(self.ch)
+        for chunk in hub_scorecard._chunks(session_ids):
+            marks = ",".join(str(int(session)) for session in chunk)
+            sql = (
+                f"SELECT DISTINCT lower(hex(call_key)) FROM {table} FINAL "
+                f"WHERE session IN ({marks}) AND is_deleted = 0"
+            )
+            keys.extend(bytes.fromhex(row[0]) for row in self._query("erg-keys", sql))
+        return keys
+
+    def _touches_pending(self, db, session_ids, pending=None):
+        computers, sessions = pending if pending is not None else self.meta.pending_touch(db)
+        if not computers and not sessions:
+            return False
+        if sessions.intersection(session_ids):
+            return True
+        if not computers:
+            return False
+        for session in session_ids:
+            copies = {
+                row[0]
+                for row in db.execute(
+                    "SELECT computer FROM session_copies WHERE session=?", (session,)
+                )
+            }
+            if copies & computers or self._call_computers(session) & computers:
+                return True
+        return False
+
+    def _closing_groups(self, db, cutoff, pending):
+        """Groups grown from expired calls and old unsettled jobs.
+
+        A group that reaches an open job, a recent call, or a computer with an
+        unresolved pending batch is left shut, including every part the walk found.
+        """
+        done = set()
+        dead = set()
+        groups = []
+
+        def walk(seed):
+            stack = [seed]
+            done.add(seed)
+            claimed = {seed}
+            jobs = set()
+            sessions = set()
+            blocked = False
+
+            def push(node):
+                if node in dead:
+                    stack.append(node)
+                elif node not in done:
+                    done.add(node)
+                    claimed.add(node)
+                    stack.append(node)
+
+            while stack and not blocked:
+                node = stack.pop()
+                if node in dead:
+                    blocked = True
+                    break
+                kind, value = node
+                if kind == "j":
+                    row = db.execute(
+                        "SELECT record FROM hub_jobs WHERE job_id=?", (value,)
+                    ).fetchone()
+                    if row is None or _open(json.loads(row[0]), cutoff):
+                        blocked = True
+                    else:
+                        jobs.add(value)
+                        record = json.loads(row[0])
+                        for link in record["sessions"]:
+                            name = (link["tool"], link["session"])
+                            found = db.execute(
+                                "SELECT id FROM sessions WHERE tool=? AND session=?", name
+                            ).fetchone()
+                            push(("s", found[0]) if found else ("n", name))
+                elif kind == "n":
+                    for (job_id,) in db.execute(
+                        "SELECT job_id FROM hub_job_sessions WHERE tool=? AND session=?", value
+                    ):
+                        push(("j", job_id))
+                else:
+                    if self._session_is_recent(value, cutoff) or self._touches_pending(
+                        db, (value,), pending
+                    ):
+                        blocked = True
+                        continue
+                    sessions.add(value)
+                    tool, session = db.execute(
+                        "SELECT tool,session FROM sessions WHERE id=?", (value,)
+                    ).fetchone()
+                    for (job_id,) in db.execute(
+                        "SELECT job_id FROM hub_job_sessions WHERE tool=? AND session=?",
+                        (tool, session),
+                    ):
+                        push(("j", job_id))
+                    parent = db.execute(
+                        "SELECT parent FROM sessions WHERE id=?", (value,)
+                    ).fetchone()[0]
+                    if parent is not None:
+                        push(("s", parent))
+                    for (child,) in db.execute("SELECT id FROM sessions WHERE parent=?", (value,)):
+                        push(("s", child))
+                    for other in self._shared_sessions(value):
+                        push(("s", other))
+            if blocked:
+                dead.update(claimed)
+                done.difference_update(claimed)
+            else:
+                groups.append((tuple(sorted(jobs)), tuple(sorted(sessions))))
+
+        for session in self._expired_sessions(cutoff):
+            seed = ("s", session)
+            if seed not in done and seed not in dead:
+                walk(seed)
+        for job_id, raw in db.execute(
+            "SELECT job_id,record FROM hub_jobs "
+            "WHERE job_id NOT IN (SELECT job_id FROM closed_jobs) ORDER BY job_id"
+        ):
+            node = ("j", job_id)
+            if node not in done and node not in dead and not _open(json.loads(raw), cutoff):
+                walk(node)
+        return groups
+
+    def _ready(self, db, job_ids, session_ids, cutoff):
+        if job_ids and _holds(db, job_ids, cutoff):
+            return False
+        if any(self._session_is_recent(session, cutoff) for session in session_ids):
+            return False
+        has_calls = bool(session_ids) and self._has_calls(session_ids)
+        return bool(_unsettled(db, job_ids) or has_calls)
+
+    def _grew(self, db, job_ids, session_ids):
+        sessions = set(session_ids)
+        if (
+            _job_reaches_outside(db, job_ids, sessions)
+            or _other_job(db, job_ids, session_ids)
+            or _named_with_other(db, job_ids)
+            or _family_outside(db, sessions)
+        ):
+            return True
+        for session in session_ids:
+            if any(other not in sessions for other in self._shared_sessions(session)):
+                return True
+        return False
+
+    def _group_figures(self, db, job_ids, session_ids, card):
+        saving = tuple(sorted(_unsettled(db, job_ids)))
+        source = _HybridCalls(self.ch, db, card)
+        chosen = set(session_ids)
+        jobs = {job["job_id"]: job for job in hub_scorecard._records_for(db, job_ids)}
+        selected = {job_id: (job["agent"], job["model"]) for job_id, job in jobs.items()}
+        direct = {}
+        for job_id, job in jobs.items():
+            for link in job["sessions"]:
+                direct.setdefault((link["tool"], link["session"]), []).append(job_id)
+        usage = hub_scorecard._Usage(
+            db,
+            source.names,
+            direct,
+            jobs,
+            selected,
+            {},
+            settled=hub_scorecard._settled_in(db, job_ids),
+            per_job=True,
+            source=source,
+        )
+        linked = hub_scorecard._linked_sessions(db, direct, selected)
+        visible = {number: owners for number, owners in linked.items() if number in chosen}
+        for number in chosen:
+            visible.setdefault(number, [])
+        usage.read(visible)
+        figures, ambiguous = usage._figures(saving)
+        return figures, ambiguous, tuple(usage.late)
+
+    def _delete_sessions(self, session_ids):
+        table = _table(self.ch)
+        for chunk in hub_scorecard._chunks(session_ids):
+            marks = ",".join(str(int(session)) for session in chunk)
+            self.ch.command(
+                f"DELETE FROM {table} WHERE session IN ({marks}) SETTINGS mutations_sync = 1"
+            )
+
+    def _sweep_closed_calls(self):
+        """Drop ClickHouse rows whose keys were closed before a delete could finish."""
+        with self.meta.readonly() as db:
+            keys = [row[0] for row in db.execute("SELECT key FROM closed_calls")]
+        table = _table(self.ch)
+        for chunk in hub_scorecard._chunks(keys):
+            listed = ",".join(f"toFixedString(unhex('{key.hex()}'),32)" for key in chunk)
+            self.ch.command(
+                f"DELETE FROM {table} WHERE call_key IN ({listed}) SETTINGS mutations_sync = 1"
+            )
+
+    def _close_one(self, job_ids, session_ids, cutoff, card):
+        with self._pair_lock.acquire():
+            with self.meta.write() as db:
+                if not self.meta.closing_state(db)["enabled"]:
+                    return False
+                if self._touches_pending(db, session_ids):
+                    return False
+                if not self._ready(db, job_ids, session_ids, cutoff) or self._grew(
+                    db, job_ids, session_ids
+                ):
+                    return False
+                figures, ambiguous, late = self._group_figures(db, job_ids, session_ids, card)
+                keys = self._keys_in(session_ids)
+                self.meta.settle_closed_group(db, figures, ambiguous, keys, late)
+            if session_ids:
+                self._delete_sessions(session_ids)
+        return True
+
     def close_expired(self, now, card=None, *, stop=None):
-        raise NotImplementedError("HybridStore.close_expired is implemented in Job 6")
+        """Settle groups whose calls are all older than 90 days, then delete those calls."""
+        if not hub_fields.whole(now, -(2**63)):
+            raise HubError(400, "bad_request")
+        active = card or self._card or hub_prices.load()
+        cutoff = now - RETENTION_SECONDS
+        with self._pair_lock.acquire():
+            self._sweep_closed_calls()
+        closed = 0
+        while True:
+            if stop is not None and stop.is_set():
+                return closed
+            with self.meta.readonly() as snap:
+                if not self.meta.closing_state(snap)["enabled"]:
+                    return closed
+                pending = self.meta.pending_touch(snap)
+                groups = [
+                    group
+                    for group in self._closing_groups(snap, cutoff, pending)
+                    if self._ready(snap, group[0], group[1], cutoff)
+                ]
+            if not groups:
+                return closed
+            progressed = 0
+            for job_ids, session_ids in groups:
+                if stop is not None and stop.is_set():
+                    return closed + progressed
+                progressed += self._close_one(job_ids, session_ids, cutoff, active)
+            closed += progressed
+            if not progressed:
+                return closed
+
+    def _check_daily_clock(self, snap, *, wall, monotonic, start_wall, start_monotonic):
+        state = self.meta.closing_state(snap)
+        if not state["enabled"]:
+            return "disabled"
+        for reading in (wall, monotonic, start_wall, start_monotonic):
+            if (
+                isinstance(reading, bool)
+                or not isinstance(reading, (int, float))
+                or not math.isfinite(reading)
+            ):
+                return "clock_invalid"
+        drift = wall - (start_wall + (monotonic - start_monotonic))
+        if drift > CLOCK_TOLERANCE_SECONDS:
+            return "clock_ahead"
+        if drift < -CLOCK_TOLERANCE_SECONDS:
+            return "clock_behind"
+        now = _safe_wall_seconds(wall)
+        if now is None:
+            return "clock_invalid"
+        if state["last_run_at"] is not None and now < state["last_run_at"]:
+            return "clock_before_last_run"
+        newest = self._newest_call_ts(now)
+        if newest is None:
+            return "no_calls"
+        if now - newest > MAX_NEWEST_CALL_AGE:
+            return "newest_call_too_old"
+        return None
+
+    def _newest_call_ts(self, now):
+        sql = (
+            f"SELECT max(ts) FROM {_table(self.ch)} FINAL WHERE ts <= {int(now)} AND is_deleted = 0"
+        )
+        return _tsv_int(self._query("erg-max-ts", sql))
 
     def run_daily_closing(
         self, *, now, monotonic, start_wall, start_monotonic, card=None, stop=None
     ):
-        raise NotImplementedError("HybridStore.run_daily_closing is implemented in Job 6")
+        """Run one scheduled closing pass after the clock and closing switch check."""
+        with self.meta.readonly() as snap:
+            reason = self._check_daily_clock(
+                snap,
+                wall=now,
+                monotonic=monotonic,
+                start_wall=start_wall,
+                start_monotonic=start_monotonic,
+            )
+        if reason is not None:
+            with self.meta.write() as db:
+                self.meta.record_closing_skip(db, _safe_wall_seconds(now), reason)
+            return dict(ran=False, closed=0, skip_reason=reason)
+        wall_seconds = _safe_wall_seconds(now)
+        closed = self.close_expired(wall_seconds, card, stop=stop)
+        stopped = stop is not None and stop.is_set()
+        if stopped and not closed:
+            return dict(ran=False, closed=0, skip_reason="stopped")
+        with self.meta.write() as db:
+            if closed:
+                self.meta.record_closing_run(db, wall_seconds, closed)
+            if not self.meta.closing_state(db)["enabled"]:
+                self.meta.record_closing_skip(db, wall_seconds, "disabled")
+                return dict(ran=bool(closed), closed=closed, skip_reason="disabled")
+            if not closed:
+                self.meta.record_closing_run(db, wall_seconds, closed)
+        return dict(ran=True, closed=closed, skip_reason="stopped" if stopped else None)
+
+    def _call_bounds(self, session_ids):
+        total = 0
+        oldest = None
+        table = _table(self.ch)
+        for chunk in hub_scorecard._chunks(session_ids):
+            marks = ",".join(str(int(session)) for session in chunk)
+            sql = (
+                f"SELECT count(), min(ts) FROM {table} FINAL "
+                f"WHERE session IN ({marks}) AND is_deleted = 0"
+            )
+            count_text, minimum = self._query("erg-bounds", sql)[0]
+            total += int(count_text)
+            if minimum not in ("", "\\N") and (oldest is None or int(minimum) < oldest):
+                oldest = int(minimum)
+        return total, oldest
+
+    def _newest_held_call(self, db, session_ids, cutoff):
+        names = {
+            sid: (tool, session)
+            for sid, tool, session in db.execute("SELECT id,tool,session FROM sessions")
+        }
+        best = None
+        table = _table(self.ch)
+        for chunk in hub_scorecard._chunks(session_ids):
+            marks = ",".join(str(int(session)) for session in chunk)
+            sql = (
+                f"SELECT ts, session, lower(hex(call_key)) FROM {table} FINAL "
+                f"WHERE session IN ({marks}) AND ts >= {int(cutoff)} AND is_deleted = 0"
+            )
+            for ts, session, digest in self._query("erg-newest", sql):
+                tool, name = names[int(session)]
+                candidate = (int(ts), tool, name, digest.lower())
+                if (
+                    best is None
+                    or candidate[0] > best[0]
+                    or (candidate[0] == best[0] and candidate[1:] < best[1:])
+                ):
+                    best = candidate
+        return best
+
+    def _call_pairs(self):
+        sql = (
+            f"SELECT lower(hex(call_key)), session FROM {_table(self.ch)} FINAL "
+            "WHERE is_deleted = 0"
+        )
+        pairs = [
+            (bytes.fromhex(digest), int(session))
+            for digest, session in self._query("erg-pairs", sql)
+        ]
+        pairs.sort()
+        return pairs
+
+    def _groups(self, db):
+        """Every job and session joined by links, parents or shared call keys."""
+        parent = {}
+
+        def add(node):
+            parent.setdefault(node, node)
+
+        def find(node):
+            root = node
+            while parent[root] != root:
+                root = parent[root]
+            while parent[node] != root:
+                parent[node], node = root, parent[node]
+            return root
+
+        def union(left, right):
+            add(left)
+            add(right)
+            left_root, right_root = find(left), find(right)
+            if left_root != right_root:
+                parent[right_root] = left_root
+
+        sessions = {
+            (tool, session): number
+            for number, tool, session in db.execute("SELECT id,tool,session FROM sessions")
+        }
+        for (raw,) in db.execute("SELECT record FROM hub_jobs"):
+            record = json.loads(raw)
+            add(("j", record["job_id"]))
+            for link in record["sessions"]:
+                name = (link["tool"], link["session"])
+                number = sessions.get(name)
+                if number is not None:
+                    union(("j", record["job_id"]), ("s", number))
+                else:
+                    union(("j", record["job_id"]), ("n", name))
+        for session, ancestor in db.execute(
+            "SELECT id,parent FROM sessions WHERE parent IS NOT NULL"
+        ):
+            union(("s", session), ("s", ancestor))
+        previous = None
+        for key, session in self._call_pairs():
+            if previous is not None and previous[0] == key:
+                union(("s", session), ("s", previous[1]))
+            else:
+                add(("s", session))
+            previous = key, session
+        grouped = {}
+        for node in list(parent):
+            grouped.setdefault(find(node), []).append(node)
+        groups = []
+        for nodes in grouped.values():
+            jobs = tuple(sorted(node[1] for node in nodes if node[0] == "j"))
+            linked = tuple(sorted({node[1] for node in nodes if node[0] == "s"}))
+            groups.append((jobs, linked))
+        return groups
+
+    def _group_session_names(self, db, records, session_ids):
+        names = set()
+        for record in records:
+            for link in record["sessions"]:
+                names.add((link["tool"], link["session"]))
+        for chunk in hub_scorecard._chunks(session_ids):
+            marks = ",".join("?" * len(chunk))
+            for tool, session in db.execute(
+                f"SELECT tool,session FROM sessions WHERE id IN ({marks})", chunk
+            ):
+                names.add((tool, session))
+        return sorted(names)
+
+    def _held_group_info(self, db, job_ids, session_ids, cutoff):
+        unsettled = set(_unsettled(db, job_ids))
+        has_calls = bool(session_ids) and self._has_calls(session_ids)
+        if not unsettled and not has_calls:
+            return None
+        records = sorted(
+            hub_scorecard._records_for(db, job_ids), key=lambda record: record["job_id"]
+        )
+        open_jobs = [
+            job for job in records if job["outcome"] not in _TERMINAL or job["finished_at"] is None
+        ]
+        recent_jobs = [
+            job
+            for job in records
+            if job["outcome"] in _TERMINAL
+            and job["finished_at"] is not None
+            and job["finished_at"] >= cutoff
+        ]
+        recent_call = self._newest_held_call(db, session_ids, cutoff) if session_ids else None
+        if not open_jobs and not recent_jobs and recent_call is None:
+            return None
+        call_count, oldest_call = self._call_bounds(session_ids) if session_ids else (0, None)
+        oldest_candidates = []
+        if oldest_call is not None:
+            oldest_candidates.append(oldest_call)
+        for job in records:
+            if job["outcome"] not in _TERMINAL or job["finished_at"] is None:
+                oldest_candidates.append(job["started_at"])
+            elif job["job_id"] in unsettled:
+                oldest_candidates.append(job["finished_at"])
+        oldest_at = min(oldest_candidates) if oldest_candidates else None
+        if oldest_at is None or oldest_at >= cutoff:
+            return None
+        sessions = self._group_session_names(db, records, session_ids)
+        return dict(
+            jobs=list(job_ids),
+            sessions=[dict(tool=tool, session=session) for tool, session in sessions],
+            calls=call_count,
+            oldest_at=oldest_at,
+            held_by=_primary_holder(open_jobs, recent_jobs, recent_call),
+        )
+
+    def _status_snapshot(self, db, now):
+        row = db.execute(
+            "SELECT calls,fresh_in,cache_read,cache_write,out FROM late_calls WHERE id=1"
+        ).fetchone()
+        names = ("late_calls", "late_fresh_in", "late_cache_read", "late_cache_write", "late_out")
+        late = (
+            dict.fromkeys(names, 0)
+            if row is None
+            else dict(zip(names, (row[0], *(int(value) for value in row[1:]))))
+        )
+        cutoff = now - RETENTION_SECONDS
+        held = []
+        for job_ids, session_ids in self._groups(db):
+            info = self._held_group_info(db, job_ids, session_ids, cutoff)
+            if info is not None:
+                held.append(info)
+        held.sort(
+            key=lambda item: (
+                item["oldest_at"],
+                item["jobs"],
+                [(entry["tool"], entry["session"]) for entry in item["sessions"]],
+            )
+        )
+        return {**late, "closing": self.meta.closing_state(db), "held_groups": held}
 
     def status(self, now=None):
-        raise NotImplementedError("HybridStore.status is implemented in Job 6")
+        """Late-call totals, closing state, and groups held open for more than 90 days."""
+        current = math.floor(time.time()) if now is None else now
+        if not hub_fields.whole(current, -(2**63)):
+            raise HubError(400, "bad_request")
+        with self._pair_lock.acquire():
+            with self.meta.readonly() as db:
+                return self._status_snapshot(db, current)
 
     def health(self):
         ch_ok = self.ch.ping()

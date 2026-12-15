@@ -381,6 +381,10 @@ class ClickHouseClient:
         raw = self.request(body=body, params=merged or None).decode("utf-8")
         return [line.split("\t") for line in raw.splitlines() if line]
 
+    def command(self, sql: str) -> None:
+        """Run one statement that returns no rows, such as a synchronous DELETE."""
+        self.request(body=sql.encode("utf-8"))
+
     def query_calls(self, where_sql: str, *, include_deleted: bool = False) -> List[CallRow]:
         cols = ",".join(CALLS_COLUMNS)
         predicate = where_sql if include_deleted else f"({where_sql}) AND is_deleted = 0"
