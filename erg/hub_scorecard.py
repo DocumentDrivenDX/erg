@@ -117,7 +117,9 @@ def _finish_row(row, cost):
 class _Usage:
     """Add up usage for the selected jobs."""
 
-    def __init__(self, db, names, direct, jobs, selected, rows, settled=(), per_job=False):
+    def __init__(
+        self, db, names, direct, jobs, selected, rows, settled=(), per_job=False, source=None
+    ):
         self.db = db
         self.names = names
         self.direct = direct
@@ -126,6 +128,7 @@ class _Usage:
         self.rows = rows
         self.settled = set(settled)
         self.per_job = per_job
+        self.source = source
         self.costs = (
             defaultdict(hub_prices.Total) if per_job else {key: hub_prices.Total() for key in rows}
         )
@@ -177,42 +180,59 @@ class _Usage:
                 shared_sessions.append(session)
         # A settled job keeps the figures saved when it closed.
         for chunk in _chunks(unsettled_alone):
-            marks = ",".join("?" * len(chunk))
-            for session, model, group, calls, *sums in self.db.execute(
-                "SELECT session,model,price_group,calls,fresh_in,cache_read,cache_write,out,"
-                f"cache_write_5m,cache_write_1h FROM session_totals WHERE session IN ({marks})",
-                chunk,
-            ):
-                self.add(linked[session][0], self.names.models[model], group, calls, sums)
-        for chunk in _chunks(settled_alone):
-            marks = ",".join("?" * len(chunk))
-            # Already saved. A later call in this session is dropped, so count it now.
-            for calls, fresh_in, cache_read, cache_write, out in self.db.execute(
-                "SELECT calls,fresh_in,cache_read,cache_write,out FROM session_totals "
-                f"WHERE session IN ({marks})",
-                chunk,
-            ):
-                self.add_late(calls, fresh_in, cache_read, cache_write, out)
-        seen = set()
-        for sessions, clause in ((alone_sessions, " AND apart=1"), (shared_sessions, "")):
-            for chunk in _chunks(sessions):
+            if self.source is None:
                 marks = ",".join("?" * len(chunk))
-                cursor = self.db.execute(
-                    f"SELECT DISTINCT session,key FROM calls WHERE session IN ({marks}){clause}",
+                totals = self.db.execute(
+                    "SELECT session,model,price_group,calls,fresh_in,cache_read,cache_write,out,"
+                    f"cache_write_5m,cache_write_1h FROM session_totals WHERE session IN ({marks})",
                     chunk,
                 )
-                while True:
-                    rows = cursor.fetchmany(500)
-                    if not rows:
-                        break
-                    for session, key in rows:
-                        if key in seen:
-                            continue
-                        ranked = self.names.ranked(self.names.copies(key))
-                        # A copy that does not count leaves the call to the sessions where one does.
-                        if any(copy["session"] == session for copy in ranked):
-                            seen.add(key)
-                            self.read_call(ranked)
+            else:
+                totals = self.source.alone_totals(chunk)
+            for session, model, group, calls, *sums in totals:
+                self.add(linked[session][0], self.names.models[model], group, calls, sums)
+        for chunk in _chunks(settled_alone):
+            # Already saved. A later call in this session is dropped, so count it now.
+            if self.source is None:
+                marks = ",".join("?" * len(chunk))
+                late_rows = self.db.execute(
+                    "SELECT calls,fresh_in,cache_read,cache_write,out FROM session_totals "
+                    f"WHERE session IN ({marks})",
+                    chunk,
+                )
+            else:
+                late_rows = self.source.late_totals(chunk)
+            for calls, fresh_in, cache_read, cache_write, out in late_rows:
+                self.add_late(calls, fresh_in, cache_read, cache_write, out)
+        seen = set()
+
+        def take(session, key, copies):
+            if key in seen:
+                return
+            ranked = self.names.ranked(copies)
+            # A copy that does not count leaves the call to the sessions where one does.
+            if any(copy["session"] == session for copy in ranked):
+                seen.add(key)
+                self.read_call(ranked)
+
+        for sessions, apart_only in ((alone_sessions, True), (shared_sessions, False)):
+            for chunk in _chunks(sessions):
+                if self.source is None:
+                    clause = " AND apart=1" if apart_only else ""
+                    marks = ",".join("?" * len(chunk))
+                    cursor = self.db.execute(
+                        f"SELECT DISTINCT session,key FROM calls WHERE session IN ({marks}){clause}",
+                        chunk,
+                    )
+                    while True:
+                        rows = cursor.fetchmany(500)
+                        if not rows:
+                            break
+                        for session, key in rows:
+                            take(session, key, self.names.copies(key))
+                else:
+                    for session, key in self.source.call_keys(chunk, apart_only=apart_only):
+                        take(session, key, self.source.copies(key))
 
     def claim(self, session):
         """Return the nearest listed session's jobs, and whether this session is listed."""
@@ -329,9 +349,15 @@ class _Usage:
         return rows, ambiguous
 
     def review_price(self, copy):
-        saved = self.db.execute(
-            "SELECT low,high FROM review_prices WHERE call=?", (copy["id"],)
-        ).fetchone()
+        if "call_key" in copy:
+            saved = self.db.execute(
+                "SELECT low,high FROM review_prices WHERE call_key=? AND computer=?",
+                (copy["call_key"], copy["computer"]),
+            ).fetchone()
+        else:
+            saved = self.db.execute(
+                "SELECT low,high FROM review_prices WHERE call=?", (copy["id"],)
+            ).fetchone()
         if saved is not None:
             return Decimal(saved[0]), Decimal(saved[1])
         seen = [
@@ -450,7 +476,7 @@ def job_usage(db, saving, sessions, card, group):
     return (*usage._figures(saving), tuple(usage.late))
 
 
-def _report(db, start, end, card):
+def _report(db, start, end, card, source=None):
     records = _decode(raw for (raw,) in db.execute("SELECT record FROM hub_jobs"))
     jobs = {job["job_id"]: job for job in records}
     selected = {
@@ -471,7 +497,8 @@ def _report(db, start, end, card):
         for link in job["sessions"]:
             direct[link["tool"], link["session"]].append(job_id)
     settled = {job_id for (job_id,) in db.execute("SELECT job_id FROM closed_jobs")}
-    usage = _Usage(db, hub_calls.Names(db, card), direct, jobs, selected, rows, settled=settled)
+    names = source.names if source is not None else hub_calls.Names(db, card)
+    usage = _Usage(db, names, direct, jobs, selected, rows, settled=settled, source=source)
     _add_saved(db, usage)
     usage.read(_linked_sessions(db, direct, selected))
     _add_ambiguous(db, usage)
@@ -484,15 +511,19 @@ def _report(db, start, end, card):
     }
 
 
-def scorecard(db, start, end, card=None):
-    """Read all four inputs under one SQLite snapshot."""
+def scorecard(db, start, end, card=None, source=None):
+    """Read work, sessions and closing rows under one snapshot.
+
+    `source`, when set, supplies call totals from another store. The SQLite path
+    keeps reading `session_totals` and `calls` on `db`.
+    """
     if not hub_fields.whole(start, -(2**63)) or not hub_fields.whole(end, -(2**63)) or start >= end:
         raise HubError(400, "bad_request")
     card = card or hub_prices.load()
     if db.in_transaction:
-        return _report(db, start, end, card)
+        return _report(db, start, end, card, source)
     db.execute("BEGIN")
     try:
-        return _report(db, start, end, card)
+        return _report(db, start, end, card, source)
     finally:
         db.rollback()

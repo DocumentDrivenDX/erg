@@ -14,7 +14,15 @@ import weakref
 import zlib
 from contextlib import contextmanager
 
-from . import delivery_protocol, hub_calls, hub_clickhouse, hub_fields, hub_meta, hub_prices
+from . import (
+    delivery_protocol,
+    hub_calls,
+    hub_clickhouse,
+    hub_fields,
+    hub_meta,
+    hub_prices,
+    hub_scorecard,
+)
 from .hub_fields import HubError
 
 _KINDS = hub_calls.KINDS
@@ -395,6 +403,213 @@ def _get_pair_lock(meta_path, ch_client):
         return lock
 
 
+class _CardNames:
+    """Model and computer maps for ranking, without the session_totals tier latch."""
+
+    def __init__(self, db, card):
+        self.card = card
+        self.models = dict(db.execute("SELECT id,name FROM models"))
+        self.computers = dict(db.execute("SELECT id,machine FROM computers"))
+
+    ranked = hub_calls.Names.ranked
+    group = hub_calls.Names.group
+
+
+def _named_copy(row, models):
+    copy = _row_to_copy(row)
+    copy["model_id"] = row.model
+    copy["model"] = models[row.model]
+    copy["call_key"] = row.call_key
+    return copy
+
+
+def _tier_sql(models, card):
+    prompt = (
+        "ifNull(fresh_in,toUInt64(0))+ifNull(cache_read,toUInt64(0))"
+        "+ifNull(cache_write,toUInt64(0))"
+    )
+    arms = []
+    for mid, name in sorted(models.items()):
+        thresholds = hub_prices.thresholds(name, card)
+        if not thresholds:
+            continue
+        steps = "+".join(f"({prompt}>{_sql_num(threshold)})" for threshold in thresholds)
+        arms.append(f"model={int(mid)},{steps}")
+    if not arms:
+        return "toUInt8(0)"
+    return "multiIf(" + ",".join(arms) + ",0)"
+
+
+def _sql_num(value):
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    if isinstance(value, int):
+        return str(value)
+    return repr(value)
+
+
+def _apart0_sql(database, table, sessions, models, computers, card):
+    """FINAL aggregate of ordinary copies, one winning row per call, then by price group."""
+    marks = ",".join(str(int(session)) for session in sessions)
+    order = sorted(computers.items(), key=lambda item: item[1])
+    if order:
+        ids = ",".join(str(int(cid)) for cid, _name in order)
+        ranks = ",".join(str(index) for index in range(len(order)))
+        rank = f"transform(computer,[{ids}],[{ranks}],toUInt32(1000000))"
+    else:
+        rank = "toUInt32(0)"
+    if models:
+        known = " AND model IN (" + ",".join(str(int(mid)) for mid in models) + ")"
+    else:
+        known = " AND 0"
+    counted = (
+        "usage_kind IS NULL OR usage_kind=0 OR fresh_in IS NULL OR cache_read IS NULL "
+        "OR cache_write IS NULL OR out IS NULL"
+    )
+    unknown = "fresh_in IS NULL OR cache_read IS NULL OR cache_write IS NULL OR out IS NULL"
+    split_ok = (
+        "cache_write_5m IS NOT NULL AND cache_write_1h IS NOT NULL "
+        "AND cache_write_5m+cache_write_1h=cache_write"
+    )
+    score = f"tuple(isNotNull(out),ifNull(out,toUInt64(0)),ts,toInt64(1000000)-toInt64({rank}))"
+    zero = "toUInt64(0)"
+    return (
+        "SELECT session,model,price_group,count() AS calls,"
+        f"sum(if(unknown,{zero},ifNull(fresh_in,{zero}))) AS fresh_in,"
+        f"sum(if(unknown,{zero},ifNull(cache_read,{zero}))) AS cache_read,"
+        f"sum(if(unknown,{zero},ifNull(cache_write,{zero}))) AS cache_write,"
+        f"sum(if(unknown,{zero},ifNull(out,{zero}))) AS out,"
+        f"sum(if(unknown OR NOT split_ok,{zero},ifNull(cache_write_5m,{zero}))) AS cache_write_5m,"
+        f"sum(if(unknown OR NOT split_ok,{zero},ifNull(cache_write_1h,{zero}))) AS cache_write_1h "
+        "FROM ("
+        "SELECT session,model,"
+        f"if({unknown},toInt32(-1),toInt32({_tier_sql(models, card)}*4+"
+        f"(ifNull(cache_read,{zero})>0)*2+(ifNull(cache_write,{zero})>0))) AS price_group,"
+        "fresh_in,cache_read,cache_write,out,cache_write_5m,cache_write_1h,"
+        f"({unknown}) AS unknown,({split_ok}) AS split_ok "
+        "FROM ("
+        "SELECT argMax(session,sk) AS session,argMax(model,sk) AS model,"
+        "argMax(fresh_in,sk) AS fresh_in,argMax(cache_read,sk) AS cache_read,"
+        "argMax(cache_write,sk) AS cache_write,argMax(out,sk) AS out,"
+        "argMax(cache_write_5m,sk) AS cache_write_5m,argMax(cache_write_1h,sk) AS cache_write_1h "
+        "FROM ("
+        "SELECT call_key,session,model,fresh_in,cache_read,cache_write,out,"
+        f"cache_write_5m,cache_write_1h,{score} AS sk "
+        f"FROM {database}.{table} FINAL "
+        f"WHERE is_deleted=0 AND apart=0 AND session IN ({marks}){known} AND ({counted})"
+        ") GROUP BY call_key"
+        ") "
+        ") GROUP BY session,model,price_group ORDER BY session,model,price_group"
+    )
+
+
+def _apart0_groups(rows, sessions, models, computers, card):
+    """Same groups as `_apart0_sql`, from already-merged FINAL rows."""
+    wanted = {int(session) for session in sessions}
+    by_key = {}
+    for row in rows:
+        if row.is_deleted or row.apart or row.session not in wanted or row.model not in models:
+            continue
+        copy = _named_copy(row, models)
+        if not _is_counted(copy):
+            continue
+        by_key.setdefault(row.call_key, []).append(copy)
+    names = _CardNames.__new__(_CardNames)
+    names.card = card
+    names.models = models
+    names.computers = computers
+    totals = {}
+    for copies in by_key.values():
+        ranked = names.ranked(copies)
+        if not ranked:
+            continue
+        best = ranked[0]
+        group, sums = names.group(best)
+        slot = totals.setdefault(
+            (best["session"], best["model_id"], group), [0, *([0] * len(sums))]
+        )
+        slot[0] += 1
+        for index, amount in enumerate(sums):
+            slot[index + 1] += amount
+    return [(*key, *sums) for key, sums in sorted(totals.items())]
+
+
+def _copies_where(database, table, sessions, apart_only):
+    marks = ",".join(str(int(session)) for session in sessions)
+    apart = " AND apart=1" if apart_only else ""
+    return (
+        f"call_key IN (SELECT DISTINCT call_key FROM {database}.{table} FINAL "
+        f"WHERE session IN ({marks}){apart} AND is_deleted=0)"
+    )
+
+
+class _HybridCalls:
+    """ClickHouse FINAL reads for one meta.db snapshot."""
+
+    def __init__(self, ch, db, card):
+        self.ch = ch
+        self.db = db
+        self.card = card
+        self.names = _CardNames(db, card)
+        self._bucket = {}
+
+    def alone_totals(self, sessions):
+        if not sessions:
+            return []
+        payload = {
+            "sessions": [int(session) for session in sessions],
+            "models": [[int(mid), name] for mid, name in self.names.models.items()],
+            "computers": [[int(cid), name] for cid, name in self.names.computers.items()],
+        }
+        comment = "/*erg-apart0 " + json.dumps(payload, separators=(",", ":")) + "*/"
+        sql = comment + _apart0_sql(
+            self.ch.database,
+            self.ch.table,
+            sessions,
+            self.names.models,
+            self.names.computers,
+            self.card,
+        )
+        rows = self.ch.query_tsv(sql, params=hub_clickhouse.FINAL_READ_PARAMS)
+        return [tuple(int(field) for field in row) for row in rows]
+
+    def late_totals(self, sessions):
+        return [row[3:8] for row in self.alone_totals(sessions)]
+
+    def call_keys(self, sessions, apart_only):
+        self._bucket = {}
+        if not sessions:
+            return []
+        payload = {
+            "sessions": [int(session) for session in sessions],
+            "apart": bool(apart_only),
+        }
+        comment = "/*erg-copies " + json.dumps(payload, separators=(",", ":")) + "*/"
+        where = comment + _copies_where(self.ch.database, self.ch.table, sessions, apart_only)
+        rows = self.ch.query_calls(where)
+        wanted = set(payload["sessions"])
+        bucket = {}
+        pairs = []
+        seen = set()
+        for row in rows:
+            bucket.setdefault(row.call_key, []).append(_named_copy(row, self.names.models))
+        self._bucket = bucket
+        for key, copies in bucket.items():
+            for copy in copies:
+                if copy["session"] not in wanted:
+                    continue
+                if apart_only and copy["apart"] != 1:
+                    continue
+                pair = (copy["session"], key)
+                if pair not in seen:
+                    seen.add(pair)
+                    pairs.append(pair)
+        return pairs
+
+    def copies(self, key):
+        return self._bucket[key]
+
+
 class HybridStore:
     """HubStore combining ClickHouse calls storage with tiny SQLite meta.db."""
 
@@ -414,6 +629,7 @@ class HybridStore:
                 computer_ids = self.meta.pending_computers(rdb)
             for cid in computer_ids:
                 self._recover_computer(cid, card=self._card, raise_on_error=False)
+            self._adopt_card(self._card or hub_prices.load())
 
     def _fetch_copies(self, keys):
         by_key = {}
@@ -1076,8 +1292,40 @@ class HybridStore:
     def delivery_status(self, machine, generation):
         return self.meta.delivery_status(machine, generation)
 
+    def _adopt_card(self, card):
+        """Move stored tier boundaries and fill review prices the new card can name.
+
+        Ordinary call prices are computed at read time. A review price is saved once, so a
+        model that gains a rate only shows up after the next startup, matching the SQLite store.
+        """
+        with self.meta.write() as db:
+            for name, tiers in db.execute("SELECT name,tiers FROM models"):
+                current = json.dumps(hub_prices.thresholds(name, card))
+                if tiers != current:
+                    db.execute("UPDATE models SET tiers=? WHERE name=?", (current, name))
+            id_to_model = dict(db.execute("SELECT id,name FROM models"))
+            reviewer = next(
+                (mid for mid, name in id_to_model.items() if name == hub_prices.REVIEWER), None
+            )
+            if reviewer is None or not hub_prices.compared_with_parents(hub_prices.REVIEWER, card):
+                return
+            rows = [
+                row
+                for row in self.ch.query_calls(f"model = {int(reviewer)}")
+                if row.model == reviewer
+            ]
+            by_computer = {}
+            for row in rows:
+                by_computer.setdefault(row.computer, set()).add(row.session)
+            for computer, sessions in by_computer.items():
+                self._refresh_reviews(db, computer, sessions, id_to_model, card)
+
     def scorecard(self, start, end, card=None):
-        raise NotImplementedError("HybridStore.scorecard is implemented in Job 5")
+        active = card or self._card or hub_prices.load()
+        with self._pair_lock.acquire():
+            with self.meta.readonly() as db:
+                source = _HybridCalls(self.ch, db, active)
+                return hub_scorecard.scorecard(db, start, end, active, source=source)
 
     def close_expired(self, now, card=None, *, stop=None):
         raise NotImplementedError("HybridStore.close_expired is implemented in Job 6")
