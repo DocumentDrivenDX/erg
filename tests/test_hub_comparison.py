@@ -15,9 +15,19 @@ from pathlib import Path
 from unittest.mock import patch
 
 import hub_reference
+from test_hub_scorecard import ScorecardClickHouse
 from test_hub_store import TS, accept, batch, call, job, review, wire_machine
 
-from erg import delivery_protocol, hub_calls, hub_fields, hub_prices, hub_scorecard, hub_store
+from erg import (
+    delivery_protocol,
+    hub_calls,
+    hub_fields,
+    hub_hybrid,
+    hub_meta,
+    hub_prices,
+    hub_scorecard,
+    hub_store,
+)
 
 SEQUENCES = int(os.environ.get("ERG_HUB_SEQUENCES", "60"))
 FIRST = int(os.environ.get("ERG_HUB_FIRST_SEQUENCE", "0"))
@@ -68,8 +78,11 @@ def price_card(boundary, dearer, haiku):
 class Sequence:
     """One random history, applied to both stores step by step."""
 
-    def __init__(self, test, number, directory):
+    def __init__(self, test, number, directory, hybrid=False):
         self.test = test
+        self.hybrid = hybrid
+        self.ch = None
+        self.hub = None
         self.random = random.Random(number)
         self.seen = Counter()
         self.prices = Path(directory) / "prices.json"
@@ -89,8 +102,37 @@ class Sequence:
         self.close()
         self.prices.write_text(json.dumps(price_card(*self.card)))
         self.old = hub_reference.connect(self.paths[0])
-        hub_store.initialize(self.paths[1])
-        self.new = hub_store.connect(self.paths[1])
+        if not self.hybrid:
+            hub_store.initialize(self.paths[1])
+            self.new = hub_store.connect(self.paths[1])
+            return
+        if self.ch is None:
+            self.ch = ScorecardClickHouse()
+        self.hub = hub_hybrid.HybridStore(self.paths[1], self.ch)
+        self.hub.initialize()
+        self.new = self.hub
+
+    def _accept_batch(self, raw, computer, generation):
+        if not self.hybrid:
+            return accept(self.new, raw, machine=computer, generation=generation)
+        remote = wire_machine(computer)
+        return self.hub.accept_batch(
+            raw,
+            delivery_protocol.digest(raw),
+            enrollment=remote,
+            machine=remote,
+            generation=generation,
+        )
+
+    def _accept_work(self, records):
+        if not self.hybrid:
+            return hub_store.accept_work(self.new, records)
+        return self.hub.accept_work(records)
+
+    def read_scorecard(self, start, end):
+        if self.hybrid:
+            return self.hub.scorecard(start, end)
+        return hub_scorecard.scorecard(self.new, start, end)
 
     def close(self):
         for db in (self.old, self.new):
@@ -195,7 +237,7 @@ class Sequence:
                 machine=wire_machine(computer),
                 generation=generation,
             ),
-            lambda: accept(self.new, raw, machine=computer, generation=generation),
+            lambda: self._accept_batch(raw, computer, generation),
         )
 
     def usage(self):
@@ -268,7 +310,7 @@ class Sequence:
             )
         reply = self.both(
             lambda: hub_reference.accept_work(self.old, records),
-            lambda: hub_store.accept_work(self.new, records),
+            lambda: self._accept_work(records),
         )
         if isinstance(reply, dict):
             self.jobs[number] = job
@@ -309,7 +351,7 @@ class Sequence:
     def check(self):
         for start, end in ((TS, TS + 60), (TS, TS + 25), (TS + 25, TS + 60)):
             old = hub_reference.scorecard(self.old, start, end)
-            new = hub_scorecard.scorecard(self.new, start, end)
+            new = self.read_scorecard(start, end)
             # Compare the encoded form too: 1 and 1.0 are equal in Python and differ on the wire.
             self.test.assertEqual(old, new)
             self.test.assertEqual(json.dumps(old), json.dumps(new))
@@ -318,6 +360,8 @@ class Sequence:
         self.check_reviews()
 
     def check_totals(self):
+        if self.hybrid:
+            return
         stored = {
             tuple(row[:3]): tuple(row[3:])
             for row in self.new.execute("SELECT * FROM session_totals")
@@ -330,6 +374,9 @@ class Sequence:
             (machine, uid): json.loads(price)
             for machine, uid, price in self.old.execute("SELECT * FROM hub_review_prices")
         }
+        if self.hybrid:
+            self._check_hybrid_reviews(old)
+            return
         stored = self.new.execute(
             "SELECT m.machine,c.key,p.low,p.high,p.models FROM review_prices p "
             "JOIN calls c ON c.id=p.call JOIN computers m ON m.id=c.computer"
@@ -357,6 +404,46 @@ class Sequence:
         self.seen["review_provisional"] += waiting[0]
         self.seen["review_without_parent"] += waiting[1] or 0
 
+    def _check_hybrid_reviews(self, old):
+        tools = {"x": "codex", "c": "claude"}
+        expected = {
+            (machine, hub_calls.call_key(tools[uid[0]], uid)): price
+            for (machine, uid), price in old.items()
+        }
+        with self.hub.meta.readonly() as db:
+            stored = db.execute(
+                "SELECT m.machine,p.call_key,p.low,p.high,p.models FROM review_prices p "
+                "JOIN computers m ON m.id=p.computer"
+            )
+            new = {
+                (machine, key): dict(low=low, high=high, models=json.loads(models))
+                for machine, key, low, high, models in stored
+            }
+            self.test.assertEqual(expected, new)
+            seen = self.old.execute("SELECT model FROM hub_review_models ORDER BY model").fetchall()
+            names = db.execute(
+                "SELECT name FROM review_models JOIN models ON id=model ORDER BY name"
+            ).fetchall()
+            self.test.assertEqual(seen, names)
+            reviewer = db.execute("SELECT id FROM models WHERE name=?", (REVIEWER,)).fetchone()
+            saved = set(db.execute("SELECT call_key,computer FROM review_prices"))
+            parents = {
+                (session, computer): parent
+                for session, computer, parent in db.execute(
+                    "SELECT session,computer,parent FROM session_copies"
+                )
+            }
+        waiting = []
+        if reviewer is not None:
+            for row in self.ch.query_calls(f"model = {reviewer[0]}"):
+                if row.model == reviewer[0] and (row.call_key, row.computer) not in saved:
+                    waiting.append(row)
+        self.seen["review_saved"] += len(new)
+        self.seen["review_provisional"] += len(waiting)
+        self.seen["review_without_parent"] += sum(
+            parents.get((row.session, row.computer)) is None for row in waiting
+        )
+
     def plant_overflow(self):
         """Put one job's token sum past a signed 64-bit integer, on both stores."""
         session = "00000000-0000-4000-8000-00000000ff01"
@@ -382,13 +469,15 @@ class Sequence:
         )
         reply = self.both(
             lambda: hub_reference.accept_work(self.old, [owned]),
-            lambda: hub_store.accept_work(self.new, [owned]),
+            lambda: self._accept_work([owned]),
         )
         self.test.assertIsInstance(reply, dict)
         self.seen["huge"] += 1
 
     def settle(self):
         """Close far in the future, then show that closed calls cannot change the totals."""
+        if self.hybrid:
+            return
         windows = ((TS, TS + 60), (TS, TS + 25), (TS + 25, TS + 60))
         before = [hub_scorecard.scorecard(self.new, *window) for window in windows]
         now = TS + 1000 + hub_store.RETENTION_SECONDS
@@ -493,6 +582,13 @@ class HubComparisonTest(unittest.TestCase):
             with self.subTest(sequence=number), tempfile.TemporaryDirectory() as directory:
                 seen += self.compare(number, directory)
         self.assertEqual([case for case in CASES if not seen[case]], [])
+
+    def test_random_histories_match_the_hybrid_store(self):
+        seen = Counter()
+        for number in range(FIRST, FIRST + SEQUENCES):
+            with self.subTest(sequence=number), tempfile.TemporaryDirectory() as directory:
+                seen += self.compare(number, directory, hybrid=True)
+        self.assertEqual([case for case in CASES if case != "closed" and not seen[case]], [])
 
     def test_two_sessions_and_a_hand_price_survive_shared_helpers(self):
         """One job's two sessions count each winning call once, at a hand price.
@@ -614,8 +710,10 @@ class HubComparisonTest(unittest.TestCase):
                 sequence.check()
                 self.assertEqual(sequence.seen["review_saved"], 1)
 
-    def compare(self, number, directory):
-        with self.settings(directory), closing(Sequence(self, number, directory)) as sequence:
+    def compare(self, number, directory, hybrid=False):
+        with self.settings(directory), closing(
+            Sequence(self, number, directory, hybrid)
+        ) as sequence:
             for _ in range(STEPS):
                 sequence.step()
             if number == 0:
@@ -628,6 +726,7 @@ class HubComparisonTest(unittest.TestCase):
         prices = str(Path(directory) / "prices.json")
         with patch.dict(os.environ, ERG_PRICE_LEDGER=prices), patch.object(
             hub_store.shutil, "disk_usage"
-        ) as disk:
+        ) as disk, patch.object(hub_meta.shutil, "disk_usage") as meta_disk:
             disk.return_value.free = hub_store.MIN_FREE_BYTES
+            meta_disk.return_value.free = hub_meta.MIN_FREE_BYTES
             yield
