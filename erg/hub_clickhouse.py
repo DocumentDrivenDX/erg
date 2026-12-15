@@ -85,6 +85,17 @@ def _ident(name: str) -> str:
     return name
 
 
+def _backup_label(label: str) -> str:
+    if (
+        not isinstance(label, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,180}", label)
+        or ".." in label
+        or label.endswith("/")
+    ):
+        raise ValueError(f"invalid ClickHouse backup label: {label!r}")
+    return label
+
+
 def _query_id(value: str) -> str:
     if not isinstance(value, str) or not _QUERY_ID.fullmatch(value):
         raise ValueError(f"invalid ClickHouse query_id: {value!r}")
@@ -384,6 +395,90 @@ class ClickHouseClient:
     def command(self, sql: str) -> None:
         """Run one statement that returns no rows, such as a synchronous DELETE."""
         self.request(body=sql.encode("utf-8"))
+
+    def backup_table(self, label: str) -> None:
+        """Online BACKUP of the calls table onto the server's backups disk."""
+        self.command(
+            f"BACKUP TABLE {self.database}.{self.table} TO Disk('backups', '{_backup_label(label)}')"
+        )
+
+    def restore_table_as(self, label: str, stage: str) -> None:
+        """Restore calls into a new table, leaving the live table in place."""
+        self.command(
+            f"RESTORE TABLE {self.database}.{self.table} AS {self.database}.{_ident(stage)} "
+            f"FROM Disk('backups', '{_backup_label(label)}')"
+        )
+
+    def exchange_tables(self, left: str, right: str) -> None:
+        """Atomically swap two table names in this database."""
+        self.command(
+            f"EXCHANGE TABLES {self.database}.{_ident(left)} AND {self.database}.{_ident(right)}"
+        )
+
+    def rename_table(self, old: str, new: str) -> None:
+        self.command(f"RENAME TABLE {self.database}.{_ident(old)} TO {self.database}.{_ident(new)}")
+
+    def drop_table(self, name: str) -> None:
+        self.command(f"DROP TABLE IF EXISTS {self.database}.{_ident(name)}")
+
+    def table_exists(self, name: str) -> bool:
+        rows = self.query_tsv(
+            "SELECT count() FROM system.tables "
+            f"WHERE database = '{self.database}' AND name = '{_ident(name)}'"
+        )
+        return bool(rows) and rows[0][0] not in ("", "0", "\\N")
+
+    def parts_bytes(self) -> int:
+        """Bytes in active calls parts, used as the backup size estimate."""
+        rows = self.query_tsv(
+            "SELECT sum(bytes_on_disk) FROM system.parts "
+            f"WHERE database = '{self.database}' AND table = '{self.table}' AND active"
+        )
+        if not rows or rows[0][0] in ("", "\\N"):
+            return 0
+        return int(rows[0][0])
+
+    def calls_progress(self) -> tuple:
+        """Live call count and newest timestamp. Empty is (0, 0)."""
+        rows = self.query_tsv(
+            f"SELECT count(), max(ts) FROM {self.database}.{self.table} FINAL WHERE is_deleted = 0"
+        )
+        if not rows:
+            return 0, 0
+        count = int(rows[0][0] or 0)
+        newest = 0 if len(rows[0]) < 2 or rows[0][1] in ("", "\\N") else int(rows[0][1])
+        return count, newest
+
+    def calls_are_newer(self, stage: str, closed_keys: Sequence[bytes]) -> bool:
+        """True when a live call is ahead of the restored stage table.
+
+        A live key missing from the stage is not newer when that key is already
+        in the backup's closed_calls, matching the SQLite hub comparison.
+        """
+        stage_name = _ident(stage)
+        live = f"{self.database}.{self.table}"
+        staged = f"{self.database}.{stage_name}"
+        changed = (
+            f"SELECT 1 FROM {live} AS l FINAL INNER JOIN {staged} AS b FINAL "
+            "ON b.call_key = l.call_key AND b.computer = l.computer "
+            "WHERE l.is_deleted = 0 AND b.is_deleted = 0 AND ("
+            "l.generation > b.generation OR "
+            "(l.generation = b.generation AND l.revision > b.revision) OR "
+            "(l.generation = b.generation AND l.revision = b.revision "
+            "AND l.content_hash != b.content_hash)) LIMIT 1"
+        )
+        if self.query_tsv(changed):
+            return True
+        missing = (
+            f"SELECT lower(hex(l.call_key)) FROM {live} AS l FINAL "
+            f"WHERE l.is_deleted = 0 AND (l.call_key, l.computer) NOT IN ("
+            f"SELECT call_key, computer FROM {staged} FINAL WHERE is_deleted = 0)"
+        )
+        closed = {key.hex() for key in closed_keys}
+        for row in self.query_tsv(missing):
+            if row and row[0].lower() not in closed:
+                return True
+        return False
 
     def query_calls(self, where_sql: str, *, include_deleted: bool = False) -> List[CallRow]:
         cols = ",".join(CALLS_COLUMNS)

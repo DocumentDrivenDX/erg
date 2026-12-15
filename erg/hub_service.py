@@ -15,7 +15,7 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
-from . import hub_store
+from . import hub_meta, hub_store
 
 KEEP_BACKUPS = 7
 MIN_FREE_BYTES = hub_store.MIN_FREE_BYTES
@@ -41,6 +41,29 @@ REQUIRED_TABLES = frozenset(
     }
 )
 ALLOWED_TABLES = REQUIRED_TABLES | frozenset({"hub_job_sessions", "hub_closing", "sqlite_sequence"})
+META_REQUIRED_TABLES = frozenset(
+    {
+        "models",
+        "sessions",
+        "session_copies",
+        "review_prices",
+        "review_models",
+        "hub_state",
+        "pending_batches",
+        "closed_calls",
+        "closed_jobs",
+        "closed_ambiguous",
+        "late_calls",
+        "computers",
+        "receipts",
+        "hub_jobs",
+        "hub_reviews",
+        "hub_job_sessions",
+        "hub_closing",
+    }
+)
+META_ALLOWED_TABLES = META_REQUIRED_TABLES | frozenset({"sqlite_sequence"})
+HYBRID_BACKUP_DIR = Path.home() / ".local/share/erg-hub/clickhouse/backups"
 _CORRUPT_CODES = frozenset({11, 24, 26})  # SQLITE_CORRUPT, SQLITE_FORMAT, SQLITE_NOTADB
 _BUSY_CODES = frozenset({5, 6})  # SQLITE_BUSY, SQLITE_LOCKED
 
@@ -162,6 +185,10 @@ def _has_table(db, schema, table):
     )
 
 
+def _table_names(db):
+    return {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
 def _validate_open_hub_db(db):
     checks = db.execute("PRAGMA integrity_check").fetchall()
     if checks != [("ok",)]:
@@ -169,12 +196,24 @@ def _validate_open_hub_db(db):
     layout = db.execute("PRAGMA user_version").fetchone()[0]
     if layout != hub_store.LAYOUT:
         raise HubServiceError("file is not a supported hub database version")
-    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    tables = _table_names(db)
     if not (REQUIRED_TABLES <= tables <= ALLOWED_TABLES):
         raise HubServiceError("file does not hold hub store tables")
 
 
-def _verify_hub_db(path):
+def _validate_open_meta_db(db):
+    checks = db.execute("PRAGMA integrity_check").fetchall()
+    if checks != [("ok",)]:
+        raise HubServiceError("hub database failed integrity check")
+    layout = db.execute("PRAGMA user_version").fetchone()[0]
+    if layout != hub_meta.META_LAYOUT:
+        raise HubServiceError("file is not a supported hub database version")
+    tables = _table_names(db)
+    if not (META_REQUIRED_TABLES <= tables <= META_ALLOWED_TABLES):
+        raise HubServiceError("file does not hold hub store tables")
+
+
+def _verify_db(path, validate):
     target = Path(path)
     if not target.is_file():
         raise HubServiceError("hub database file does not exist")
@@ -182,13 +221,40 @@ def _verify_hub_db(path):
         raise HubServiceError("hub database file is empty")
     try:
         with closing(_open_readonly(target)) as db:
-            _validate_open_hub_db(db)
+            validate(db)
     except HubServiceError:
         raise
     except sqlite3.Error as error:
         if _is_busy_error(error):
             raise HubServiceError("hub database is busy") from None
         raise HubServiceError("hub database is invalid or corrupt") from None
+
+
+def _verify_hub_db(path):
+    _verify_db(path, _validate_open_hub_db)
+
+
+def _verify_meta_db(path):
+    _verify_db(path, _validate_open_meta_db)
+
+
+def _is_meta_store(path):
+    """True when path is a hybrid meta.db (layout 4). Does not use _open_readonly.
+
+    Backup's snapshot test patches _open_readonly and treats the first connection
+    as the copy source, so this check opens its own short-lived connection.
+    """
+    try:
+        db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=0.2)
+    except (OSError, sqlite3.Error):
+        return False
+    try:
+        row = db.execute("PRAGMA user_version").fetchone()
+        return row is not None and row[0] == hub_meta.META_LAYOUT
+    except (OSError, sqlite3.Error):
+        return False
+    finally:
+        db.close()
 
 
 def _highest_generation(db):
@@ -205,8 +271,20 @@ def _highest_generation(db):
     return highest
 
 
-def _backup_data_rank(db):
-    """Monotonic real-data progress tuple for ranking backups independently of wall clock."""
+def _meta_highest_generation(db):
+    highest = 0
+    for sql in (
+        "SELECT MAX(generation) FROM computers",
+        "SELECT MAX(generation) FROM receipts",
+        "SELECT MAX(generation) FROM session_copies",
+    ):
+        value = db.execute(sql).fetchone()[0]
+        if value is not None and value > highest:
+            highest = value
+    return highest
+
+
+def _progress_rank(db, calls_count, max_ts, highest):
     delivered = db.execute("SELECT COALESCE(SUM(last - first + 1), 0) FROM receipts").fetchone()[0]
     jobs_count, jobs_rev = db.execute(
         "SELECT COUNT(*), COALESCE(SUM(revision), 0) FROM hub_jobs"
@@ -218,8 +296,6 @@ def _backup_data_rank(db):
     closed_calls = db.execute("SELECT COUNT(*) FROM closed_calls").fetchone()[0]
     late_row = db.execute("SELECT calls FROM late_calls WHERE id=1").fetchone()
     late_calls = late_row[0] if late_row else 0
-    max_gen = _highest_generation(db)
-    calls_count, max_ts = db.execute("SELECT COUNT(*), COALESCE(MAX(ts), 0) FROM calls").fetchone()
     last_run = 0
     if _has_table(db, "main", "hub_closing"):
         run_row = db.execute("SELECT last_run_at FROM hub_closing WHERE id=1").fetchone()
@@ -235,10 +311,20 @@ def _backup_data_rank(db):
         + closed_calls
         + late_calls
     )
-    return [total_progress, max_gen, max_ts, calls_count, last_run]
+    return [total_progress, highest, max_ts, calls_count, last_run]
 
 
-def _online_copy_from_conn(src, dst_path):
+def _backup_data_rank(db):
+    """Monotonic real-data progress tuple for ranking backups independently of wall clock."""
+    calls_count, max_ts = db.execute("SELECT COUNT(*), COALESCE(MAX(ts), 0) FROM calls").fetchone()
+    return _progress_rank(db, calls_count, max_ts, _highest_generation(db))
+
+
+def _meta_rank(db, calls_count, max_ts):
+    return _progress_rank(db, calls_count, max_ts, _meta_highest_generation(db))
+
+
+def _online_copy_from_conn(src, dst_path, *, validate=None, rank=None):
     """Copy an open SQLite database connection into a standalone 0600 file and verify it."""
     _create_private_file(dst_path)
     started_tx = not src.in_transaction
@@ -261,11 +347,11 @@ def _online_copy_from_conn(src, dst_path):
                         pass
             dst.execute("PRAGMA journal_mode=DELETE")
             dst.execute("PRAGMA synchronous=FULL")
-            _validate_open_hub_db(dst)
-            rank = _backup_data_rank(dst)
+            (validate or _validate_open_hub_db)(dst)
+            rank_value = (rank or _backup_data_rank)(dst)
         os.chmod(dst_path, 0o600)
         _fsync_file(dst_path)
-        return rank
+        return rank_value
     except BaseException:
         _unlink_quiet(dst_path)
         _unlink_quiet(Path(str(dst_path) + "-wal"))
@@ -348,11 +434,76 @@ def _entry_key(entry):
     return (tuple(entry["rank"]), entry["seq"])
 
 
+def _is_backup_artifact(path):
+    return path.is_file() or (path.is_dir() and (path / "manifest.json").is_file())
+
+
+def _artifact_sha256(path):
+    if path.is_file():
+        return _file_sha256(path)
+    manifest = path / "manifest.json"
+    if path.is_dir() and manifest.is_file():
+        return _file_sha256(manifest)
+    raise HubServiceError("backup artifact is missing")
+
+
+def _remove_backup(path):
+    if path.is_dir():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
 def _backup_files(backup_dir):
     manifest = _load_manifest(backup_dir)
-    present = [entry for entry in manifest["backups"] if (backup_dir / entry["name"]).is_file()]
+    present = [
+        entry for entry in manifest["backups"] if _is_backup_artifact(backup_dir / entry["name"])
+    ]
     present.sort(key=_entry_key)
     return [backup_dir / entry["name"] for entry in present]
+
+
+def _finish_backup(destination, source, manifest, final_path, rank, keep):
+    """Record one verified artifact and prune older artifacts this tool wrote."""
+    digest = _artifact_sha256(final_path)
+    seq = manifest["seq"] + 1
+    new_entry = {"name": final_path.name, "seq": seq, "sha256": digest, "rank": rank}
+    candidates = []
+    for entry in manifest["backups"]:
+        candidate = destination / entry["name"]
+        if not _is_backup_artifact(candidate) or candidate == final_path:
+            continue
+        # Never prune the live database or any file whose contents were not written by this tool.
+        if _same_file(candidate, source):
+            continue
+        if _artifact_sha256(candidate) != entry["sha256"]:
+            continue
+        candidates.append(entry)
+
+    candidates.sort(key=_entry_key)
+    keep_older = max(0, keep - 1)
+    cut = max(0, len(candidates) - keep_older)
+    to_prune = candidates[:cut]
+    kept_older = candidates[cut:] if keep_older else []
+
+    pruned = []
+    for old in to_prune:
+        old_path = destination / old["name"]
+        if old_path == final_path or _same_file(old_path, source):
+            continue
+        _remove_backup(old_path)
+        pruned.append(str(old_path))
+    if pruned:
+        _fsync_dir(destination)
+
+    kept_entries = sorted([*kept_older, new_entry], key=_entry_key)
+    _save_manifest(destination, {"version": 1, "seq": seq, "backups": kept_entries})
+    return dict(
+        path=str(final_path),
+        backup_dir=str(destination),
+        kept=[str(destination / entry["name"]) for entry in kept_entries],
+        pruned=pruned,
+    )
 
 
 def backup(
@@ -362,6 +513,7 @@ def backup(
     keep=KEEP_BACKUPS,
     min_free_bytes=MIN_FREE_BYTES,
     now=None,
+    clickhouse=None,
 ):
     """Create a checked online copy of hub.db, keep the newest backups, and return details."""
     if keep < 1:
@@ -369,6 +521,15 @@ def backup(
     source = Path(database).resolve()
     if not source.is_file():
         raise HubServiceError("hub database file does not exist")
+    if _is_meta_store(source):
+        return _backup_hybrid(
+            source,
+            backup_dir,
+            clickhouse,
+            keep=keep,
+            min_free_bytes=min_free_bytes,
+            now=now,
+        )
     destination = (
         Path(backup_dir).resolve() if backup_dir is not None else source.parent / "backups"
     )
@@ -386,52 +547,13 @@ def backup(
     tmp_path = destination / f".hub-backup-{uuid.uuid4().hex}.tmp"
     try:
         rank = _online_copy(source, tmp_path)
-        digest = _file_sha256(tmp_path)
         final_path = _unique_path(destination, f"hub-{_timestamp_label(now)}", ".db")
         os.replace(tmp_path, final_path)
         _fsync_dir(destination)
     except BaseException:
         _unlink_quiet(tmp_path)
         raise
-
-    seq = manifest["seq"] + 1
-    new_entry = {"name": final_path.name, "seq": seq, "sha256": digest, "rank": rank}
-    candidates = []
-    for entry in manifest["backups"]:
-        candidate = destination / entry["name"]
-        if not candidate.is_file() or candidate == final_path:
-            continue
-        # Never prune the live database or any file whose contents were not written by this tool.
-        if _same_file(candidate, source):
-            continue
-        if _file_sha256(candidate) != entry["sha256"]:
-            continue
-        candidates.append(entry)
-
-    candidates.sort(key=_entry_key)
-    keep_older = max(0, keep - 1)
-    cut = max(0, len(candidates) - keep_older)
-    to_prune = candidates[:cut]
-    kept_older = candidates[cut:] if keep_older else []
-
-    pruned = []
-    for old in to_prune:
-        old_path = destination / old["name"]
-        if old_path == final_path or _same_file(old_path, source):
-            continue
-        old_path.unlink()
-        pruned.append(str(old_path))
-    if pruned:
-        _fsync_dir(destination)
-
-    kept_entries = sorted([*kept_older, new_entry], key=_entry_key)
-    _save_manifest(destination, {"version": 1, "seq": seq, "backups": kept_entries})
-    return dict(
-        path=str(final_path),
-        backup_dir=str(destination),
-        kept=[str(destination / entry["name"]) for entry in kept_entries],
-        pruned=pruned,
-    )
+    return _finish_backup(destination, source, manifest, final_path, rank, keep)
 
 
 def _acquire_exclusive(database):
@@ -494,7 +616,7 @@ def _inspect_live_state(live_path):
     return "healthy"
 
 
-def _live_has_newer_data_on(db, backup_path):
+def _live_has_newer_data_on(db, backup_path, *, include_calls=True):
     """True if healthy live hub.db (already exclusively locked) has data not in backup_path."""
     queries = (
         (
@@ -563,6 +685,8 @@ def _live_has_newer_data_on(db, backup_path):
         db.execute("ATTACH DATABASE ? AS bak", (backup_path.resolve().as_uri() + "?mode=ro",))
         attached = True
         for sql in queries:
+            if not include_calls and "FROM main.calls " in sql:
+                continue
             if db.execute(sql).fetchone() is not None:
                 return True
         live_late = db.execute(
@@ -660,7 +784,7 @@ def _ensure_target_file(target):
     return True
 
 
-def _preserve_live_store(live_path, live_state, now, lock_conn=None):
+def _preserve_live_store(live_path, live_state, now, lock_conn=None, validate=None, rank=None):
     """Always leave a 0600 copy of an existing live store before replacing it."""
     wal_path = Path(str(live_path) + "-wal")
     if live_state == "missing" and not wal_path.exists():
@@ -668,7 +792,7 @@ def _preserve_live_store(live_path, live_state, now, lock_conn=None):
     label = f"{live_path.name}.before-restore-{_timestamp_label(now)}"
     saved_path = _unique_path(live_path.parent, label, "")
     if lock_conn is not None:
-        _online_copy_from_conn(lock_conn, saved_path)
+        _online_copy_from_conn(lock_conn, saved_path, validate=validate, rank=rank)
     elif live_state == "empty":
         # Preserve the original 0-byte file without opening live_path (closing a second fd
         # on the same inode in this process would drop SQLite's POSIX fcntl exclusive lock).
@@ -694,6 +818,7 @@ def restore(
     discard_newer=False,
     before_swap=None,
     now=None,
+    clickhouse=None,
 ):
     """Restore hub.db from a verified backup, keeping a copy of live and turning closing off.
 
@@ -705,6 +830,15 @@ def restore(
     """
     target = Path(database).resolve()
     source = Path(backup_file).resolve()
+    if source.is_dir():
+        return _restore_hybrid(
+            target,
+            source,
+            clickhouse=clickhouse,
+            discard_newer=discard_newer,
+            before_swap=before_swap,
+            now=now,
+        )
     if _same_file(source, target):
         raise RestoreRefusedError("cannot restore a hub database onto itself")
     _verify_hub_db(source)
@@ -786,7 +920,382 @@ def restore(
 def enable_closing(database):
     """Turn daily closing back on after restore catch-up is complete."""
     target = Path(database).resolve()
-    _verify_hub_db(target)
-    with closing(hub_store.connect(target)) as db:
-        hub_store.set_closing_enabled(db, True)
+    if _is_meta_store(target):
+        _verify_meta_db(target)
+        with closing(hub_meta.connect(target)) as db:
+            db.execute(
+                "INSERT INTO hub_closing(id,enabled) VALUES(1,1) "
+                "ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled"
+            )
+            db.commit()
+    else:
+        _verify_hub_db(target)
+        with closing(hub_store.connect(target)) as db:
+            hub_store.set_closing_enabled(db, True)
     return dict(database=str(target), closing_enabled=True)
+
+
+def _chmod_tree(root):
+    if root.is_symlink():
+        raise HubServiceError("backup contains a symlink")
+    for dirpath, _dirnames, filenames in os.walk(root):
+        current = Path(dirpath)
+        if current.is_symlink():
+            raise HubServiceError("backup contains a symlink")
+        os.chmod(current, 0o700)
+        for name in filenames:
+            path = current / name
+            if path.is_symlink():
+                raise HubServiceError("backup contains a symlink")
+            os.chmod(path, 0o600)
+
+
+def _tree_sha256(root):
+    digest = hashlib.sha256()
+    files = sorted(path for path in root.rglob("*") if path.is_file() and not path.is_symlink())
+    if not files:
+        raise HubServiceError("clickhouse backup is empty")
+    for path in files:
+        digest.update(path.relative_to(root).as_posix().encode())
+        digest.update(b"\0")
+        digest.update(_file_sha256(path).encode())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _calls_label_ok(label, bundle_dir):
+    stem, slash, tail = label.partition("/")
+    if slash != "/" or tail != "calls" or not stem.startswith("hub-") or ".." in label:
+        return False
+    if not all(char.isalnum() or char in "._-" for char in stem[4:]):
+        return False
+    try:
+        return (bundle_dir.parent / label).resolve() == (bundle_dir / "calls").resolve()
+    except OSError:
+        return False
+
+
+def _write_bundle_manifest(bundle_dir, calls_label):
+    payload = {
+        "calls_label": calls_label,
+        "calls_sha256": _tree_sha256(bundle_dir / "calls"),
+        "meta_sha256": _file_sha256(bundle_dir / "meta.db"),
+        "version": 1,
+    }
+    path = bundle_dir / "manifest.json"
+    _create_private_file(path)
+    with open(path, "wb") as stream:
+        stream.write((json.dumps(payload, sort_keys=True) + "\n").encode())
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.chmod(path, 0o600)
+
+
+def _load_bundle(bundle_dir):
+    path = bundle_dir / "manifest.json"
+    if not path.is_file():
+        raise HubServiceError("backup manifest is invalid")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise HubServiceError("backup manifest is invalid") from None
+    if (
+        not isinstance(data, dict)
+        or data.get("version") != 1
+        or not isinstance(data.get("meta_sha256"), str)
+        or not isinstance(data.get("calls_sha256"), str)
+        or not isinstance(data.get("calls_label"), str)
+        or not _calls_label_ok(data["calls_label"], bundle_dir)
+    ):
+        raise HubServiceError("backup manifest is invalid")
+    meta = bundle_dir / "meta.db"
+    calls = bundle_dir / "calls"
+    if not meta.is_file() or not calls.is_dir():
+        raise HubServiceError("backup manifest is invalid")
+    if _file_sha256(meta) != data["meta_sha256"] or _tree_sha256(calls) != data["calls_sha256"]:
+        raise HubServiceError("backup manifest does not match the bundle")
+    return data
+
+
+def _unique_dir_name(directory, stem):
+    if not (directory / stem).exists():
+        return stem
+    for index in range(1, 10_000):
+        name = f"{stem}-{index:02d}"
+        if not (directory / name).exists():
+            return name
+    raise HubServiceError("could not allocate a unique filename")
+
+
+def _copy_meta(src_path, dst_path, clickhouse):
+    calls_count, max_ts = clickhouse.calls_progress()
+
+    def rank(db):
+        return _meta_rank(db, calls_count, max_ts)
+
+    with closing(_open_readonly(src_path)) as src:
+        return _online_copy_from_conn(src, dst_path, validate=_validate_open_meta_db, rank=rank)
+
+
+def _backup_hybrid(source, backup_dir, clickhouse, *, keep, min_free_bytes, now):
+    """Bundle a ClickHouse calls backup and a meta.db snapshot under backup_dir.
+
+    backup_dir must be the host directory mounted as ClickHouse disk 'backups',
+    because BACKUP TABLE writes the calls artifact there.
+    """
+    if clickhouse is None:
+        raise HubServiceError("clickhouse client is required to back up a hybrid hub")
+    destination = Path(backup_dir).resolve() if backup_dir is not None else HYBRID_BACKUP_DIR
+    _ensure_private_dir(destination)
+    manifest = _load_manifest(destination)
+    needed = _ledger_size(source) + clickhouse.parts_bytes() + min_free_bytes
+    free = shutil.disk_usage(destination).free
+    if free < needed:
+        raise BackupSkippedError(
+            f"backup skipped: {free} bytes free, need at least {needed} bytes "
+            f"(ledger size plus {min_free_bytes} bytes free)"
+        )
+    final_name = _unique_dir_name(destination, f"hub-{_timestamp_label(now)}")
+    tmp_name = f"hubtmp-{uuid.uuid4().hex}"
+    tmp_dir = destination / tmp_name
+    try:
+        tmp_dir.mkdir(mode=0o700)
+        os.chmod(tmp_dir, 0o700)
+        rank = _copy_meta(source, tmp_dir / "meta.db", clickhouse)
+        clickhouse.backup_table(f"{tmp_name}/calls")
+        if not (tmp_dir / "calls").is_dir():
+            raise HubServiceError("clickhouse backup did not write into the bundle")
+        _chmod_tree(tmp_dir / "calls")
+        _write_bundle_manifest(tmp_dir, f"{final_name}/calls")
+        _fsync_dir(tmp_dir)
+        final_path = destination / final_name
+        os.replace(tmp_dir, final_path)
+        _fsync_dir(destination)
+    except BaseException:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    return _finish_backup(destination, source, manifest, final_path, rank, keep)
+
+
+def _inspect_live_meta(live_path):
+    if not live_path.exists():
+        return "missing"
+    if not live_path.is_file():
+        raise RestoreRefusedError("live hub database path is not a regular file")
+    if live_path.stat().st_size == 0:
+        return "empty"
+    try:
+        with closing(_open_readonly(live_path, timeout=0.2)) as db:
+            checks = db.execute("PRAGMA integrity_check").fetchall()
+            if checks != [("ok",)]:
+                return "corrupt"
+            layout = db.execute("PRAGMA user_version").fetchone()[0]
+            tables = _table_names(db)
+            if layout != hub_meta.META_LAYOUT or not (
+                META_REQUIRED_TABLES <= tables <= META_ALLOWED_TABLES
+            ):
+                raise RestoreRefusedError(
+                    "live file is a healthy non-hub database; refusing to overwrite it"
+                )
+    except RestoreRefusedError:
+        raise
+    except sqlite3.Error as error:
+        if _is_corrupt_error(error):
+            return "corrupt"
+        raise RestoreRefusedError("could not inspect live hub database; refusing restore") from None
+    except OSError:
+        raise RestoreRefusedError("could not read live hub database; refusing restore") from None
+    return "healthy"
+
+
+def _closed_keys(meta_path):
+    with closing(_open_readonly(meta_path)) as db:
+        return [row[0] for row in db.execute("SELECT key FROM closed_calls")]
+
+
+def _stage_restored_meta(backup_path, staged_path):
+    with closing(_open_readonly(backup_path)) as src:
+        _online_copy_from_conn(
+            src, staged_path, validate=_validate_open_meta_db, rank=_meta_highest_generation
+        )
+    try:
+        with closing(sqlite3.connect(str(staged_path), timeout=30)) as dst:
+            dst.executescript(hub_meta.SCHEMA)
+            dst.execute(f"PRAGMA user_version={hub_meta.META_LAYOUT}")
+            dst.execute(
+                "INSERT INTO hub_closing(id,enabled) VALUES(1,0) "
+                "ON CONFLICT(id) DO UPDATE SET enabled=0"
+            )
+            dst.commit()
+            dst.execute("PRAGMA journal_mode=DELETE")
+            _validate_open_meta_db(dst)
+            if hub_store.closing_enabled(dst):
+                raise HubServiceError("failed to turn closing off in restored database")
+            highest = _meta_highest_generation(dst)
+        os.chmod(staged_path, 0o600)
+        _fsync_file(staged_path)
+        return highest
+    except BaseException:
+        _unlink_quiet(staged_path)
+        _unlink_quiet(Path(str(staged_path) + "-wal"))
+        _unlink_quiet(Path(str(staged_path) + "-shm"))
+        raise
+
+
+def _install_staged_db(staged_path, target, lock_conn, live_state, validate):
+    if lock_conn is not None:
+        if live_state in ("missing", "empty"):
+            _unlink_quiet(Path(str(target) + "-wal"))
+            _unlink_quiet(Path(str(target) + "-shm"))
+        with closing(_open_readonly(staged_path)) as staged_src:
+            staged_src.backup(lock_conn)
+        lock_conn.execute("PRAGMA main.wal_checkpoint(TRUNCATE)")
+        validate(lock_conn)
+        _unlink_quiet(staged_path)
+        os.chmod(target, 0o600)
+        return
+    _unlink_quiet(Path(str(target) + "-wal"))
+    _unlink_quiet(Path(str(target) + "-shm"))
+    os.replace(staged_path, target)
+
+
+def _drop_stage_quiet(clickhouse, stage):
+    try:
+        clickhouse.drop_table(stage)
+    except Exception:
+        return
+
+
+def _swap_calls(clickhouse, stage):
+    """Point the live calls name at the staged restore. Returns how to undo that."""
+    if clickhouse.table_exists(clickhouse.table):
+        clickhouse.exchange_tables(clickhouse.table, stage)
+        return "exchange"
+    clickhouse.rename_table(stage, clickhouse.table)
+    return "rename"
+
+
+def _undo_calls(clickhouse, stage, how):
+    if how == "exchange":
+        clickhouse.exchange_tables(clickhouse.table, stage)
+    elif how == "rename":
+        clickhouse.rename_table(clickhouse.table, stage)
+
+
+def _restore_refused_newer():
+    raise RestoreRefusedError(
+        "live hub database has newer data than the backup; pass --discard-newer to replace it"
+    )
+
+
+def _restore_hybrid(target, source, *, clickhouse, discard_newer, before_swap, now):
+    """Restore a hybrid bundle without unlinking live calls or meta.db on failure."""
+    if clickhouse is None:
+        raise HubServiceError("clickhouse client is required to restore a hybrid hub")
+    try:
+        target.relative_to(source)
+        inside = True
+    except ValueError:
+        inside = False
+    if inside or target == source:
+        raise RestoreRefusedError("cannot restore a hub database onto itself")
+    info = _load_bundle(source)
+    meta_backup = source / "meta.db"
+    _verify_meta_db(meta_backup)
+    if not target.parent.exists():
+        _ensure_private_dir(target.parent)
+
+    live_state = _inspect_live_meta(target)
+    created_target = False
+    lock_conn = None
+    stage = "calls_restore_" + uuid.uuid4().hex[:12]
+    staged_path = target.parent / f".hub-restore-{uuid.uuid4().hex}.tmp"
+    staged_meta = False
+    staged_ch = False
+    calls_how = None
+    committed = False
+    saved_copy = None
+    highest_generation = None
+    try:
+        if live_state in ("missing", "empty", "healthy"):
+            if live_state == "missing":
+                created_target = _ensure_target_file(target)
+            lock_conn = _acquire_exclusive(target)
+            if _is_empty_db(lock_conn):
+                live_state = "missing" if created_target else "empty"
+            else:
+                try:
+                    _validate_open_meta_db(lock_conn)
+                except HubServiceError:
+                    raise RestoreRefusedError(
+                        "live hub database changed before lock; refusing restore"
+                    ) from None
+                live_state = "healthy"
+                if _live_has_newer_data_on(lock_conn, meta_backup, include_calls=False):
+                    if not discard_newer:
+                        _restore_refused_newer()
+                    live_state = "newer"
+        staged_ch = True
+        clickhouse.restore_table_as(info["calls_label"], stage)
+        if live_state in ("healthy", "newer") and clickhouse.table_exists(clickhouse.table):
+            if clickhouse.calls_are_newer(stage, _closed_keys(meta_backup)):
+                if not discard_newer:
+                    _restore_refused_newer()
+                live_state = "newer"
+        highest_generation = _stage_restored_meta(meta_backup, staged_path)
+        staged_meta = True
+        preserve_conn = lock_conn if live_state in ("healthy", "newer") else None
+        saved_copy = _preserve_live_store(
+            target,
+            live_state,
+            now,
+            lock_conn=preserve_conn,
+            validate=_validate_open_meta_db,
+            rank=_meta_highest_generation,
+        )
+        if before_swap is not None:
+            before_swap(
+                database=target,
+                backup_file=meta_backup,
+                highest_generation=highest_generation,
+            )
+        calls_how = _swap_calls(clickhouse, stage)
+        staged_ch = False
+        _install_staged_db(staged_path, target, lock_conn, live_state, _validate_open_meta_db)
+        staged_meta = False
+        committed = True
+    except BaseException as original:
+        rollback_failed = False
+        if calls_how is not None and not committed:
+            try:
+                _undo_calls(clickhouse, stage, calls_how)
+                staged_ch = True
+            except Exception:
+                rollback_failed = True
+        if staged_ch:
+            _drop_stage_quiet(clickhouse, stage)
+        if staged_meta:
+            _unlink_quiet(staged_path)
+            _unlink_quiet(Path(str(staged_path) + "-wal"))
+            _unlink_quiet(Path(str(staged_path) + "-shm"))
+        if rollback_failed:
+            raise HubServiceError(
+                "restore failed and live ClickHouse calls could not be put back"
+            ) from original
+        raise
+    finally:
+        if lock_conn is not None:
+            lock_conn.close()
+    if calls_how == "exchange":
+        _drop_stage_quiet(clickhouse, stage)
+    _fsync_file(target)
+    _fsync_dir(target.parent)
+    return dict(
+        database=str(target),
+        restored_from=str(source),
+        replaced_copy=str(saved_copy) if saved_copy is not None else None,
+        closing_enabled=False,
+        live_state=live_state,
+        highest_generation=highest_generation,
+    )

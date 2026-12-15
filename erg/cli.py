@@ -215,6 +215,24 @@ def run_collection(a, ap):
                 sampler.join(20)
 
 
+def _hub_clickhouse(args):
+    """ClickHouse client for a hybrid meta.db or a bundle directory. SQLite hub.db skips it."""
+    from pathlib import Path
+
+    from . import hub_service
+    from .hub_clickhouse import DEFAULT_PORT, ClickHouseClient
+
+    bundle = getattr(args, "file", None)
+    database = getattr(args, "database", None)
+    hybrid = (bundle and Path(bundle).is_dir()) or (
+        database and Path(database).is_file() and hub_service._is_meta_store(database)
+    )
+    if not hybrid:
+        return None
+    url = getattr(args, "clickhouse_url", None) or f"http://127.0.0.1:{DEFAULT_PORT}"
+    return ClickHouseClient(url)
+
+
 def _hub_service_cli(args):
     import sqlite3
 
@@ -222,9 +240,16 @@ def _hub_service_cli(args):
 
     try:
         if args.action == "backup":
-            result = hub_service.backup(args.database, args.backup_dir)
+            result = hub_service.backup(
+                args.database, args.backup_dir, clickhouse=_hub_clickhouse(args)
+            )
         elif args.action == "restore":
-            result = hub_service.restore(args.database, args.file, discard_newer=args.discard_newer)
+            result = hub_service.restore(
+                args.database,
+                args.file,
+                discard_newer=args.discard_newer,
+                clickhouse=_hub_clickhouse(args),
+            )
         else:
             result = hub_service.enable_closing(args.database)
     except hub_service.HubServiceError as error:
@@ -250,10 +275,12 @@ def _hub_cli(argv):
     backup_cmd = actions.add_parser("backup")
     backup_cmd.add_argument("--database", required=True)
     backup_cmd.add_argument("--backup-dir")
+    backup_cmd.add_argument("--clickhouse-url")
     restore_cmd = actions.add_parser("restore")
     restore_cmd.add_argument("file")
     restore_cmd.add_argument("--database", required=True)
     restore_cmd.add_argument("--discard-newer", action="store_true")
+    restore_cmd.add_argument("--clickhouse-url")
     closing_cmd = actions.add_parser("closing")
     closing_actions = closing_cmd.add_subparsers(dest="closing_action", required=True)
     closing_on = closing_actions.add_parser("on")
