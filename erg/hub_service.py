@@ -2,7 +2,8 @@
 
 This module manages hub.db only. access.db (resync marking and token revocations)
 is not built yet; restore exposes a ``before_swap`` hook where access.db will run
-before hub.db is replaced.
+before hub.db is replaced. Hybrid install, upgrade, and removal write files through
+hub_install and do not start the host.
 """
 
 import hashlib
@@ -15,7 +16,7 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
-from . import hub_meta, hub_store
+from . import hub_install, hub_meta, hub_store
 
 KEEP_BACKUPS = 7
 MIN_FREE_BYTES = hub_store.MIN_FREE_BYTES
@@ -1299,3 +1300,23 @@ def _restore_hybrid(target, source, *, clickhouse, discard_newer, before_swap, n
         live_state=live_state,
         highest_generation=highest_generation,
     )
+
+
+def install(**kwargs):
+    """Write hybrid install files. Does not enable units or start ClickHouse."""
+    return hub_install.install(**kwargs)
+
+
+def upgrade(**kwargs):
+    """Delegate a dry-run or file-only hybrid upgrade to hub_install."""
+    return hub_install.upgrade(**kwargs)
+
+
+def rollback(**kwargs):
+    """Delegate a dry-run or file-only hybrid rollback to hub_install."""
+    return hub_install.rollback(**kwargs)
+
+
+def uninstall(**kwargs):
+    """Delegate hybrid unit removal to hub_install. Data is kept."""
+    return hub_install.uninstall(**kwargs)
