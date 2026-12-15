@@ -1247,7 +1247,8 @@ class HybridIngestTest(unittest.TestCase):
                 {
                     "status": "degraded",
                     "backend": "clickhouse-hybrid",
-                    "clickhouse": True,
+                    "store": "hybrid",
+                    "clickhouse": {"reachable": True, "active_parts": None},
                     "pending_batches": 1,
                     "failed_pending_batches": 1,
                 },

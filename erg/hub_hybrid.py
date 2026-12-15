@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 import struct
 import sys
 import threading
@@ -1919,15 +1920,43 @@ class HybridStore:
             with self.meta.readonly() as db:
                 return self._status_snapshot(db, current)
 
+    def _active_parts(self):
+        """Active parts for the calls table, or None when ClickHouse does not answer."""
+        try:
+            rows = self.ch.query_tsv(
+                "SELECT count() FROM system.parts "
+                f"WHERE database = '{self.ch.database}' AND table = '{self.ch.table}' AND active"
+            )
+        except Exception:
+            return None
+        if not rows or not rows[0] or rows[0][0] in ("", "\\N"):
+            return None
+        try:
+            return int(rows[0][0])
+        except (TypeError, ValueError):
+            return None
+
     def health(self):
-        ch_ok = self.ch.ping()
-        with self.meta.readonly() as db:
-            db.execute("SELECT 1").fetchone()
-            pending_count, failed = self.meta.pending_summary(db)
+        """ClickHouse ping, active part count, and meta.db pending state. Never raises."""
+        try:
+            reachable = bool(self.ch.ping())
+        except Exception:
+            reachable = False
+        parts = self._active_parts() if reachable else None
+        pending_count = 0
+        failed = 0
+        meta_ok = True
+        try:
+            with self.meta.readonly() as db:
+                db.execute("SELECT 1").fetchone()
+                pending_count, failed = self.meta.pending_summary(db)
+        except (sqlite3.Error, OSError):
+            meta_ok = False
         return {
-            "status": "ok" if (ch_ok and pending_count == 0) else "degraded",
+            "status": "ok" if (reachable and meta_ok and pending_count == 0) else "degraded",
             "backend": "clickhouse-hybrid",
-            "clickhouse": ch_ok,
+            "store": "hybrid",
+            "clickhouse": {"reachable": reachable, "active_parts": parts},
             "pending_batches": pending_count,
             "failed_pending_batches": failed,
         }

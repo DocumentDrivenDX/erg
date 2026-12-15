@@ -24,6 +24,7 @@ from erg import (
     delivery_protocol,
     hub_fields,
     hub_http,
+    hub_hybrid,
     hub_send,
     hub_store,
     store,
@@ -409,6 +410,52 @@ class HubAdmissionTest(HubServerCase):
         self.assertEqual(complete["checkpointed"], complete["frames"])
         self.server._record_checkpoint(complete, seq=2)
         self.assertIsNotNone(self.healthz()["last_checkpoint_at"])
+
+    def test_healthz_names_the_sqlite_store_and_keeps_wal_fields(self):
+        status = self.healthz()
+        self.assertEqual(status["status"], "ok")
+        self.assertEqual(status["store"], "sqlite")
+        self.assertIn("wal_bytes", status)
+        self.assertIn("last_checkpoint_at", status)
+        self.assertIn("last_checkpoint_attempt_at", status)
+        self.assertNotIn("clickhouse", status)
+
+    def test_healthz_passes_hybrid_health_through_without_its_own_client(self):
+        class Backend:
+            def initialize(self, card):
+                return None
+
+            def health(self):
+                return {
+                    "status": "degraded",
+                    "backend": "clickhouse-hybrid",
+                    "store": "hybrid",
+                    "clickhouse": {"reachable": False, "active_parts": None},
+                    "pending_batches": 2,
+                    "failed_pending_batches": 1,
+                }
+
+            def close(self):
+                return None
+
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.cert, self.key)
+        server = hub_http.Server(
+            ("127.0.0.1", 0),
+            self.root / "unused-hybrid.db",
+            context,
+            {},
+            backend=Backend(),
+        )
+        self.addCleanup(server.server_close)
+        status = server.status()
+        self.assertEqual(status["store"], "hybrid")
+        self.assertEqual(status["clickhouse"], {"reachable": False, "active_parts": None})
+        self.assertEqual(status["pending_batches"], 2)
+        self.assertEqual(status["failed_pending_batches"], 1)
+        self.assertEqual(status["status"], "degraded")
+        self.assertNotIn("wal_bytes", status)
+        self.assertFalse((self.root / "unused-hybrid.db").exists())
 
     def test_closing_writes_mark_wal_dirty_for_checkpoint(self):
         with self.server._checkpoint_lock:
@@ -912,3 +959,63 @@ class HubWireTest(HubServerCase):
                     self.assertTrue(closed.wait(0.1), "the hub did not shut down cleanly")
                     break
             self.assertTrue(closed.is_set(), "the hub reset the deadline while discarding")
+
+
+class _HealthClickHouse:
+    database = "erg_hub"
+    table = "calls"
+
+    def __init__(self, *, ping=True, parts=None, parts_error=False):
+        self._ping = ping
+        self._parts = parts
+        self._parts_error = parts_error
+        self.parts_queries = 0
+
+    def ping(self):
+        if isinstance(self._ping, BaseException):
+            raise self._ping
+        return bool(self._ping)
+
+    def query_tsv(self, sql, params=None):
+        self.parts_queries += 1
+        if self._parts_error:
+            raise RuntimeError("parts unavailable")
+        if self._parts is None:
+            return []
+        return [[str(self._parts)]]
+
+    def close(self):
+        return None
+
+
+class HybridHealthReportTest(unittest.TestCase):
+    def _store(self, client):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        store = hub_hybrid.HybridStore(Path(temp.name) / "meta.db", client)
+        store.meta.initialize()
+        self.addCleanup(store.close)
+        return store
+
+    def test_reachable_clickhouse_reports_active_parts(self):
+        client = _HealthClickHouse(parts=4)
+        health = self._store(client).health()
+        self.assertEqual(health["store"], "hybrid")
+        self.assertEqual(health["backend"], "clickhouse-hybrid")
+        self.assertEqual(health["status"], "ok")
+        self.assertEqual(health["clickhouse"], {"reachable": True, "active_parts": 4})
+        self.assertEqual(health["pending_batches"], 0)
+        self.assertEqual(client.parts_queries, 1)
+
+    def test_failed_ping_is_degraded_and_does_not_query_parts(self):
+        client = _HealthClickHouse(ping=RuntimeError("down"))
+        health = self._store(client).health()
+        self.assertEqual(health["status"], "degraded")
+        self.assertEqual(health["clickhouse"], {"reachable": False, "active_parts": None})
+        self.assertEqual(client.parts_queries, 0)
+
+    def test_parts_query_failure_stays_reachable_with_null_count(self):
+        client = _HealthClickHouse(parts_error=True)
+        health = self._store(client).health()
+        self.assertEqual(health["status"], "ok")
+        self.assertEqual(health["clickhouse"], {"reachable": True, "active_parts": None})

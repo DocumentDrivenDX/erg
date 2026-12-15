@@ -1316,7 +1316,7 @@ class SQLiteHubStore:
             return status(db, now)
 
     def health(self):
-        return {"status": "ok"}
+        return {"status": "ok", "store": "sqlite"}
 
     def close(self):
         with self._readers_lock:
