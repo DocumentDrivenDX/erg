@@ -296,6 +296,7 @@ def session_row(events: Iterable[Any]) -> Dict[str, Any]:
         surface="cli",
         parent_session=parent or "",
         provider=provider,
+        model=_text(end.get("model")),
         usage_status=usage_status,
     )
     row.update(counts)

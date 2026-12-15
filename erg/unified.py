@@ -13,7 +13,7 @@ VERSION = 1
 FIELDS = {
     "llm": "uid ts tool session project model kind client fresh_in cache_read cache_write out reasoning requester request_id response_id provider duration_ms reported_cost_usd reported_cost_source cache_write_5m cache_write_1h usage_kind",
     "project_context": "uid ts tool session cwd repo",
-    "session": "uid ts last_ts tool session project kind parent_session forked_from surface agent_version provenance provider usage_status orchestrator conversation_id external_session summary_in summary_out summary_cache_read summary_cache_write",
+    "session": "uid ts last_ts tool session project kind parent_session forked_from surface agent_version provenance provider usage_status orchestrator conversation_id external_session summary_in summary_out summary_cache_read summary_cache_write model",
     "source": "uid ts tool files errors installed status linked missing skipped detail",
     "edit": "uid ts tool session project model doc added removed",
     "prompt": "uid ts tool session project model chars words est_tokens origin provenance source_uid",
@@ -132,12 +132,15 @@ def record(db, machine, events):
                     "parent_session",
                 )
                 if not grok_usage_checked(event):
-                    preserved += (
+                    counters = (
                         "summary_in",
                         "summary_out",
                         "summary_cache_read",
                         "summary_cache_write",
                     )
+                    if all(current.get(field) is None for field in counters):
+                        preserved += ("model",)
+                    preserved += counters
                 for field in preserved:
                     if current.get(field) in (None, "") and previous.get(field) is not None:
                         current[field] = previous[field]

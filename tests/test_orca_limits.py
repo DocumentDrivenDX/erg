@@ -367,6 +367,12 @@ class OrcaLimits(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(source, before)
 
+    def test_out_of_range_readings_stay_unknown(self):
+        window = _window(-5, 0, 10**16)
+        (row,) = orca_limits.events({"codex": {"weekly": window}}, TS)
+        for field in ("used_percent", "window_minutes", "resets_at"):
+            self.assertIsNone(row[field], field)
+
     def test_bad_inputs_rejected(self):
         for bad_ts in (None, 0, -1, "x"):
             with self.assertRaises(ValueError):

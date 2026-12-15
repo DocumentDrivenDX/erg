@@ -32,7 +32,15 @@ class PackagedRates(unittest.TestCase):
     def test_snapshot_matches_authored_prices_overrides_and_valuation(self):
         root = Path(__file__).resolve().parents[1]
         card = rates.compile_ledger(root / "catalog/prices.yaml")
+        for entry in card["entries"]:
+            self.assertEqual(entry["price_kind"], "published")
+            self.assertTrue(entry["source"].startswith("https://"))
+            _, prices, selected = rates.compiled(entry["model"], card)
+            self.assertEqual(selected["price_kind"], "published")
+            self.assertEqual(prices[0]["source"], entry["source"])
+        card.pop("_prices")
         extra = json.loads((root / "catalog/rate-overrides.json").read_text())
+        self.assertTrue(all("price_kind" not in entry for entry in extra["entries"]))
         card["entries"].extend(extra.get("entries", []))
         card["aliases"].update(extra.get("aliases", {}))
         if "reviewer_valuation" in extra:

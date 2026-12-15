@@ -216,6 +216,7 @@ class FizeauSessions(unittest.TestCase):
         self.assertEqual(row["provenance"], "reconstructed")
         self.assertEqual(row["parent_session"], PARENT_ID)
         self.assertEqual(row["provider"], "openai")
+        self.assertEqual(row["model"], "fixture-model")
         # Reported input 120 carries this inclusive provider's 30 cached reads
         # and 12 cache writes inside it; both come out of fresh input.
         self.assertEqual(row["summary_in"], 78)
@@ -515,6 +516,7 @@ class FizeauSessions(unittest.TestCase):
         self.addCleanup(db.close)
         row = self.row(fixture_events())
         store.ingest(db, [json.dumps(row)], machine="host")
+        store.ingest(db, [json.dumps(self.row([start_event()]))], machine="host")
         cursor = db.execute(
             "SELECT * FROM sessions WHERE machine='host' AND uid=?",
             (row["uid"],),
@@ -524,6 +526,16 @@ class FizeauSessions(unittest.TestCase):
         for column in store.SESSION_COLS:
             self.assertIn(column, stored)
             self.assertEqual(stored[column], row.get(column), column)
+        fields = ("machine", "project", "tool", "model", "summary_out")
+        self.assertEqual(
+            tuple(stored[field] for field in fields),
+            ("host", "erg-fizeau-demo", "fizeau", "fixture-model", 45),
+        )
+        machine, payload = db.execute(
+            "SELECT machine,payload FROM observations WHERE kind='session'"
+        ).fetchone()
+        self.assertEqual(machine, stored["machine"])
+        self.assertEqual(json.loads(payload)["model"], stored["model"])
         for value in stored.values():
             if isinstance(value, str):
                 for sentinel in PRIVATE_SENTINELS:
