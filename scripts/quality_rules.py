@@ -41,4 +41,9 @@ def permitted_skip(test_id: str, reason: str, platform: str, missing: set[str]) 
             "azure.functions" in missing
             and reason == "central-only Azure Functions SDK unavailable"
         )
+    if (
+        test_id == "test_hub_scorecard.HybridScorecardTest.test_fixture_against_live_clickhouse"
+        and reason == "live ClickHouse"
+    ):
+        return True
     return False
