@@ -27,6 +27,9 @@ class GateDecisions(unittest.TestCase):
         self.assertFalse(permitted_skip(name, "Mach counters require macOS", "darwin", set()))
         self.assertFalse(permitted_skip(name, "TODO", "linux", set()))
         self.assertFalse(permitted_skip("test_new.Feature.test_regression", "TODO", "linux", set()))
+        live = "test_hub_scorecard.HybridScorecardTest.test_fixture_against_live_clickhouse"
+        self.assertTrue(permitted_skip(live, "live ClickHouse", "linux", set()))
+        self.assertFalse(permitted_skip(live, "ClickHouse refused the fixture", "linux", set()))
 
 
 class RealToolControls(unittest.TestCase):

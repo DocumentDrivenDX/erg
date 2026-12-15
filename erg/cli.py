@@ -219,6 +219,24 @@ def run_collection(a, ap):
                 sampler.join(20)
 
 
+def _hub_clickhouse(args):
+    """ClickHouse client for a hybrid meta.db or a bundle directory. SQLite hub.db skips it."""
+    from pathlib import Path
+
+    from . import hub_service
+    from .hub_clickhouse import DEFAULT_PORT, ClickHouseClient
+
+    bundle = getattr(args, "file", None)
+    database = getattr(args, "database", None)
+    hybrid = (bundle and Path(bundle).is_dir()) or (
+        database and Path(database).is_file() and hub_service._is_meta_store(database)
+    )
+    if not hybrid:
+        return None
+    url = getattr(args, "clickhouse_url", None) or f"http://127.0.0.1:{DEFAULT_PORT}"
+    return ClickHouseClient(url)
+
+
 def _hub_service_cli(args):
     import sqlite3
 
@@ -226,9 +244,16 @@ def _hub_service_cli(args):
 
     try:
         if args.action == "backup":
-            result = hub_service.backup(args.database, args.backup_dir)
+            result = hub_service.backup(
+                args.database, args.backup_dir, clickhouse=_hub_clickhouse(args)
+            )
         elif args.action == "restore":
-            result = hub_service.restore(args.database, args.file, discard_newer=args.discard_newer)
+            result = hub_service.restore(
+                args.database,
+                args.file,
+                discard_newer=args.discard_newer,
+                clickhouse=_hub_clickhouse(args),
+            )
         else:
             result = hub_service.enable_closing(args.database)
     except hub_service.HubServiceError as error:
@@ -236,6 +261,51 @@ def _hub_service_cli(args):
         raise SystemExit(1) from None
     except (OSError, sqlite3.Error, ValueError):
         print(f"erg hub {args.action}: hub operation failed", file=sys.stderr)
+        raise SystemExit(1) from None
+    print(json.dumps(result))
+
+
+def _add_layout_flags(parser):
+    parser.add_argument("--root")
+    parser.add_argument("--systemd-dir")
+    parser.add_argument("--quadlet-dir")
+
+
+def _dispatch_hub_install(args, hub_install):
+    layout = dict(
+        root=args.root,
+        systemd_dir=args.systemd_dir,
+        quadlet_dir=args.quadlet_dir,
+    )
+    if args.action == "install":
+        return hub_install.install(
+            image=args.image,
+            venv=args.venv,
+            uid=args.uid,
+            gid=args.gid,
+            runtime=args.runtime,
+            clickhouse_url=args.clickhouse_url,
+            **layout,
+        )
+    if args.action == "upgrade":
+        return hub_install.upgrade(
+            image=args.image,
+            venv=args.venv,
+            dry_run=not args.apply,
+            **layout,
+        )
+    if args.action == "rollback":
+        return hub_install.rollback(dry_run=not args.apply, **layout)
+    return hub_install.uninstall(dry_run=not args.apply, **layout)
+
+
+def _hub_install_cli(args):
+    from . import hub_install
+
+    try:
+        result = _dispatch_hub_install(args, hub_install)
+    except (OSError, ValueError) as error:
+        print("erg hub %s: %s" % (args.action, error), file=sys.stderr)
         raise SystemExit(1) from None
     print(json.dumps(result))
 
@@ -254,14 +324,43 @@ def _hub_cli(argv):
     backup_cmd = actions.add_parser("backup")
     backup_cmd.add_argument("--database", required=True)
     backup_cmd.add_argument("--backup-dir")
+    backup_cmd.add_argument("--clickhouse-url")
     restore_cmd = actions.add_parser("restore")
     restore_cmd.add_argument("file")
     restore_cmd.add_argument("--database", required=True)
     restore_cmd.add_argument("--discard-newer", action="store_true")
+    restore_cmd.add_argument("--clickhouse-url")
     closing_cmd = actions.add_parser("closing")
     closing_actions = closing_cmd.add_subparsers(dest="closing_action", required=True)
     closing_on = closing_actions.add_parser("on")
     closing_on.add_argument("--database", required=True)
+    install_cmd = actions.add_parser(
+        "install", help="write the hybrid layout and units, without starting them"
+    )
+    _add_layout_flags(install_cmd)
+    install_cmd.add_argument("--image")
+    install_cmd.add_argument("--venv")
+    install_cmd.add_argument("--uid", type=int)
+    install_cmd.add_argument("--gid", type=int)
+    install_cmd.add_argument("--clickhouse-url")
+    install_cmd.add_argument("--runtime", choices=("podman", "docker"), default="podman")
+    upgrade_cmd = actions.add_parser(
+        "upgrade", help="plan a digest and venv switch; --apply rewrites unit files only"
+    )
+    _add_layout_flags(upgrade_cmd)
+    upgrade_cmd.add_argument("--image")
+    upgrade_cmd.add_argument("--venv")
+    upgrade_cmd.add_argument("--apply", action="store_true")
+    rollback_cmd = actions.add_parser(
+        "rollback", help="plan a return to the previous unit; --apply rewrites files only"
+    )
+    _add_layout_flags(rollback_cmd)
+    rollback_cmd.add_argument("--apply", action="store_true")
+    uninstall_cmd = actions.add_parser(
+        "uninstall", help="plan unit removal; --apply deletes unit files and keeps data"
+    )
+    _add_layout_flags(uninstall_cmd)
+    uninstall_cmd.add_argument("--apply", action="store_true")
     args = parser.parse_args(argv)
     if args.action == "status":
         from . import hub_store
@@ -278,6 +377,8 @@ def _hub_cli(argv):
         return
     if args.action in ("backup", "restore", "closing"):
         return _hub_service_cli(args)
+    if args.action in ("install", "upgrade", "rollback", "uninstall"):
+        return _hub_install_cli(args)
     try:
         result = hub_send.send(args.config)
     except delivery_client.DeliveryError as error:

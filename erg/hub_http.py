@@ -3,6 +3,7 @@
 import hashlib
 import io
 import ipaddress
+import os
 import re
 import socket
 import sqlite3
@@ -11,11 +12,12 @@ import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import cast
 from urllib.parse import parse_qs, urlsplit
 
 from . import delivery_protocol as wire
-from . import hub_prices, hub_scorecard, hub_store, store
+from . import hub_prices, hub_store, store
 from .hub_fields import BEARER_TOKEN, HubError
 
 ROLES = {
@@ -27,6 +29,12 @@ ROLES = {
 CONNECTIONS = 16
 WAITING_BATCHES = 8  # The other connections stay free for scorecards and work.
 DAILY_CLOSE_INTERVAL = 86400.0
+CHECKPOINT_INTERVAL = 1.0
+CHECKPOINT_WAL_BYTES = 4 * 1024 * 1024
+CHECKPOINT_HARD_WAL_BYTES = 256 * 1024 * 1024
+CHECKPOINT_FALLBACK_INTERVAL = 30.0
+CHECKPOINT_FALLBACK_TIMEOUT_MS = 250
+READ_CACHE_KIB = 16 * 1024
 POST_LIMITS = {"/v1/batches": wire.MAX_BATCH, "/v1/work": 1024 * 1024}
 
 
@@ -156,10 +164,14 @@ class Handler(BaseHTTPRequestHandler):
             self.server.waiting_batches.release()
 
     def _post(self, path, length, grant):
-        if path == "/v1/batches":
-            with self._batch_turn():
-                return self._accept(path, length, grant)
-        return self._accept(path, length, grant)
+        self.server.before_write()
+        try:
+            if path == "/v1/batches":
+                with self._batch_turn():
+                    return self._accept(path, length, grant)
+            return self._accept(path, length, grant)
+        finally:
+            self.server.note_write()
 
     def _accept(self, path, length, grant):
         if path == "/v1/batches":
@@ -180,10 +192,9 @@ class Handler(BaseHTTPRequestHandler):
             work = wire.decode(raw)
             if not isinstance(work, dict) or work.keys() != {"records"}:
                 raise HubError(400, "bad_request")
-            return 200, hub_store.accept_work(self.server.writer, work["records"])
+            return 200, self.server.backend.accept_work(work["records"])
         try:
-            receipt = hub_store.accept_batch(
-                self.server.writer,
+            receipt = self.server.backend.accept_batch(
                 raw,
                 digest,
                 enrollment=grant.enrollment,
@@ -197,25 +208,21 @@ class Handler(BaseHTTPRequestHandler):
         return 202, receipt
 
     def _get(self, path, query, grant):
-        with closing(store.open_readonly(str(self.server.database))) as db:
-            if path == "/v1/delivery/status":
-                row = db.execute(
-                    "SELECT delivered_through FROM computers WHERE machine=? AND generation=?",
-                    (grant.machine, grant.generation),
-                ).fetchone()
-                return 200, dict(
-                    destination_generation=str(grant.generation),
-                    delivered_through=row[0] if row else 0,
-                )
-            params = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=2)
-            if params.keys() != {"from", "to"} or any(
-                len(values) != 1 or not re.fullmatch(r"-?[0-9]{1,19}", values[0])
-                for values in params.values()
-            ):
-                raise HubError(400, "bad_request")
-            return 200, hub_scorecard.scorecard(
-                db, int(params["from"][0]), int(params["to"][0]), self.server.card
+        if path == "/v1/delivery/status":
+            delivered = self.server.backend.delivery_status(grant.machine, grant.generation)
+            return 200, dict(
+                destination_generation=str(grant.generation),
+                delivered_through=delivered,
             )
+        params = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=2)
+        if params.keys() != {"from", "to"} or any(
+            len(values) != 1 or not re.fullmatch(r"-?[0-9]{1,19}", values[0])
+            for values in params.values()
+        ):
+            raise HubError(400, "bad_request")
+        return 200, self.server.backend.scorecard(
+            int(params["from"][0]), int(params["to"][0]), self.server.card
+        )
 
     def _dispatch(self, method):
         try:
@@ -226,7 +233,7 @@ class Handler(BaseHTTPRequestHandler):
             if target.scheme or target.netloc or target.fragment:
                 raise HubError(400, "bad_request")
             if method == "GET" and path == "/healthz" and not target.query:
-                response = 200, {"status": "ok"}
+                response = 200, self.server.status()
             else:
                 role = ROLES.get((method, path))
                 if role is None:
@@ -267,7 +274,7 @@ class Server(ThreadingHTTPServer):
     request_queue_size = 128  # Connections beyond our places wait here.
     close_interval = DAILY_CLOSE_INTERVAL
 
-    def __init__(self, address, database, context, grants):
+    def __init__(self, address, database, context, grants, *, backend=None):
         ip = ipaddress.ip_address(address[0])
         if not ip.is_loopback:
             raise ValueError("hub requires a numeric loopback address")
@@ -282,36 +289,161 @@ class Server(ThreadingHTTPServer):
         self._closing_lock = threading.Lock()
         self._closing_stop = threading.Event()
         self._closing_thread = None
+        self._checkpoint_lock = threading.Lock()
+        self._checkpoint_stop = threading.Event()
+        self._checkpoint_thread = None
+        self._checkpoint_started = False
+        self._write_seq = 1
+        self._checkpointed_seq = 0
+        self._last_checkpoint_at = None
+        self._last_checkpoint_attempt_at = None
+        self._last_fallback_at = -CHECKPOINT_FALLBACK_INTERVAL
         self.start_wall = time.time()
         self.start_monotonic = time.monotonic()
         self.card = hub_prices.load()
-        hub_store.initialize(database, self.card)
+        if backend is None:
+            backend = hub_store.SQLiteHubStore(
+                database,
+                card=self.card,
+                read_cache_kib=READ_CACHE_KIB,
+                autocheckpoint=0,
+                open_readonly=lambda path: store.open_readonly(path, check_same_thread=False),
+            )
+        self.backend = backend
+        self.backend.initialize(self.card)
         super().__init__(address, Handler)
-        # The only writing connection stays open, so closing it never checkpoints a batch.
-        self.writer = hub_store.connect(database)
+        self.writer = getattr(self.backend, "writer", None)
+        self._readers = getattr(self.backend, "_readers", [])
+
+    def readonly(self):
+        return self.backend.readonly()
+
+    def _wal_path(self):
+        return Path(os.path.realpath(self.database) + "-wal")
+
+    def _wal_bytes(self):
+        try:
+            return self._wal_path().stat().st_size
+        except OSError:
+            return 0
+
+    def status(self):
+        info = {"status": "ok", **self.backend.health()}
+        if self.writer is not None:
+            with self._checkpoint_lock:
+                last_checkpoint_at = self._last_checkpoint_at
+                last_checkpoint_attempt_at = self._last_checkpoint_attempt_at
+            return {
+                **info,
+                "wal_bytes": self._wal_bytes(),
+                "last_checkpoint_at": last_checkpoint_at,
+                "last_checkpoint_attempt_at": last_checkpoint_attempt_at,
+            }
+        return info
+
+    def _record_checkpoint(self, result, *, seq=None, truncated=False):
+        busy = bool(result.get("busy") or result.get("state") == "busy")
+        frames = result.get("frames", 0)
+        done = result.get("checkpointed", 0)
+        completed = not busy and (truncated or (frames > 0 and done == frames))
+        with self._checkpoint_lock:
+            self._last_checkpoint_attempt_at = time.time()
+            if completed:
+                self._last_checkpoint_at = self._last_checkpoint_attempt_at
+                if seq is not None:
+                    self._checkpointed_seq = seq
+            elif seq is not None and not busy and frames == 0:
+                self._checkpointed_seq = seq
+
+    def _start_checkpoint_worker(self):
+        if self.writer is None:
+            return
+        with self._checkpoint_lock:
+            if self._checkpoint_stop.is_set():
+                return
+            if self._checkpoint_thread is not None and self._checkpoint_thread.is_alive():
+                return
+            thread = threading.Thread(target=self._checkpoint_loop, daemon=True)
+            self._checkpoint_thread = thread
+            self._checkpoint_started = True
+            thread.start()
+
+    def note_write(self):
+        if self.writer is None:
+            return
+        with self._checkpoint_lock:
+            self._write_seq += 1
+
+    def before_write(self):
+        if self.writer is None:
+            return
+        if self._checkpoint_started and not self._checkpoint_stop.is_set():
+            thread = self._checkpoint_thread
+            if thread is None or not thread.is_alive():
+                self._start_checkpoint_worker()
+        if self._wal_bytes() < CHECKPOINT_HARD_WAL_BYTES:
+            return
+        run_fallback = False
+        now = time.monotonic()
+        with self._checkpoint_lock:
+            if now - self._last_fallback_at >= CHECKPOINT_FALLBACK_INTERVAL:
+                self._last_fallback_at = now
+                seq = self._write_seq
+                run_fallback = True
+        if run_fallback:
+            try:
+                result = hub_store.bounded_checkpoint(
+                    self.database, timeout_ms=CHECKPOINT_FALLBACK_TIMEOUT_MS
+                )
+            except sqlite3.Error:
+                pass
+            else:
+                self._record_checkpoint(result, seq=seq, truncated=True)
+        if self._wal_bytes() >= CHECKPOINT_HARD_WAL_BYTES:
+            raise HubError(503, "unavailable")
+
+    def _checkpoint_loop(self):
+        target = os.path.realpath(self.database)
+        try:
+            with closing(sqlite3.connect(target, timeout=30)) as db:
+                while not self._checkpoint_stop.wait(CHECKPOINT_INTERVAL):
+                    try:
+                        with self._checkpoint_lock:
+                            seq = self._write_seq
+                            dirty = seq != self._checkpointed_seq
+                        if dirty and self._wal_bytes() >= CHECKPOINT_WAL_BYTES:
+                            self._record_checkpoint(store.passive_checkpoint(db), seq=seq)
+                    except (sqlite3.Error, OSError):
+                        pass
+        except (sqlite3.Error, OSError):
+            pass
 
     def close_expired(self, now):
-        """Settle old groups at the price card this process loaded at start.
-
-        The group scan reads its own snapshot. This writer stays behind the write lock.
-        """
+        """Settle old groups at the price card this process loaded at start."""
         with self._closing_lock:
-            return hub_store.close_expired(self.writer, now, self.card)
+            self.before_write()
+            try:
+                return self.backend.close_expired(now, self.card)
+            finally:
+                self.note_write()
 
     def run_daily_closing(self):
         """Run one clock-checked daily closing pass, skipping if one is already running."""
         if not self._closing_lock.acquire(blocking=False):
             return dict(ran=False, closed=0, skip_reason="already_running")
         try:
-            return hub_store.run_daily_closing(
-                self.writer,
-                now=time.time(),
-                monotonic=time.monotonic(),
-                start_wall=self.start_wall,
-                start_monotonic=self.start_monotonic,
-                card=self.card,
-                stop=self._closing_stop,
-            )
+            self.before_write()
+            try:
+                return self.backend.run_daily_closing(
+                    now=time.time(),
+                    monotonic=time.monotonic(),
+                    start_wall=self.start_wall,
+                    start_monotonic=self.start_monotonic,
+                    card=self.card,
+                    stop=self._closing_stop,
+                )
+            finally:
+                self.note_write()
         finally:
             self._closing_lock.release()
 
@@ -322,36 +454,42 @@ class Server(ThreadingHTTPServer):
             except (HubError, sqlite3.Error, OSError):
                 pass
 
-    def _stop_closing(self):
-        stop = getattr(self, "_closing_stop", None)
+    def _stop_background(self, stop_attr, thread_attr):
+        stop = getattr(self, stop_attr, None)
         if stop is not None:
             stop.set()
-        thread = getattr(self, "_closing_thread", None)
+        thread = getattr(self, thread_attr, None)
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join()
 
     def serve_forever(self, poll_interval=0.5):
-        thread = threading.Thread(target=self._closing_loop, daemon=True)
-        self._closing_thread = thread
-        thread.start()
+        closing_thread = threading.Thread(target=self._closing_loop, daemon=True)
+        self._closing_thread = closing_thread
+        closing_thread.start()
+        self._start_checkpoint_worker()
         try:
             super().serve_forever(poll_interval=poll_interval)
         finally:
-            self._stop_closing()
+            self._stop_background("_closing_stop", "_closing_thread")
+            self._stop_background("_checkpoint_stop", "_checkpoint_thread")
 
     def shutdown(self):
-        stop = getattr(self, "_closing_stop", None)
-        if stop is not None:
-            stop.set()
+        for attr in ("_closing_stop", "_checkpoint_stop"):
+            stop = getattr(self, attr, None)
+            if stop is not None:
+                stop.set()
         super().shutdown()
-        self._stop_closing()
+        self._stop_background("_closing_stop", "_closing_thread")
+        self._stop_background("_checkpoint_stop", "_checkpoint_thread")
 
     def server_close(self):
-        self._stop_closing()
+        self._stop_background("_closing_stop", "_closing_thread")
+        self._stop_background("_checkpoint_stop", "_checkpoint_thread")
         super().server_close()
-        writer = getattr(self, "writer", None)
-        if writer is not None:
-            hub_store.close(writer)
+        backend = getattr(self, "backend", None)
+        if backend is not None:
+            backend.close()
+        self.writer = None
 
     def process_request(self, request, client_address):
         self.slots.acquire()  # Every place is freed within its request deadline.

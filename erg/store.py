@@ -684,10 +684,15 @@ def my_identities():
     return [m for m in dict.fromkeys(me) if m]
 
 
-def open_readonly(path=DB_PATH):
+def open_readonly(path=DB_PATH, *, check_same_thread=True):
     """Report reads never initialize or migrate a ledger."""
     from pathlib import Path
 
-    db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+    db = sqlite3.connect(
+        Path(path).resolve().as_uri() + "?mode=ro",
+        uri=True,
+        timeout=30,
+        check_same_thread=check_same_thread,
+    )
     db.execute("PRAGMA query_only=ON")
     return db

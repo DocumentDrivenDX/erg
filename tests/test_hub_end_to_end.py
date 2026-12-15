@@ -24,6 +24,7 @@ from erg import (
     delivery_protocol,
     hub_fields,
     hub_http,
+    hub_hybrid,
     hub_send,
     hub_store,
     store,
@@ -164,6 +165,17 @@ class HubServerCase(unittest.TestCase):
             tls.sendall(raw)
             return stream.readline()
 
+    def healthz(self, port=None):
+        context = ssl.create_default_context(cafile=str(self.cert))
+        with socket.create_connection(
+            ("127.0.0.1", port or self.server.server_port), timeout=3
+        ) as conn:
+            with context.wrap_socket(conn, server_hostname="127.0.0.1") as tls:
+                tls.sendall(b"GET /healthz HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+                with tls.makefile("rb") as stream:
+                    _, body = stream.read().split(b"\r\n\r\n", 1)
+        return json.loads(body)
+
     def edit_config(self, **changes):
         config = json.loads(self.config.read_text())
         self.config.write_text(json.dumps(dict(config, **changes)))
@@ -233,6 +245,225 @@ class HubAdmissionTest(HubServerCase):
         self.server.shutdown()
         self.server.server_close()
         self.assertFalse(wal.exists() and wal.stat().st_size)
+
+    def test_background_checkpoint_and_reused_readonly_connections(self):
+        self.assertEqual(self.server.writer.execute("PRAGMA wal_autocheckpoint").fetchone()[0], 0)
+        self.append(call())
+        self.send()
+        self.work()
+        self.assertEqual(self.score()["calls"], 1)
+        self.assertEqual(len(self.server._readers), 1)
+        self.assertFalse(self.server._readers[0].in_transaction)
+        self.assertEqual(
+            self.server._readers[0].execute("PRAGMA cache_size").fetchone()[0],
+            -hub_http.READ_CACHE_KIB,
+        )
+        checkpointed = threading.Event()
+        real_checkpoint = store.passive_checkpoint
+
+        def record_checkpoint(db):
+            result = real_checkpoint(db)
+            checkpointed.set()
+            return result
+
+        with patch.object(hub_http, "CHECKPOINT_WAL_BYTES", 1), patch.object(
+            store, "passive_checkpoint", side_effect=record_checkpoint
+        ):
+            self.assertTrue(checkpointed.wait(timeout=3))
+        self.server.shutdown()
+        self.server.server_close()
+        self.assertEqual(self.server._readers, [])
+
+    def test_symlinked_database_checkpoints_target_wal_and_reports_status(self):
+        target_dir = self.root / "real"
+        target_dir.mkdir()
+        target = target_dir / "target.db"
+        alias = self.root / "alias.db"
+        alias.symlink_to(target)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.cert, self.key)
+        server = hub_http.Server(
+            ("127.0.0.1", 0),
+            alias,
+            context,
+            {self.dispatcher_token: hub_http.Grant("dispatcher")},
+        )
+        self.addCleanup(server.server_close)
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(server.shutdown)
+        client = delivery_client.HTTPS(
+            "https://127.0.0.1:" + str(server.server_port),
+            lambda: self.dispatcher_token,
+            context=ssl.create_default_context(cafile=str(self.cert)),
+        )
+        with patch.object(hub_http, "CHECKPOINT_INTERVAL", 0.05), patch.object(
+            hub_http, "CHECKPOINT_WAL_BYTES", 1
+        ):
+            client.request(
+                "/v1/work", data=delivery_protocol.encode({"records": [job()]}), expected=200
+            )
+            self.assertFalse(Path(str(alias) + "-wal").exists())
+            self.assertTrue(Path(str(target) + "-wal").is_file())
+            deadline = time.monotonic() + 3
+            status = self.healthz(server.server_port)
+            while status["last_checkpoint_at"] is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+                status = self.healthz(server.server_port)
+        self.assertEqual(status["status"], "ok")
+        self.assertGreater(status["wal_bytes"], 0)
+        self.assertIsNotNone(status["last_checkpoint_at"])
+
+    def test_dead_checkpoint_worker_restarts_on_write_and_runs_bounded_fallback(self):
+        self.append(call("x:seed-wal"))
+        self.send()
+        dead = threading.Thread(target=lambda: None)
+        dead.start()
+        dead.join()
+        self.server._checkpoint_thread = dead
+        seen_before_accept = []
+        real_accept = hub_store.accept_batch
+
+        def record_wal_before_accept(*args, **kwargs):
+            seen_before_accept.append(self.server._wal_bytes())
+            return real_accept(*args, **kwargs)
+
+        self.append(call("x:after-dead"))
+        with patch.object(hub_http, "CHECKPOINT_HARD_WAL_BYTES", 1), patch.object(
+            hub_store, "accept_batch", side_effect=record_wal_before_accept
+        ):
+            self.send()
+        self.assertIsNot(self.server._checkpoint_thread, dead)
+        self.assertTrue(self.server._checkpoint_thread.is_alive())
+        self.assertEqual(seen_before_accept, [0])
+        self.assertIsNotNone(self.healthz()["last_checkpoint_at"])
+
+    def test_pinned_reader_bounds_and_rate_limits_fallback_until_released(self):
+        with closing(store.open_readonly(str(self.hub))) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            self.append(call("x:pinned-1"))
+            self.send()
+            self.assertEqual(self.receipt_count(), 1)
+            with patch.object(hub_http, "CHECKPOINT_HARD_WAL_BYTES", 1), patch.object(
+                hub_http, "CHECKPOINT_FALLBACK_INTERVAL", 60.0
+            ), patch.object(hub_http, "CHECKPOINT_FALLBACK_TIMEOUT_MS", 20):
+                with patch.object(
+                    hub_store, "bounded_checkpoint", wraps=hub_store.bounded_checkpoint
+                ) as fallback:
+                    self.append(call("x:pinned-2"))
+                    with self.assertRaises(delivery_client.DeliveryError) as raised:
+                        self.send()
+                    self.assertEqual(
+                        (raised.exception.code, raised.exception.reason), (503, "unavailable")
+                    )
+                    self.assertEqual(fallback.call_count, 1)
+                    self.assertEqual(self.receipt_count(), 1)
+                    pinned_status = self.healthz()
+                    self.assertGreater(pinned_status["wal_bytes"], 0)
+                    self.assertIsNone(pinned_status["last_checkpoint_at"])
+                    self.assertIsNotNone(pinned_status["last_checkpoint_attempt_at"])
+                    with self.assertRaises(delivery_client.DeliveryError) as work_err:
+                        self.work()
+                    self.assertEqual(
+                        (work_err.exception.code, work_err.exception.reason), (503, "unavailable")
+                    )
+                    self.assertEqual(fallback.call_count, 1)
+                    self.assertEqual(self.receipt_count(), 1)
+            reader.rollback()
+        with self.server._checkpoint_lock:
+            self.server._last_fallback_at = -hub_http.CHECKPOINT_FALLBACK_INTERVAL
+        seen_before_accept = []
+        real_accept = hub_store.accept_batch
+
+        def record_wal_before_accept(*args, **kwargs):
+            seen_before_accept.append(self.server._wal_bytes())
+            return real_accept(*args, **kwargs)
+
+        with patch.object(hub_http, "CHECKPOINT_HARD_WAL_BYTES", 1), patch.object(
+            hub_store, "accept_batch", side_effect=record_wal_before_accept
+        ):
+            self.send()
+        self.assertEqual(self.receipt_count(), 2)
+        self.assertEqual(seen_before_accept, [0])
+        self.assertIsNotNone(self.healthz()["last_checkpoint_at"])
+
+    def test_partial_passive_checkpoint_does_not_advance_last_checkpoint_at(self):
+        self.append(call("x:b1"))
+        self.send()
+        with closing(store.open_readonly(str(self.hub))) as reader:
+            reader.execute("BEGIN")
+            self.assertEqual(reader.execute("SELECT count(*) FROM calls").fetchone()[0], 1)
+            self.append(call("x:b2"))
+            self.send()
+            with closing(sqlite3.connect(os.path.realpath(self.hub), timeout=30)) as ckpt:
+                partial = store.passive_checkpoint(ckpt)
+            self.assertLess(partial["checkpointed"], partial["frames"])
+            self.server._record_checkpoint(partial, seq=2)
+            status = self.healthz()
+            self.assertIsNone(status["last_checkpoint_at"])
+            self.assertIsNotNone(status["last_checkpoint_attempt_at"])
+            reader.rollback()
+        with closing(sqlite3.connect(os.path.realpath(self.hub), timeout=30)) as ckpt:
+            complete = store.passive_checkpoint(ckpt)
+        self.assertEqual(complete["checkpointed"], complete["frames"])
+        self.server._record_checkpoint(complete, seq=2)
+        self.assertIsNotNone(self.healthz()["last_checkpoint_at"])
+
+    def test_healthz_names_the_sqlite_store_and_keeps_wal_fields(self):
+        status = self.healthz()
+        self.assertEqual(status["status"], "ok")
+        self.assertEqual(status["store"], "sqlite")
+        self.assertIn("wal_bytes", status)
+        self.assertIn("last_checkpoint_at", status)
+        self.assertIn("last_checkpoint_attempt_at", status)
+        self.assertNotIn("clickhouse", status)
+
+    def test_healthz_passes_hybrid_health_through_without_its_own_client(self):
+        class Backend:
+            def initialize(self, card):
+                return None
+
+            def health(self):
+                return {
+                    "status": "degraded",
+                    "backend": "clickhouse-hybrid",
+                    "store": "hybrid",
+                    "clickhouse": {"reachable": False, "active_parts": None},
+                    "pending_batches": 2,
+                    "failed_pending_batches": 1,
+                }
+
+            def close(self):
+                return None
+
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.cert, self.key)
+        server = hub_http.Server(
+            ("127.0.0.1", 0),
+            self.root / "unused-hybrid.db",
+            context,
+            {},
+            backend=Backend(),
+        )
+        self.addCleanup(server.server_close)
+        status = server.status()
+        self.assertEqual(status["store"], "hybrid")
+        self.assertEqual(status["clickhouse"], {"reachable": False, "active_parts": None})
+        self.assertEqual(status["pending_batches"], 2)
+        self.assertEqual(status["failed_pending_batches"], 1)
+        self.assertEqual(status["status"], "degraded")
+        self.assertNotIn("wal_bytes", status)
+        self.assertFalse((self.root / "unused-hybrid.db").exists())
+
+    def test_closing_writes_mark_wal_dirty_for_checkpoint(self):
+        with self.server._checkpoint_lock:
+            self.server._checkpointed_seq = self.server._write_seq
+            before_seq = self.server._write_seq
+        self.server.run_daily_closing()
+        with self.server._checkpoint_lock:
+            self.assertGreater(self.server._write_seq, before_seq)
 
 
 class HubWireTest(HubServerCase):
@@ -728,3 +959,63 @@ class HubWireTest(HubServerCase):
                     self.assertTrue(closed.wait(0.1), "the hub did not shut down cleanly")
                     break
             self.assertTrue(closed.is_set(), "the hub reset the deadline while discarding")
+
+
+class _HealthClickHouse:
+    database = "erg_hub"
+    table = "calls"
+
+    def __init__(self, *, ping=True, parts=None, parts_error=False):
+        self._ping = ping
+        self._parts = parts
+        self._parts_error = parts_error
+        self.parts_queries = 0
+
+    def ping(self):
+        if isinstance(self._ping, BaseException):
+            raise self._ping
+        return bool(self._ping)
+
+    def query_tsv(self, sql, params=None):
+        self.parts_queries += 1
+        if self._parts_error:
+            raise RuntimeError("parts unavailable")
+        if self._parts is None:
+            return []
+        return [[str(self._parts)]]
+
+    def close(self):
+        return None
+
+
+class HybridHealthReportTest(unittest.TestCase):
+    def _store(self, client):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        store = hub_hybrid.HybridStore(Path(temp.name) / "meta.db", client)
+        store.meta.initialize()
+        self.addCleanup(store.close)
+        return store
+
+    def test_reachable_clickhouse_reports_active_parts(self):
+        client = _HealthClickHouse(parts=4)
+        health = self._store(client).health()
+        self.assertEqual(health["store"], "hybrid")
+        self.assertEqual(health["backend"], "clickhouse-hybrid")
+        self.assertEqual(health["status"], "ok")
+        self.assertEqual(health["clickhouse"], {"reachable": True, "active_parts": 4})
+        self.assertEqual(health["pending_batches"], 0)
+        self.assertEqual(client.parts_queries, 1)
+
+    def test_failed_ping_is_degraded_and_does_not_query_parts(self):
+        client = _HealthClickHouse(ping=RuntimeError("down"))
+        health = self._store(client).health()
+        self.assertEqual(health["status"], "degraded")
+        self.assertEqual(health["clickhouse"], {"reachable": False, "active_parts": None})
+        self.assertEqual(client.parts_queries, 0)
+
+    def test_parts_query_failure_stays_reachable_with_null_count(self):
+        client = _HealthClickHouse(parts_error=True)
+        health = self._store(client).health()
+        self.assertEqual(health["status"], "ok")
+        self.assertEqual(health["clickhouse"], {"reachable": True, "active_parts": None})

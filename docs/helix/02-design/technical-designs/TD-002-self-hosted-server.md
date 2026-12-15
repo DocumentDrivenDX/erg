@@ -241,18 +241,17 @@ because it has no login. Even on loopback, any program running on the host could
 | Item | Design |
 |---|---|
 | Program | Wheel in its own environment, `~/.local/share/erg-hub/venv-VERSION`; no third-party packages |
-| Data | `hub.db` (usage and jobs) and `access.db` (tokens, revocations, generations) in `~/.local/share/erg-hub/`; folder `0700`, files `0600`, local disk |
-| Service | `~/.config/systemd/user/erg-hub.service`, running as the owner, `Restart=on-failure` |
-| Limits | `MemoryMax=512M`, `CPUQuota=50%`, `Nice=10`, idle disk priority, at most 16 requests at once, of which 8 batches |
-| Address | Private-network address and port given at install; refuses `0.0.0.0` and a port in use |
+| Data | `hub.db` or hybrid `meta.db` in `~/.local/share/erg-hub/`; ClickHouse files in `clickhouse/{data,logs,backups,config.d,users.d}`; folder `0700`, files `0600`, local disk. `access.db` is still the design for tokens and is not built |
+| Service | `~/.config/systemd/user/erg-hub.service` and `erg-hub.slice`, plus `erg-clickhouse.container` (Podman Quadlet) or `erg-clickhouse.service` (Docker), running as the owner, `Restart=on-failure` |
+| Limits | SQLite hub: `MemoryMax=512M`, `CPUQuota=50%`, `Nice=10`, idle disk priority, at most 16 requests at once, of which 8 batches. Hybrid slice: `1536M` (`1350M` ClickHouse + `186M` erg-hub), `CPUQuota=50%` |
+| Address | Hybrid ClickHouse publishes `127.0.0.1:18123` only. The SQLite hub design still refuses `0.0.0.0` for its own port |
 | Disk guard | New data gets 503 below 5 GB free; a backup is skipped, with a warning, unless the ledger's size plus 5 GB is free |
 | Disk budget | Nine times `hub.db` (live, seven backups, one being written) plus 1 GB for the write-ahead log; see ADR-004 |
 
-- **Install:** `erg hub install --bind ADDRESS --port PORT` creates the certificate,
-  database and service, then checks `/healthz`. To run without a login session, the host needs
-  `loginctl enable-linger` once; the installer reports this and does not change it.
-- **Upgrade:** stop, back up, install the new version beside the old one, switch the service,
-  and check health. To roll back, use the old version with that backup.
+- **Install, upgrade, and rollback:** the hybrid commands write files only. See
+  [ClickHouse hybrid files](#clickhouse-hybrid-files). Certificate creation is not built.
+  To run without a login session, the host needs `loginctl enable-linger` once; the installer
+  reports this and does not change it.
 - **Backup:** a daily user timer runs `erg hub backup`. It uses SQLite's online copy of
   `hub.db`, checks the result, and keeps seven. A second computer copies that folder; the
   hub holds no credential for another computer. Backups contain no tokens or keys.
@@ -268,9 +267,57 @@ because it has no login. Even on loopback, any program running on the host could
 - **If `access.db` is lost too**, every token stops working and computers rejoin. The new
   counter starts above the highest generation in `hub.db`. After a rebuild, Dispatcher
   sends jobs before computers resync, so old calls those jobs need are not skipped.
-- **Removal:** `erg hub uninstall` stops and deletes the service and timer, and prints the
-  data folder without deleting it. `erg hub leave` stops a computer sending and deletes its
-  token.
+- **Removal:** `erg hub uninstall` deletes the generated unit files and prints the data
+  folder without deleting it. It does not stop a running service; that `systemctl` line is
+  printed and not run. `erg hub leave` (stop a computer and delete its token) is not built.
+
+### ClickHouse hybrid files
+
+`erg hub install` writes this layout and does not run `systemctl`, `podman`, `docker`,
+`loginctl`, or an image pull. The printed commands are the operator steps. Linger is one of
+those lines; the installer does not change it. Nothing below was started on a host by the
+generator.
+
+- Directories `~/.local/share/erg-hub/clickhouse/{data,logs,backups,config.d,users.d}` are mode
+  `0700`. Generated XML, `install-state.json`, and unit files are mode `0600`.
+- `config.d/no-logs.xml` sets `max_server_memory_usage` to `1150000000`, `mark_cache_size` to
+  `67108864`, `uncompressed_cache_size` to `0`, and removes the system log tables. It sets
+  `listen_host` to `0.0.0.0` because that address is inside the container: the published host
+  port is forwarded to the container interface, and a listen of `127.0.0.1` inside the container
+  would miss it. The unit file publishes `127.0.0.1:18123:8123` and does not contain `0.0.0.0`.
+- `config.d/backups.xml` exposes `/backups/` as disk `backups`. `users.d/loopback.xml` gives the
+  default user an empty password, `<ip>::/0</ip>` (the container network, not the host), and
+  `access_management`. No generated secret is stored. `CLICKHOUSE_SKIP_USER_SETUP=1` keeps the
+  image from inventing a password.
+- The ClickHouse image must be `name@sha256:` plus 64 lowercase hex digits. Podman Quadlet is
+  `~/.config/containers/systemd/erg-clickhouse.container` (`Image=`, `User=uid:gid`,
+  `PublishPort=127.0.0.1:18123:8123`, `MemoryMax=1350M`, `CPUQuota=50%`). Docker writes
+  `~/.config/systemd/user/erg-clickhouse.service` with `--user uid:gid` and
+  `-p 127.0.0.1:18123:8123` instead. Volumes mount data, logs, backups, and the two config
+  directories.
+- `erg-hub.service` uses `MemoryMax=186M`, `Nice=10`, and `Slice=erg-hub.slice`. The slice is
+  `MemoryMax=1536M` and `CPUQuota=50%`. `ExecStart` points at `venv/bin/erg hub serve` with
+  `--clickhouse-url`. `erg hub serve` is not implemented; enabling the unit is an operator step
+  and is not run here.
+- `--clickhouse-url http://127.0.0.1:<port>` skips the `clickhouse/` tree and the ClickHouse
+  unit. The URL must be numeric loopback `http` with no user, password, path, query, or
+  fragment. `localhost` and any non-loopback address are refused.
+- `erg hub upgrade` and `erg hub rollback` are dry runs unless `--apply` is set. Apply only
+  rewrites the unit files and `install-state.json`. The printed plan is: stop `erg-hub`,
+  `erg hub backup`, switch the pinned digest and venv (not pulled), `systemctl --user
+  daemon-reload`, start ClickHouse then `erg-hub`, and check `/healthz`. Rollback restores the
+  previous digest and venv in those files and leaves `clickhouse/data` in place.
+- `erg hub uninstall` is a dry run unless `--apply` is set. Apply deletes the unit files and
+  keeps the data directory.
+
+The host steps that were not run are `loginctl enable-linger <user>`, `systemctl --user
+daemon-reload`, and `systemctl --user enable --now` for `erg-clickhouse.service` and
+`erg-hub.service`. A real start needs rootless Podman or Docker, a user systemd session,
+linger, a digest-pinned `clickhouse/clickhouse-server:24.8` image that is already present
+(this generator does not pull), and a free `127.0.0.1:18123`. Writing the files takes seconds.
+Enabling the units and checking `/healthz` would take about a minute and was not run. That
+check would prove ClickHouse answers on the loopback port and `/healthz` reports the hybrid
+store. It is not the 30-minute load gate.
 
 If the host is lost without a backup, computers can resend the usage they still hold. Jobs,
 reviews and usage from retired computers would be gone.
@@ -287,7 +334,8 @@ reviews and usage from retired computers would be gone.
 | `erg/hub_scorecard.py` | The scorecard query | hub calls and prices, fields |
 | `erg/hub_http.py` | HTTPS routes and limits | hub store, prices, access and scorecard; `store` to open for reading |
 | `erg/hub_send.py` | Local position, saved batch, retry, resync | fields, protocol, `delivery_client` |
-| `erg/hub_service.py` | Install, upgrade, backup, restore, removal | hub store and access |
+| `erg/hub_install.py` | Hybrid directory, config, and user units. Writes files only; does not start the host | Standard library |
+| `erg/hub_service.py` | Backup, restore, closing; install, upgrade, and removal delegated to hub_install | hub store, hub_install, and access when it exists |
 
 These live in `erg/` so the normal wheel installs them. They use only the standard library
 and Python 3.8. Nothing in the existing package imports them except `cli.py`.
@@ -323,10 +371,12 @@ Slices, tests and status are in the
 ## 9. Storage layout
 
 Accepted by the owner on 2026-12-12. Built so far: the tables, writing, prices, scorecard,
-daily closing with clock checks and held-open status, and `hub.db` backup/restore (`erg hub backup`,
-`erg hub restore`, `erg hub closing on`). Not yet built: `access.db` (`erg/hub_access.py`) for
-resync marking and token revocations, host install/upgrade/uninstall and systemd units, and the
-release load gate.
+daily closing with clock checks and held-open status, `hub.db` backup/restore (`erg hub backup`,
+`erg hub restore`, `erg hub closing on`), and the hybrid install layout (`erg hub install`,
+`erg hub upgrade`, `erg hub rollback`, `erg hub uninstall`) which writes config and units only.
+Not yet built: `access.db` (`erg/hub_access.py`) for resync marking and token revocations,
+`erg hub serve` (named in `erg-hub.service` and not implemented), enabling those units on a
+host, and the release load gate.
 
 ### Identities
 
@@ -447,7 +497,8 @@ in between. Calls that only a retired computer held, and that are newer than the
 
 Current status of this slice: `erg/hub_service.py` implements `hub.db` backup, restore (keeping a
 copy of any replaced store and leaving daily closing off), and turning closing back on, with a
-`before_swap` hook where `access.db` will run before `hub.db` is swapped. `access.db` itself —
+`before_swap` hook where `access.db` will run before `hub.db` is swapped. `erg/hub_install.py`
+writes the hybrid directory, config, and user units, and does not enable them. `access.db` itself —
 marking every computer as needing a resync on restore, keeping revoked tokens revoked across
 restore, and rebuilding a lost `access.db` — is not done yet and belongs to the `hub_access` slice.
 

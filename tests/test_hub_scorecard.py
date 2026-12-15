@@ -1,13 +1,25 @@
 import json
 import os
+import tempfile
 import unittest
 from collections import defaultdict
+from pathlib import Path
 from unittest.mock import patch
 
 from test_hub_fixture import FIXTURE
-from test_hub_store import SESSION, TS, accept, batch, call, job, setup_hub
+from test_hub_hybrid_ingest import FakeClickHouse
+from test_hub_store import SESSION, TS, accept, batch, call, job, setup_hub, wire_machine
 
-from erg import hub_fields, hub_scorecard, hub_store
+from erg import (
+    delivery_protocol,
+    hub_clickhouse,
+    hub_fields,
+    hub_hybrid,
+    hub_meta,
+    hub_prices,
+    hub_scorecard,
+    hub_store,
+)
 
 
 class HubScorecardTest(unittest.TestCase):
@@ -422,3 +434,217 @@ class HubScorecardTest(unittest.TestCase):
             (row,) = hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"]
         self.assertEqual((row["other_model_calls"], row["unpriced_calls"]), (1, 1))
         self.assertIsNone(row["cost_low_usd"])
+
+    def test_chunked_bulk_queries_cover_more_than_five_hundred_sessions(self):
+        sessions = [hub_fields.new_machine_id() for _ in range(505)]
+        child = hub_fields.new_machine_id()
+        shared = hub_fields.new_machine_id()
+        events = [dict(call(f"x:chunk-{i}", out=2), session=s) for i, s in enumerate(sessions)]
+        events.extend(dict(call(f"x:shared-{i}", out=1), session=shared) for i in range(505))
+        events.append(
+            dict(
+                t="session",
+                uid=f"codex:{child}",
+                ts=TS,
+                tool="codex",
+                session=child,
+                parent_session=sessions[-1],
+            )
+        )
+        events.append(dict(call("x:chunk-child", out=5), session=child))
+        for start in range(0, len(events), 500):
+            chunk = events[start : start + 500]
+            accept(self.db, batch(chunk, first=start + 1))
+        jobs = [
+            job(
+                hub_fields.opaque_id(f"job-{i}"),
+                sessions=[dict(tool="codex", session=s)],
+            )
+            for i, s in enumerate(sessions)
+        ]
+        jobs.extend(
+            [
+                job(
+                    hub_fields.opaque_id("shared-early"),
+                    started_at=TS,
+                    finished_at=TS + 10,
+                    sessions=[dict(tool="codex", session=shared)],
+                ),
+                job(
+                    hub_fields.opaque_id("shared-late"),
+                    started_at=TS + 20,
+                    finished_at=TS + 30,
+                    sessions=[dict(tool="codex", session=shared)],
+                ),
+            ]
+        )
+        for start in range(0, len(jobs), 500):
+            hub_store.accept_work(self.db, jobs[start : start + 500])
+        (row,) = hub_scorecard.scorecard(self.db, TS, TS + 1)["rows"]
+        self.assertEqual(
+            (row["jobs"], row["calls"], row["out"]), (506, 505 + 1 + 505, 505 * 2 + 5 + 505)
+        )
+
+
+class ScorecardClickHouse(FakeClickHouse):
+    """FINAL fake that answers the scorecard's grouped and row-level reads."""
+
+    def query_calls(self, where_sql, *, include_deleted=False):
+        if where_sql.startswith("/*erg-copies "):
+            payload = _comment_payload(where_sql, "/*erg-copies ")
+            final = self._final_rows(include_deleted=include_deleted)
+            wanted = set(payload["sessions"])
+            keys = {
+                row.call_key
+                for row in final
+                if row.session in wanted and (not payload["apart"] or row.apart == 1)
+            }
+            return [row for row in final if row.call_key in keys]
+        return super().query_calls(where_sql, include_deleted=include_deleted)
+
+    def query_tsv(self, sql, *, params=None):
+        marker = "/*erg-apart0 "
+        if marker in sql:
+            payload = _comment_payload(sql, marker)
+            groups = hub_hybrid._apart0_groups(
+                self._final_rows(),
+                payload["sessions"],
+                dict(payload["models"]),
+                dict(payload["computers"]),
+                hub_prices.load(),
+            )
+            return [[str(field) for field in row] for row in groups]
+        return super().query_tsv(sql, params=params)
+
+
+def _comment_payload(sql, marker):
+    start = sql.index(marker) + len(marker)
+    return json.loads(sql[start : sql.index("*/", start)])
+
+
+def open_hybrid(test):
+    scratch = tempfile.TemporaryDirectory()
+    test.addCleanup(scratch.cleanup)
+    disk = patch.object(hub_meta.shutil, "disk_usage")
+    disk.start().return_value.free = hub_meta.MIN_FREE_BYTES
+    test.addCleanup(disk.stop)
+    path = Path(scratch.name) / "meta.db"
+    store = hub_hybrid.HybridStore(path, ScorecardClickHouse())
+    store.initialize()
+    test.addCleanup(store.close)
+    return store, path
+
+
+def accept_hybrid(store, raw, machine="A", generation=1):
+    remote = wire_machine(machine)
+    return store.accept_batch(
+        raw,
+        delivery_protocol.digest(raw),
+        enrollment=remote,
+        machine=remote,
+        generation=generation,
+    )
+
+
+class HybridScorecardTest(unittest.TestCase):
+    def setUp_fixture(self, store=None, path=None):
+        if store is None:
+            store, path = open_hybrid(self)
+        self.store, self.path = store, path
+        fixture = json.loads(FIXTURE.read_text())
+        public = hub_fields.public_models() | {"fixture-a", "fixture-b", "fixture-unpriced"}
+        models = patch.object(hub_fields, "public_models", return_value=public)
+        models.start()
+        self.addCleanup(models.stop)
+        ledger = self.path.with_name("prices.json")
+        ledger.write_text(json.dumps(fixture["price_card"]))
+        env = patch.dict(os.environ, ERG_PRICE_LEDGER=str(ledger))
+        env.start()
+        self.addCleanup(env.stop)
+        events = defaultdict(list)
+        for machine, tool, session, kind, parent in fixture["sessions"]:
+            events[machine].append(
+                dict(
+                    t="session",
+                    uid=f"{tool}:{session}",
+                    ts=TS,
+                    last_ts=TS,
+                    tool=tool,
+                    session=session,
+                    kind=kind,
+                    parent_session=parent,
+                    usage_status="observed",
+                )
+            )
+        fields = (
+            "tool",
+            "uid",
+            "ts",
+            "session",
+            "model",
+            "fresh_in",
+            "cache_read",
+            "cache_write",
+            "out",
+            "cache_write_5m",
+            "cache_write_1h",
+        )
+        for machine, *values in fixture["calls"]:
+            events[machine].append(dict(zip(fields, values), t="llm", kind="main", reasoning=0))
+        batches = {machine: batch(rows, machine=machine) for machine, rows in events.items()}
+        for machine, raw in batches.items():
+            accept_hybrid(self.store, raw, machine=machine)
+        fixture["work"] = [
+            dict(record, job_id=hub_fields.opaque_id(record["job_id"]))
+            for record in fixture["work"]
+        ]
+        return fixture, batches
+
+    def assert_periods(self, fixture):
+        for expected in fixture["expected"]:
+            with self.subTest(start=expected["from"]):
+                self.assertEqual(self.store.scorecard(expected["from"], expected["to"]), expected)
+
+    def test_fixture_exact_results(self):
+        fixture, _batches = self.setUp_fixture()
+        self.store.accept_work(fixture["work"])
+        self.assert_periods(fixture)
+
+    def test_fixture_replay_is_idempotent(self):
+        fixture, batches = self.setUp_fixture()
+        self.store.accept_work(fixture["work"])
+        self.store.accept_work(fixture["work"])
+        for machine, raw in batches.items():
+            accept_hybrid(self.store, raw, machine=machine)
+        self.assert_periods(fixture)
+
+    def test_fixture_reverse_order(self):
+        fixture, _batches = self.setUp_fixture()
+        self.store.accept_work(fixture["work"][::-1])
+        self.assert_periods(fixture)
+
+    def test_fixture_empty_period(self):
+        fixture, _batches = self.setUp_fixture()
+        self.store.accept_work(fixture["work"])
+        self.assertEqual(
+            self.store.scorecard(1796256000, 1796342400),
+            {"from": 1796256000, "to": 1796342400, "ambiguous_calls": 0, "rows": []},
+        )
+
+    @unittest.skipUnless(os.environ.get("ERG_CLICKHOUSE_URL"), "live ClickHouse")
+    def test_fixture_against_live_clickhouse(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        disk = patch.object(hub_meta.shutil, "disk_usage")
+        disk.start().return_value.free = hub_meta.MIN_FREE_BYTES
+        self.addCleanup(disk.stop)
+        client = hub_clickhouse.ClickHouseClient(
+            os.environ["ERG_CLICKHOUSE_URL"], database="erg_hub_scorecard_job5", table="calls"
+        )
+        self.addCleanup(client.close)
+        store = hub_hybrid.HybridStore(Path(scratch.name) / "meta.db", client)
+        store.initialize()
+        self.addCleanup(store.close)
+        fixture, _batches = self.setUp_fixture(store, Path(scratch.name) / "meta.db")
+        store.accept_work(fixture["work"])
+        self.assert_periods(fixture)

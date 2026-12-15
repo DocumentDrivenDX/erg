@@ -1,10 +1,24 @@
 ---
 ddx:
   id: erg.adr.004
-  status: accepted
-  links: [prd, erg.architecture, erg.central-delivery, erg.adr.003]
+  status: superseded
+  links: [prd, erg.architecture, erg.central-delivery, erg.adr.003, erg.adr.005]
 ---
 # ADR-004: SQLite as the store for a self-hosted erg server
+
+## Current disposition — 2026-12-14
+
+Superseded for the hub's `calls` storage engine and memory envelope by
+[ADR-005](ADR-005-clickhouse-hybrid-hub-store.md) (owner decision, item 103).
+Load run 5 on the 9M-call SQLite layout failed the 100 calls/s release gate
+(WAL reached 461.1 MB against a 256 MiB cap, 33.3 KB/call pre-backup disk
+writes, OOM kill at 979.7 s of 1,800 s under the 512 MB cap). The hub now uses
+a ClickHouse hybrid (ClickHouse `ReplacingMergeTree` for `calls` + a tiny local
+SQLite `meta.db` for ACID receipts, work, and closing metadata) under a 1.5 GB
+combined memory cap. The CONTRACT-006 wire contract, Databricks separation,
+zero-dependency Python runtime (ADR-003), and release-gate latency/exactness
+bars from ADR-004 remain in force. The original decision below is retained as
+history.
 
 ## Context
 
