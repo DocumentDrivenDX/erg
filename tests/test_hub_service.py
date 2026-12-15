@@ -8,6 +8,7 @@ import ssl
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -18,7 +19,8 @@ from unittest.mock import patch
 from test_hub_end_to_end import HubServerCase
 from test_hub_store import TS, accept, batch, call, job, review, setup_hub
 
-from erg import cli, hub_http, hub_scorecard, hub_service, hub_store, store
+from erg import cli, hub_http, hub_meta, hub_scorecard, hub_service, hub_store, store
+from erg.hub_clickhouse import ClickHouseClient
 
 OTHER_SESSION = "00000000-0000-4000-8000-000000000022"
 NOW = TS + 10 + hub_store.RETENTION_SECONDS + 1
@@ -809,3 +811,406 @@ class HubServiceCLIServerTest(HubServerCase):
                     cli.main(["hub", "closing", "on", "--database", str(missing)])
             self.assertNotEqual(exited.exception.code, 0)
             self.assertFalse(missing.exists())
+
+
+def _call(key=b"\x11" * 32, generation=1, ts=10):
+    return {
+        "key": key.hex(),
+        "computer": 1,
+        "generation": generation,
+        "revision": 1,
+        "content_hash": (b"\x22" * 32).hex(),
+        "ts": ts,
+        "deleted": 0,
+    }
+
+
+class BundleClickHouse:
+    """In-process calls table that writes BACKUP artifacts into the bundle directory."""
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.database = "erg_hub"
+        self.table = "calls"
+        self.tables = {"calls": []}
+        self.parts = 1000
+        self.gate = None
+        self.fail_restore = False
+
+    def parts_bytes(self):
+        return self.parts
+
+    def calls_progress(self):
+        live = [row for row in self.tables.get(self.table, []) if not row["deleted"]]
+        if not live:
+            return 0, 0
+        return len(live), max(row["ts"] for row in live)
+
+    def backup_table(self, label):
+        snap = [dict(row) for row in self.tables.get(self.table, [])]
+        if self.gate is not None:
+            self.gate()
+        dest = self.root / label
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "rows.bin").write_bytes(json.dumps(snap).encode())
+
+    def restore_table_as(self, label, stage):
+        if self.fail_restore:
+            raise RuntimeError("restore failed")
+        self.tables[stage] = json.loads((self.root / label / "rows.bin").read_text())
+
+    def exchange_tables(self, left, right):
+        self.tables[left], self.tables[right] = (
+            list(self.tables.get(right, [])),
+            list(self.tables.get(left, [])),
+        )
+
+    def rename_table(self, old, new):
+        self.tables[new] = self.tables.pop(old)
+
+    def drop_table(self, name):
+        self.tables.pop(name, None)
+
+    def table_exists(self, name):
+        return name in self.tables
+
+    def calls_are_newer(self, stage, closed_keys):
+        closed = {key.hex() if isinstance(key, bytes) else key for key in closed_keys}
+        staged = {
+            (row["key"], row["computer"]): row
+            for row in self.tables.get(stage, [])
+            if not row["deleted"]
+        }
+        for row in self.tables.get(self.table, []):
+            if row["deleted"]:
+                continue
+            other = staged.get((row["key"], row["computer"]))
+            if other is None:
+                if row["key"] not in closed:
+                    return True
+                continue
+            if row["generation"] > other["generation"] or (
+                row["generation"] == other["generation"] and row["revision"] > other["revision"]
+            ):
+                return True
+            if (
+                row["revision"] == other["revision"]
+                and row["content_hash"] != other["content_hash"]
+            ):
+                return True
+        return False
+
+
+def _open_meta(test):
+    scratch = tempfile.TemporaryDirectory()
+    test.addCleanup(scratch.cleanup)
+    path = Path(scratch.name) / "meta.db"
+    meta = hub_meta.MetaStore(path)
+    meta.initialize()
+    test.addCleanup(meta.close)
+    with meta.write() as db:
+        db.execute("INSERT INTO computers(machine,generation,delivered_through) VALUES('m',1,1)")
+        db.execute(
+            "INSERT INTO receipts VALUES(1,1,?, ?,1,1)",
+            (b"\x01" * 16, b"\x02" * 32),
+        )
+    return meta, path
+
+
+def _generations(path):
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+        return [row[0] for row in db.execute("SELECT generation FROM receipts ORDER BY 1")]
+
+
+def _computer_generation(path):
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+        return db.execute("SELECT generation FROM computers").fetchone()[0]
+
+
+def _stop_meta(meta):
+    """Restore takes the same exclusive lock as a stopped hub server."""
+    meta.close()
+
+
+class HybridServiceTest(unittest.TestCase):
+    def setUp(self):
+        free = disk_free(20 * 1024**3)
+        free.start()
+        self.addCleanup(free.stop)
+
+    def test_clickhouse_statements_name_the_staged_backup(self):
+        client = ClickHouseClient.__new__(ClickHouseClient)
+        client.database = "erg_hub"
+        client.table = "calls"
+        seen = []
+
+        def command(sql):
+            seen.append(sql)
+
+        def query_tsv(sql, params=None):
+            seen.append(sql)
+            if sql.startswith("SELECT count(), max"):
+                return [["2", "40"]]
+            if sql.startswith("SELECT sum"):
+                return [["\\N"]]
+            if sql.startswith("SELECT count() FROM system.tables"):
+                return [["1"]]
+            return []
+
+        client.command = command
+        client.query_tsv = query_tsv
+        client.backup_table("hub-20261215T000000Z/calls")
+        client.restore_table_as("hub-20261215T000000Z/calls", "calls_restore_ab")
+        client.exchange_tables("calls", "calls_restore_ab")
+        client.rename_table("calls_restore_ab", "calls")
+        client.drop_table("calls_restore_ab")
+        self.assertEqual(client.parts_bytes(), 0)
+        self.assertEqual(client.calls_progress(), (2, 40))
+        self.assertTrue(client.table_exists("calls"))
+        self.assertFalse(client.calls_are_newer("calls_restore_ab", []))
+        self.assertEqual(
+            seen[:5],
+            [
+                "BACKUP TABLE erg_hub.calls TO Disk('backups', 'hub-20261215T000000Z/calls')",
+                "RESTORE TABLE erg_hub.calls AS erg_hub.calls_restore_ab "
+                "FROM Disk('backups', 'hub-20261215T000000Z/calls')",
+                "EXCHANGE TABLES erg_hub.calls AND erg_hub.calls_restore_ab",
+                "RENAME TABLE erg_hub.calls_restore_ab TO erg_hub.calls",
+                "DROP TABLE IF EXISTS erg_hub.calls_restore_ab",
+            ],
+        )
+        with self.assertRaises(ValueError):
+            client.backup_table("../calls")
+
+    def test_backup_under_writes_keeps_seven_and_skips_when_space_is_short(self):
+        _meta, path = _open_meta(self)
+        access = path.parent / "access.db"
+        access.write_bytes(b"tokens")
+        backup_dir = path.parent / "backups"
+        backup_dir.mkdir()
+        (backup_dir / "access.db").write_bytes(b"do-not-touch")
+        note = backup_dir / "operator-note.txt"
+        note.write_text("keep")
+        ch = BundleClickHouse(backup_dir.resolve())
+        ch.tables["calls"] = [_call()]
+        started, finished, errors = threading.Event(), threading.Event(), []
+
+        def gate():
+            started.set()
+            if not finished.wait(5):
+                raise TimeoutError("writer")
+
+        def writer():
+            try:
+                if not started.wait(5):
+                    raise TimeoutError("backup")
+                conn = sqlite3.connect(path)
+                conn.execute("PRAGMA busy_timeout=2000")
+                conn.execute(
+                    "INSERT INTO receipts VALUES(1,2,?, ?,2,2)",
+                    (b"\x09" * 16, b"\x02" * 32),
+                )
+                conn.commit()
+                conn.close()
+                ch.tables["calls"].append(_call(b"\x33" * 32, generation=2, ts=99))
+            except BaseException as error:
+                errors.append(repr(error))
+            finally:
+                finished.set()
+
+        ch.gate = gate
+        thread = threading.Thread(target=writer)
+        thread.start()
+        try:
+            first = Path(hub_service.backup(path, backup_dir, now=TS, clickhouse=ch)["path"])
+        finally:
+            thread.join()
+        ch.gate = None
+        self.assertEqual(errors, [])
+        self.assertEqual(_generations(first / "meta.db"), [1])
+        self.assertEqual(_generations(path), [1, 2])
+        saved = json.loads((first / "calls" / "rows.bin").read_text())
+        self.assertEqual([row["key"] for row in saved], [_call()["key"]])
+        self.assertEqual(file_mode(backup_dir), 0o700)
+        self.assertEqual(file_mode(first), 0o700)
+        self.assertEqual(file_mode(first / "meta.db"), 0o600)
+        self.assertEqual(file_mode(first / "manifest.json"), 0o600)
+        self.assertEqual(access.read_bytes(), b"tokens")
+        self.assertEqual((backup_dir / "access.db").read_bytes(), b"do-not-touch")
+
+        created = [first]
+        for idx in range(1, 9):
+            created.append(
+                Path(hub_service.backup(path, backup_dir, now=TS + idx, clickhouse=ch)["path"])
+            )
+        result_kept = [Path(item) for item in hub_service._backup_files(backup_dir)]
+        self.assertEqual(result_kept, created[-7:])
+        self.assertFalse(created[0].exists())
+        self.assertTrue(note.exists())
+
+        needed = hub_service._ledger_size(path) + ch.parts + 100
+        with disk_free(needed - 1):
+            with self.assertRaises(hub_service.BackupSkippedError):
+                hub_service.backup(path, backup_dir, now=TS + 20, clickhouse=ch, min_free_bytes=100)
+        self.assertFalse(any(item.name.startswith("hubtmp-") for item in backup_dir.iterdir()))
+
+    def test_restore_refuses_a_bad_manifest_and_newer_live_data(self):
+        _meta, path = _open_meta(self)
+        backup_dir = path.parent / "backups"
+        ch = BundleClickHouse(backup_dir)
+        ch.tables["calls"] = [_call()]
+        bundle = Path(hub_service.backup(path, backup_dir, now=TS, clickhouse=ch)["path"])
+        manifest = json.loads((bundle / "manifest.json").read_text())
+        manifest["meta_sha256"] = "0" * 64
+        (bundle / "manifest.json").write_text(json.dumps(manifest))
+        with self.assertRaises(hub_service.HubServiceError):
+            hub_service.restore(path, bundle, clickhouse=ch)
+        self.assertEqual(_generations(path), [1])
+        self.assertEqual(ch.tables["calls"], [_call()])
+
+        fresh, fresh_path = _open_meta(self)
+        ch = BundleClickHouse(fresh_path.parent / "backups")
+        ch.tables["calls"] = [_call()]
+        bundle = Path(
+            hub_service.backup(fresh_path, fresh_path.parent / "backups", now=TS, clickhouse=ch)[
+                "path"
+            ]
+        )
+        with fresh.write() as db:
+            db.execute("UPDATE computers SET generation=2, delivered_through=2")
+        _stop_meta(fresh)
+        with self.assertRaisesRegex(hub_service.RestoreRefusedError, "newer data"):
+            hub_service.restore(fresh_path, bundle, clickhouse=ch)
+        ch.tables["calls"].append(_call(b"\x44" * 32, generation=2))
+        conn = sqlite3.connect(fresh_path)
+        try:
+            conn.execute("UPDATE computers SET generation=1, delivered_through=1")
+            conn.commit()
+        finally:
+            conn.close()
+        with self.assertRaisesRegex(hub_service.RestoreRefusedError, "newer data"):
+            hub_service.restore(fresh_path, bundle, clickhouse=ch)
+        self.assertEqual(len(ch.tables["calls"]), 2)
+
+        closed, closed_path = _open_meta(self)
+        key = bytes.fromhex(_call()["key"])
+        with closed.write() as db:
+            db.execute("INSERT INTO closed_calls VALUES(?)", (key,))
+        ch = BundleClickHouse(closed_path.parent / "backups")
+        bundle = Path(
+            hub_service.backup(closed_path, closed_path.parent / "backups", now=TS, clickhouse=ch)[
+                "path"
+            ]
+        )
+        ch.tables["calls"] = [_call()]
+        _stop_meta(closed)
+        hub_service.restore(closed_path, bundle, clickhouse=ch)
+        self.assertEqual(ch.tables["calls"], [])
+
+    def test_failed_restore_leaves_the_live_store_intact(self):
+        _meta, path = _open_meta(self)
+        backup_dir = path.parent / "backups"
+        ch = BundleClickHouse(backup_dir)
+        ch.tables["calls"] = [_call()]
+        bundle = Path(hub_service.backup(path, backup_dir, now=TS, clickhouse=ch)["path"])
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute(
+                "INSERT INTO receipts VALUES(1,2,?, ?,2,2)",
+                (b"\x09" * 16, b"\x02" * 32),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        _stop_meta(_meta)
+        ch.tables["calls"].append(_call(b"\x33" * 32, generation=2))
+        live_calls = [dict(row) for row in ch.tables["calls"]]
+
+        def boom(**_kwargs):
+            raise RuntimeError("access.db failed")
+
+        with self.assertRaisesRegex(RuntimeError, "access.db failed"):
+            hub_service.restore(path, bundle, discard_newer=True, before_swap=boom, clickhouse=ch)
+        self.assertEqual(_generations(path), [1, 2])
+        self.assertEqual(ch.tables["calls"], live_calls)
+        self.assertFalse(any(name.startswith("calls_restore_") for name in ch.tables))
+
+        ch.fail_restore = True
+        with self.assertRaisesRegex(RuntimeError, "restore failed"):
+            hub_service.restore(path, bundle, discard_newer=True, clickhouse=ch)
+        ch.fail_restore = False
+        self.assertEqual(ch.tables["calls"], live_calls)
+
+        with patch.object(hub_service, "_install_staged_db", side_effect=RuntimeError("swap")):
+            with self.assertRaisesRegex(RuntimeError, "swap"):
+                hub_service.restore(path, bundle, discard_newer=True, clickhouse=ch)
+        self.assertEqual(_generations(path), [1, 2])
+        self.assertEqual(ch.tables["calls"], live_calls)
+        self.assertFalse(any(name.startswith("calls_restore_") for name in ch.tables))
+
+    def test_round_trip_restores_the_backup_and_runs_the_resync_hook(self):
+        _meta, path = _open_meta(self)
+        access = path.parent / "access.db"
+        access.write_bytes(b"tokens")
+        backup_dir = path.parent / "backups"
+        ch = BundleClickHouse(backup_dir)
+        ch.tables["calls"] = [_call()]
+        bundle = Path(hub_service.backup(path, backup_dir, now=TS, clickhouse=ch)["path"])
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute("UPDATE computers SET generation=3, delivered_through=3")
+            conn.commit()
+        finally:
+            conn.close()
+        _stop_meta(_meta)
+        ch.tables["calls"].append(_call(b"\x55" * 32, generation=3, ts=50))
+        seen = []
+
+        def hook(**kwargs):
+            seen.append(kwargs)
+            # The exclusive lock is still held, and calls have not been exchanged yet.
+            self.assertEqual(
+                [row["key"] for row in ch.tables["calls"]],
+                [_call()["key"], _call(b"\x55" * 32, generation=3, ts=50)["key"]],
+            )
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.1)
+            try:
+                with self.assertRaises(sqlite3.OperationalError):
+                    conn.execute("SELECT generation FROM computers").fetchone()
+            finally:
+                conn.close()
+
+        result = hub_service.restore(
+            path, bundle, discard_newer=True, before_swap=hook, now=TS + 5, clickhouse=ch
+        )
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["backup_file"], bundle / "meta.db")
+        self.assertGreaterEqual(seen[0]["highest_generation"], 1)
+        self.assertFalse(result["closing_enabled"])
+        self.assertEqual(result["live_state"], "newer")
+        self.assertEqual(_generations(path), [1])
+        self.assertEqual(_computer_generation(path), 1)
+        self.assertEqual(ch.tables["calls"], [_call()])
+        self.assertEqual(access.read_bytes(), b"tokens")
+        self.assertTrue(hub_service.enable_closing(path)["closing_enabled"])
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("SELECT enabled FROM hub_closing").fetchone()[0], 1)
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            with self.assertRaises(SystemExit) as exited:
+                cli.main(
+                    [
+                        "hub",
+                        "backup",
+                        "--database",
+                        str(path),
+                        "--backup-dir",
+                        str(backup_dir),
+                        "--clickhouse-url",
+                        "http://127.0.0.1:9",
+                    ]
+                )
+        self.assertNotEqual(exited.exception.code, 0)
+        self.assertIn("hub operation failed", err.getvalue())
+        self.assertEqual(access.read_bytes(), b"tokens")
