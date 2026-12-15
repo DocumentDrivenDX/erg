@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Run ADR-004 on a synthetic temporary ledger and real loopback HTTPS."""
+"""Run the ADR-005 hybrid gate on a synthetic ledger and real loopback HTTPS.
+
+Adr mode seeds 9M FixedString(32) calls and 20k jobs into the ClickHouse hybrid
+and serves that store. The 30-minute gate needs a quiet host (iowait under 15%
+over 60 seconds and load under 4) and is not started by the unit tests. Smoke
+and speed modes still use the SQLite store.
+"""
 
 import argparse
 import concurrent.futures
@@ -47,22 +53,34 @@ DISK_LIMIT = 48_000_000_000
 START_FREE = 80_000_000_000
 DISK_STOP = DISK_LIMIT - 1_000_000_000
 FREE_FLOOR = 40_000_000_000
-MEMORY_LIMIT = 512_000_000
+# ADR-005 combined RSS cap: 1350 MiB ClickHouse plus 186 MiB for the erg-hub process.
+MEMORY_LIMIT = 1536 * 1024 * 1024
+HUB_MEMORY_MAX = 186 * 1024 * 1024
+# Smoke and speed still scope the SQLite hub at ADR-004's 512 MB.
+SQLITE_MEMORY_MAX = 512_000_000
 SEED_TIME_LIMIT = 45 * 60
 # Consecutive failed resource probes tolerated before the monitor gives up.
 PROBE_RETRIES = 3
-# ADR-004's gate needs one daily closing that deletes at least this many calls.
+# The gate needs one daily closing that deletes at least this many calls.
 GATE_MIN_DELETED = 30_000
-# ADR-004's gate requires senders to offer about 100 calls a second and every offered
+# The gate requires senders to offer about 100 calls a second and every offered
 # call to come back accepted. Counting acknowledged against offered catches any partial
 # shortfall, and gating the rounded offered rate catches runs that stalled below pace.
 GATE_OFFERED_RATE = 100
 # The slowest 1% of batches must stay under 5 s and the slowest 5% of scorecards and of
-# work requests under 2 s; the journal (WAL) must stay under 1 GB beside the 512 MB
-# memory cap in MEMORY_LIMIT.
+# work requests under 2 s. ADR-005 replaces the 512 MB and 1 GB journal bars with the
+# combined RSS cap, pre-backup disk writes under 5 KB/call, and a bounded part count.
+# The journal size stays recorded and is not gated. Quiet-host bars are for the caller.
 GATE_BATCH_SECONDS = 5
 GATE_REQUEST_SECONDS = 2
 GATE_WAL_BYTES = 1_000_000_000
+GATE_WRITE_BYTES_PER_CALL = 5 * 1024
+GATE_MAX_ACTIVE_PARTS = 3000
+QUIET_IOWAIT_PERCENT = 15
+QUIET_LOAD = 4
+HYBRID_CHUNK = 20_000
+RECOVERY_CHECKS = ("mid_batch", "closing", "backup_restore")
+SNAPSHOT_KEYS = ("calls", "jobs", "reviews", "positions", "late_calls")
 # Seed data older than the retention window, so the gate's closing has calls to delete.
 OLD_CALLS = 40_000
 OLD_SESSIONS = 40
@@ -172,6 +190,76 @@ def call(number, session_number):
         kind="main",
         **TOKENS,
     )
+
+
+def clickhouse_url():
+    return os.environ.get("ERG_CLICKHOUSE_URL") or "http://127.0.0.1:18123"
+
+
+def host_is_quiet(load1, iowait):
+    """True when one sample is under the quiet-host bars. The gate does not sleep here."""
+    return load1 < QUIET_LOAD and iowait < QUIET_IOWAIT_PERCENT
+
+
+def hybrid_call_row(number, session_id, computer, model, ts, ver):
+    """One FixedString(32) calls row. The hash is the raw 32-byte digest, not hex text."""
+    from erg.hub_clickhouse import CallRow
+
+    event = call(number, 0)
+    return CallRow(
+        call_key=hub_calls.call_key(event["tool"], event["uid"]),
+        computer=int(computer),
+        generation=1,
+        revision=int(ver),
+        ver=int(ver),
+        content_hash=int(number).to_bytes(32, "big"),
+        session=int(session_id),
+        ts=int(ts),
+        model=int(model),
+        kind=None,
+        usage_kind=None,
+        fresh_in=TOKENS["fresh_in"],
+        cache_read=TOKENS["cache_read"],
+        cache_write=TOKENS["cache_write"],
+        out=TOKENS["out"],
+        reasoning=TOKENS["reasoning"],
+        cache_write_5m=None,
+        cache_write_1h=None,
+        apart=0,
+        is_deleted=0,
+    )
+
+
+def compare_snapshot(expected, actual):
+    expected = expected or {}
+    actual = actual or {}
+    return [key for key in SNAPSHOT_KEYS if expected.get(key) != actual.get(key)]
+
+
+def recovery_report(checks):
+    checks = checks or {}
+    report = {}
+    for name in RECOVERY_CHECKS:
+        item = checks.get(name)
+        if not isinstance(item, dict) or "expected" not in item or "actual" not in item:
+            report[name] = {"matched": False, "error": "missing"}
+            continue
+        mismatches = compare_snapshot(item["expected"], item["actual"])
+        report[name] = {"matched": not mismatches, "mismatches": mismatches}
+    return report
+
+
+def recovery_stop(report):
+    """Why kill/restore recovery failed, or None when every check matched."""
+    if not report:
+        return "kill/restore recovery was not recorded (mid_batch)"
+    for name in RECOVERY_CHECKS:
+        item = report.get(name) or {}
+        if item.get("matched"):
+            continue
+        detail = item.get("error") or ", ".join(item.get("mismatches") or []) or "missing"
+        return f"{name} recovery did not match the uninterrupted hub ({detail})"
+    return None
 
 
 def seeded_session(number, profile):
@@ -333,7 +421,105 @@ def seed_old_calls(db, computer, card, budget, profile):
             seed_receipts(db, computer, profile.calls + first, profile.calls + stop)
 
 
-def seed_bulk(directory, profile):
+def _seed_sessions(meta, db, profile):
+    sessions = {}
+    for number in range(profile.jobs + LOOSE_SESSIONS):
+        sessions[number] = meta.ensure_session(db, "codex", session(number))
+    for offset in range(OLD_SESSIONS):
+        number = OLD_SESSION_BASE + offset
+        sessions[number] = meta.ensure_session(db, "codex", session(number))
+    return sessions
+
+
+def _insert_call_chunks(client, rows_for, first, count, label, budget):
+    for start in range(first, first + count, HYBRID_CHUNK):
+        budget()
+        stop = min(start + HYBRID_CHUNK, first + count)
+        client.insert_calls(
+            list(rows_for(start, stop)), async_insert=True, query_id=f"{label}{start}"
+        )
+        if (stop - 1) % 500_000 == 0:
+            print(f"seeded {stop - 1:,} calls", file=sys.stderr, flush=True)
+
+
+def seed_hybrid(directory, profile, budget, opening, started):
+    """Seed meta.db plus FixedString(32) calls. Old calls sit on sessions with no job."""
+    from erg.hub_hybrid import HybridStore
+
+    path = directory / "hub.db"
+    card = hub_prices.load()
+    client = _clickhouse_client(clickhouse_url())
+    hybrid = HybridStore(path, client, card=card)
+    try:
+        hybrid.initialize(card)
+        meta = hybrid.meta
+        with meta.write() as db:
+            model = meta.ensure_model(db, MODEL, card)
+            computer = db.execute(
+                "INSERT INTO computers(machine,generation,delivered_through) VALUES(?,1,?)",
+                (SEED_MACHINE, profile.calls + OLD_CALLS),
+            ).lastrowid
+            sessions = _seed_sessions(meta, db, profile)
+            db.execute(
+                "INSERT INTO hub_state(id,next_ver) VALUES(1,?) "
+                "ON CONFLICT(id) DO UPDATE SET next_ver=excluded.next_ver",
+                (OLD_CALL_BASE + OLD_CALLS + 1,),
+            )
+
+        old_ts = int(time.time()) - hub_store.RETENTION_SECONDS - DAY
+
+        def live_rows(start, stop):
+            for number in range(start, stop):
+                yield hybrid_call_row(
+                    number,
+                    sessions[seeded_session(number, profile)],
+                    computer,
+                    model,
+                    call(number, 0)["ts"],
+                    number,
+                )
+
+        def old_rows(start, stop):
+            for seq in range(start, stop):
+                number = OLD_CALL_BASE + seq
+                yield hybrid_call_row(
+                    number,
+                    sessions[OLD_SESSION_BASE + seq % OLD_SESSIONS],
+                    computer,
+                    model,
+                    old_ts,
+                    number,
+                )
+
+        _insert_call_chunks(client, live_rows, 1, profile.calls, "seed", budget)
+        _insert_call_chunks(client, old_rows, 1, OLD_CALLS, "old", budget)
+        client.command(f"SYSTEM FLUSH ASYNC INSERT QUEUE {client.database}.{client.table}")
+        for start in range(0, profile.jobs, 200):
+            budget()
+            ids = range(start, min(start + 200, profile.jobs))
+            records = [
+                record for number in ids for record in work_pair(number, number < profile.selected)
+            ]
+            meta.accept_work(records)
+    finally:
+        hybrid.close()
+    with path.open("rb") as ledger:
+        os.fsync(ledger.fileno())
+    size, free = budget()
+    return dict(
+        calls=profile.calls,
+        jobs=profile.jobs,
+        old=OLD_CALLS,
+        allocated=size,
+        file_bytes=path.stat().st_size,
+        free=free,
+        seconds=round(time.monotonic() - started, 3),
+        write_bytes=write_bytes() - opening,
+        store="hybrid",
+    )
+
+
+def seed_bulk(directory, profile, hybrid=False):
     opening = write_bytes()
     started = time.monotonic()
     time_limit = max(60, SEED_TIME_LIMIT * profile.calls / Workload.calls)
@@ -344,6 +530,8 @@ def seed_bulk(directory, profile):
             raise SeedStop(f"seed stopped after {time_limit:.0f} seconds")
         return used, free
 
+    if hybrid:
+        return seed_hybrid(directory, profile, budget, opening, started)
     os.environ["SQLITE_TMPDIR"] = str(directory)
     path = directory / "hub.db"
     card = hub_prices.load()
@@ -510,6 +698,9 @@ def backup(directory, finished, stop, scratch, shared, serving=None):
             detail = (stderr or stdout or f"erg hub backup exited with {proc.returncode}").strip()
             raise RuntimeError(detail)
         details = json.loads(stdout)
+        if (directory / "hybrid.json").is_file():
+            snap = hybrid_snapshot(directory)
+            details["snapshot"] = {key: snap[key] for key in SNAPSHOT_KEYS}
         finish({"ok": True, **details})
     except DiskStop as error:
         finish({"ok": False, "error": "disk safety stop", "disk": error.used, "free": error.free})
@@ -536,6 +727,9 @@ def count_calls(path):
 
 def expired_count(path, cutoff):
     """Count calls past the retention cutoff; live traffic never adds rows here."""
+    directory = Path(path).parent
+    if (directory / "hybrid.json").is_file():
+        return _hybrid_expired_count(directory, cutoff)
     with closing(store.open_readonly(str(path))) as db:
         return db.execute("SELECT count(*) FROM calls WHERE ts<?", (cutoff,)).fetchone()[0]
 
@@ -607,20 +801,17 @@ def gate_stop(closing, backup):
 
 
 def run_gate(result):
-    """Why the measured run itself fails ADR-004, past the closing and backup checks.
+    """Why the measured run itself fails, past the closing and backup checks.
 
     Totals must be exact afterwards and every scorecard answer must match the merged
     expectation, so a batch may get a 503 and be resent but every scorecard and work
     request must be answered. Every call the senders offered must have been accepted,
-    and the offered pace must hold at the ADR-004 rate (~100 calls/s): counting both
-    catches a stalled run as well as a run where offered calls went unaccepted.
-    The slowest tail of batches, scorecards and work requests must stay under their
-    limits, and program memory and the journal must stay under theirs. The memory cap
-    is a cap on program memory, so the gate reads the hub's peak resident set (VmHWM):
-    a sampled VmRSS can miss a spike between probes, and the cgroup peak includes page
-    cache, which fills to MemoryMax in every run and stays evidence only. A figure the
-    run never recorded fails just like an exceeded limit does. These limits ride on the
-    same exit status as ``gate_stop``, and only an adr-mode run reaches them.
+    and the offered pace must hold at about 100 calls/s. The slowest tail of batches,
+    scorecards and work requests must stay under its limit. ADR-005 gates combined RSS
+    (hub VmHWM plus ClickHouse MemoryResident), pre-backup disk writes, active parts,
+    and kill/restore recovery. The cgroup peak includes page cache and stays evidence
+    only, as does the SQLite journal size. A figure the run never recorded fails just
+    like an exceeded limit. Only an adr-mode run reaches these checks.
     """
     if not result["totals"]["exact"]:
         return "totals were not exact after the load"
@@ -656,18 +847,32 @@ def run_gate(result):
             return f"the run did not record the slowest {percent}% of {field}"
         if slowest >= limit:
             return f"the slowest {percent}% of {field} took {slowest} s, not under {limit} s"
-    memory = result.get("hwm")
-    wal = result.get("wal")
-    if memory is None or wal is None:
-        return "the run did not record its memory and journal peaks"
-    if memory >= MEMORY_LIMIT:
-        return f"program memory peaked at {memory:,} bytes (VmHWM), not under {MEMORY_LIMIT:,}"
-    if wal >= GATE_WAL_BYTES:
-        return f"the journal grew to {wal:,} bytes, not under {GATE_WAL_BYTES:,}"
+    combined = result.get("combined_rss")
+    per_call = result.get("pre_backup_bytes_per_call")
+    parts = result.get("active_parts")
+    parts_errors = result.get("parts_errors")
+    if combined is None or per_call is None or parts is None or parts_errors is None:
+        return (
+            "the run did not record its combined memory, pre-backup disk writes, and active parts"
+        )
+    if combined >= MEMORY_LIMIT:
+        return f"combined RSS peaked at {combined:,} bytes, not under {MEMORY_LIMIT:,}"
+    if per_call >= GATE_WRITE_BYTES_PER_CALL:
+        return (
+            f"pre-backup disk writes were {per_call} bytes per call, "
+            f"not under {GATE_WRITE_BYTES_PER_CALL}"
+        )
+    if parts_errors:
+        return f"ClickHouse reported {parts_errors:,} too-many-parts errors"
+    if parts >= GATE_MAX_ACTIVE_PARTS:
+        return f"active parts peaked at {parts:,}, not under {GATE_MAX_ACTIVE_PARTS:,}"
+    recovery = recovery_stop(result.get("recovery"))
+    if recovery:
+        return recovery
     return None
 
 
-def serve(directory, seconds, shared, with_backup):
+def serve(directory, seconds, shared, with_backup, hybrid=False, recover=False):
     scratch = directory.parent if shared else directory
     settings = json.loads((directory / "fixture.json").read_text())
     os.environ["SQLITE_TMPDIR"] = str(directory)
@@ -679,7 +884,12 @@ def serve(directory, seconds, shared, with_backup):
     }
     grants[settings["dispatcher"]] = hub_http.Grant("dispatcher")
     stop = threading.Event()
-    with hub_http.Server(("127.0.0.1", 0), directory / "hub.db", context, grants) as http:
+    backend = None
+    if hybrid or (directory / "hybrid.json").is_file():
+        backend = _hybrid_backend(directory)
+    with hub_http.Server(
+        ("127.0.0.1", 0), directory / "hub.db", context, grants, backend=backend
+    ) as http:
 
         def stop_server(*_):
             # Ending serving must not cut short an in-flight backup or closing pass;
@@ -695,14 +905,16 @@ def serve(directory, seconds, shared, with_backup):
             backup,
             args=(directory, directory / "backup.json", stop, scratch, shared, load_over),
         )
-        if with_backup:
+        if with_backup and not recover:
             start_backup.start()
         # Start the closing well before halfway so a slow scan still finishes inside the
         # measured window, leaving the backup's own half-window uncontended by both.
+        # A recovery reopen must not close or copy again; it only proves the store restarts.
         start_closing = threading.Timer(
             seconds * 0.35, closing_pass, args=(http, directory, load_over)
         )
-        start_closing.start()
+        if not recover:
+            start_closing.start()
         (directory / "ready.json").write_text(
             json.dumps({"port": http.server_port, "pid": os.getpid()})
         )
@@ -807,7 +1019,10 @@ def paced(action, interval, until, stop):
         return [future.result() for future in samples]
 
 
-def scope_command(directory, seconds, shared, with_backup):
+def scope_command(directory, seconds, shared, with_backup, hybrid=False, recover=False):
+    # The hybrid hub process is 186 MiB inside the 1.5 GB combined cap. ClickHouse
+    # keeps its own 1350 MiB unit. Smoke and speed keep the 512 MB SQLite scope.
+    memory = HUB_MEMORY_MAX if hybrid else SQLITE_MEMORY_MAX
     return [
         "systemd-run",
         "--user",
@@ -816,7 +1031,7 @@ def scope_command(directory, seconds, shared, with_backup):
         "-p",
         "CPUQuota=50%",
         "-p",
-        f"MemoryMax={MEMORY_LIMIT}",
+        f"MemoryMax={memory}",
         "-p",
         "MemorySwapMax=0",
         sys.executable,
@@ -827,6 +1042,8 @@ def scope_command(directory, seconds, shared, with_backup):
         str(seconds),
         *(("--shared",) if shared else ()),
         *(("--backup",) if with_backup else ()),
+        *(("--hybrid",) if hybrid else ()),
+        *(("--recover",) if recover else ()),
     ]
 
 
@@ -842,6 +1059,148 @@ def ready(process, directory):
                 pass
         time.sleep(0.1)
     raise RuntimeError("hub startup timed out")
+
+
+def _hybrid_url(directory):
+    marker = directory / "hybrid.json"
+    if not marker.is_file():
+        return None
+    data = json.loads(marker.read_text())
+    url = data.get("url") if isinstance(data, dict) else None
+    if not url:
+        raise RuntimeError("hybrid.json has no ClickHouse url")
+    return url
+
+
+def _cell(value):
+    if value is None or value in ("", "\\N"):
+        return 0
+    return int(float(value))
+
+
+def _clickhouse_client(url):
+    from erg.hub_clickhouse import ClickHouseClient
+
+    return ClickHouseClient(url)
+
+
+def _hybrid_backend(directory):
+    from erg.hub_hybrid import HybridStore
+
+    url = _hybrid_url(directory) or clickhouse_url()
+    if not (directory / "hybrid.json").is_file():
+        (directory / "hybrid.json").write_text(json.dumps({"url": url}))
+    return HybridStore(directory / "hub.db", _clickhouse_client(url))
+
+
+def _clickhouse_probe(directory):
+    """ClickHouse RSS, active parts, and TOO_MANY_PARTS. Raises so the monitor retries."""
+    url = _hybrid_url(directory)
+    if url is None:
+        return {}
+    try:
+        client = _clickhouse_client(url)
+        try:
+            rss_rows = client.query_tsv(
+                "SELECT value FROM system.asynchronous_metrics WHERE metric = 'MemoryResident'"
+            )
+            parts_rows = client.query_tsv(
+                "SELECT count() FROM system.parts WHERE database = "
+                f"'{client.database}' AND table = '{client.table}' AND active"
+            )
+            error_rows = client.query_tsv(
+                "SELECT value FROM system.errors WHERE name = 'TOO_MANY_PARTS'"
+            )
+        finally:
+            client.close()
+    except (OSError, ValueError):
+        raise
+    except Exception as error:
+        raise OSError(f"ClickHouse probe failed: {error}") from error
+    if not rss_rows or not rss_rows[0] or rss_rows[0][0] in ("", "\\N"):
+        raise ValueError("ClickHouse did not report MemoryResident")
+    if not parts_rows or not parts_rows[0] or parts_rows[0][0] in ("", "\\N"):
+        raise ValueError("ClickHouse did not report active parts")
+    errors = 0
+    if error_rows and error_rows[0] and error_rows[0][0] not in ("", "\\N"):
+        errors = int(float(error_rows[0][0]))
+    return dict(
+        clickhouse_rss=_cell(rss_rows[0][0]),
+        active_parts=_cell(parts_rows[0][0]),
+        parts_errors=errors,
+    )
+
+
+def _meta_counts(directory):
+    path = (directory / "hub.db").resolve()
+    db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=30)
+    try:
+        jobs = db.execute("SELECT count(*) FROM hub_jobs").fetchone()[0]
+        reviews = db.execute("SELECT count(*) FROM hub_reviews").fetchone()[0]
+        positions = db.execute(
+            "SELECT coalesce(sum(delivered_through),0) FROM computers WHERE machine<>?",
+            (SEED_MACHINE,),
+        ).fetchone()[0]
+        late = db.execute("SELECT calls FROM late_calls WHERE id=1").fetchone()
+    finally:
+        db.close()
+    return dict(
+        jobs=jobs,
+        reviews=reviews,
+        positions=positions,
+        late_calls=late[0] if late else 0,
+    )
+
+
+def hybrid_snapshot(directory):
+    """Calls and meta totals for one hybrid directory. Raises if ClickHouse does not answer."""
+    url = _hybrid_url(directory) or clickhouse_url()
+    try:
+        client = _clickhouse_client(url)
+        try:
+            rows = client.query_tsv(
+                "SELECT count(), sum(fresh_in), sum(cache_read), sum(cache_write), sum(out) "
+                f"FROM {client.database}.{client.table} FINAL WHERE is_deleted = 0"
+            )
+        finally:
+            client.close()
+    except (OSError, ValueError, RuntimeError):
+        raise
+    except Exception as error:
+        raise RuntimeError(f"ClickHouse snapshot failed: {error}") from error
+    cells = rows[0] if rows else ()
+    snap = _meta_counts(directory)
+    snap.update(
+        calls=_cell(cells[0] if len(cells) > 0 else 0),
+        fresh_in=_cell(cells[1] if len(cells) > 1 else 0),
+        cache_read=_cell(cells[2] if len(cells) > 2 else 0),
+        cache_write=_cell(cells[3] if len(cells) > 3 else 0),
+        out=_cell(cells[4] if len(cells) > 4 else 0),
+    )
+    return snap
+
+
+def _hybrid_expired_count(directory, cutoff):
+    url = _hybrid_url(directory)
+    if not url:
+        raise RuntimeError("hybrid.json has no ClickHouse url")
+    try:
+        client = _clickhouse_client(url)
+        try:
+            rows = client.query_tsv(
+                "SELECT count() FROM "
+                f"{client.database}.{client.table} FINAL "
+                f"WHERE ts < {int(cutoff)} AND is_deleted = 0"
+            )
+        finally:
+            client.close()
+    except (OSError, ValueError, RuntimeError):
+        raise
+    except Exception as error:
+        raise RuntimeError(f"ClickHouse expired count failed: {error}") from error
+    if not rows or not rows[0]:
+        return 0
+    return _cell(rows[0][0])
 
 
 def resources(directory, pid):
@@ -861,7 +1220,7 @@ def resources(directory, pid):
         wal_bytes = wal.stat().st_size
     except FileNotFoundError:
         wal_bytes = 0
-    return dict(
+    row = dict(
         rss=rss,
         hwm=hwm,
         cgroup_memory=total,
@@ -871,6 +1230,8 @@ def resources(directory, pid):
         write_bytes=write_bytes(pid),
         backup_started=_backup_started(directory),
     )
+    row.update(_clickhouse_probe(directory))
+    return row
 
 
 def percentile(samples, fraction):
@@ -912,7 +1273,31 @@ def batch_summary(samples, batch_times, fraction):
     )
 
 
+def _hybrid_totals(directory, profile, acknowledged, work, deleted):
+    snap = hybrid_snapshot(directory)
+    expected_calls = profile.calls + acknowledged + OLD_CALLS - deleted
+    expected = (
+        expected_calls,
+        *(expected_calls * TOKENS[key] for key in ("fresh_in", "cache_read", "cache_write", "out")),
+    )
+    calls = tuple(snap[key] for key in ("calls", "fresh_in", "cache_read", "cache_write", "out"))
+    return dict(
+        calls=calls,
+        acknowledged=acknowledged,
+        positions=snap["positions"],
+        jobs=snap["jobs"],
+        reviews=snap["reviews"],
+        late_calls=snap["late_calls"],
+        expected_jobs=profile.jobs + work,
+        exact=calls == expected
+        and snap["positions"] == acknowledged
+        and snap["jobs"] == snap["reviews"] == profile.jobs + work,
+    )
+
+
 def totals(directory, profile, acknowledged, work, deleted=0):
+    if (directory / "hybrid.json").is_file():
+        return _hybrid_totals(directory, profile, acknowledged, work, deleted)
     with closing(store.open_readonly(str(directory / "hub.db"))) as db:
         calls = db.execute(
             "SELECT count(*),sum(fresh_in),sum(cache_read),sum(cache_write),sum(out) FROM calls"
@@ -1097,6 +1482,13 @@ def mixed(directory, profile, settings, process, shared):
         if not sample.error and sample.completed <= before["at"]
     )
     before_bytes = before["write_bytes"] - first["write_bytes"]
+    combined = [
+        row["hwm"] + row["clickhouse_rss"]
+        for row in samples
+        if row.get("clickhouse_rss") is not None and row.get("hwm") is not None
+    ]
+    part_counts = [row["active_parts"] for row in samples if row.get("active_parts") is not None]
+    part_errors = [row["parts_errors"] for row in samples if row.get("parts_errors") is not None]
 
     return dict(
         runtime=round(elapsed, 3),
@@ -1108,13 +1500,16 @@ def mixed(directory, profile, settings, process, shared):
         offered=offered,
         work_accepted=sum(not sample.error for sample in work_results),
         exact_scorecards=check_scores(profile, score_results, acknowledged),
-        # run_gate checks hwm -- the hub's peak resident set -- against MEMORY_LIMIT: a
-        # sampled VmRSS can miss a spike between probes, and the cgroup peak includes
-        # page cache, which fills to MemoryMax in every run. Both stay evidence only.
+        # run_gate checks combined RSS (hub VmHWM plus ClickHouse MemoryResident).
+        # Sampled VmRSS can miss a spike, and the cgroup peak includes page cache,
+        # which fills to MemoryMax. Both stay evidence only, as does the journal.
         rss=max(row["rss"] for row in samples),
         hwm=max(row["hwm"] for row in samples),
         memory=max(row["cgroup_memory"] for row in samples),
         wal=max(row["wal"] for row in samples),
+        combined_rss=max(combined) if combined else None,
+        active_parts=max(part_counts) if part_counts else None,
+        parts_errors=sum(part_errors) if part_errors else None,
         disk=disk,
         free=free,
         cpu_usec=samples[-1]["cpu_usec"] - first["cpu_usec"],
@@ -1162,7 +1557,107 @@ def wait_for_other_tests(scratch):
         time.sleep(5)
 
 
-def run(scratch, profile, template, gate):
+def _start_hybrid(directory, seconds):
+    log_path = directory / "hub-recovery.log"
+    with log_path.open("ab") as log:
+        return subprocess.Popen(
+            scope_command(directory, seconds, True, False, hybrid=True, recover=True),
+            stdout=log,
+            stderr=log,
+        )
+
+
+def _kill_process(process):
+    if process.poll() is not None:
+        return
+    process.send_signal(signal.SIGKILL)
+    try:
+        process.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def _reopen_and_stop(directory):
+    marker = directory / "ready.json"
+    if marker.exists():
+        marker.unlink()
+    restarted = _start_hybrid(directory, 30)
+    try:
+        ready(restarted, directory)
+    finally:
+        shutdown(restarted)
+
+
+def _recovery_cycle(directory, process, name):
+    print(f"recovery {name}", file=sys.stderr, flush=True)
+    victim = process if process.poll() is None else _start_hybrid(directory, 30)
+    if victim is not process:
+        try:
+            ready(victim, directory)
+        except Exception:
+            shutdown(victim)
+            raise
+    _kill_process(victim)
+    _reopen_and_stop(directory)
+
+
+def _restore_hybrid_backup(directory, backup_path):
+    if not backup_path:
+        raise RuntimeError("hybrid backup path was not recorded")
+    env = os.environ.copy()
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{existing}" if existing else str(ROOT)
+    command = [
+        sys.executable,
+        "-m",
+        "erg.cli",
+        "hub",
+        "restore",
+        str(backup_path),
+        "--database",
+        str(directory / "hub.db"),
+        "--discard-newer",
+        "--clickhouse-url",
+        _hybrid_url(directory) or clickhouse_url(),
+    ]
+    completed = subprocess.run(command, capture_output=True, text=True, env=env)
+    if completed.returncode:
+        detail = (completed.stderr or completed.stdout or "restore failed").strip()
+        raise RuntimeError(detail)
+
+
+def measure_recovery(directory, process, *, cycle=None, restore=None, snapshot=None):
+    """Kill and reopen for mid-batch and closing, then restore the mid-load backup.
+
+    The backup check compares against the snapshot taken when that backup finished,
+    not against the end of the load. The two kill checks compare against the end.
+    """
+    snapshot = snapshot or hybrid_snapshot
+    cycle = cycle or (lambda proc, name: _recovery_cycle(directory, proc, name))
+    restore = restore or (lambda path: _restore_hybrid_backup(directory, path))
+    end = snapshot(directory)
+    expected_backup = end
+    bundle = None
+    marker = directory / "backup.json"
+    if marker.is_file():
+        try:
+            report = json.loads(marker.read_text())
+        except (OSError, ValueError):
+            report = {}
+        if isinstance(report.get("snapshot"), dict):
+            expected_backup = report["snapshot"]
+        bundle = report.get("path")
+    checks = {}
+    for name in ("mid_batch", "closing"):
+        cycle(process, name)
+        checks[name] = {"expected": end, "actual": snapshot(directory)}
+    restore(bundle)
+    checks["backup_restore"] = {"expected": expected_backup, "actual": snapshot(directory)}
+    return recovery_report(checks)
+
+
+def run(scratch, profile, template, gate, hybrid=False):
     with tempfile.TemporaryDirectory(dir=scratch, prefix="run-") as temp:
         directory = Path(temp)
         subprocess.run(
@@ -1170,18 +1665,26 @@ def run(scratch, profile, template, gate):
             check=True,
             capture_output=True,
         )
+        if hybrid:
+            (directory / "hybrid.json").write_text(json.dumps({"url": clickhouse_url()}))
         initial = disk_sample(scratch, True)
         settings = fixture(directory, profile)
         wait_for_other_tests(scratch)
         host = host_sample()
         with (directory / "hub.log").open("wb") as log:
             process = subprocess.Popen(
-                scope_command(directory, profile.seconds, True, profile.backup),
+                scope_command(directory, profile.seconds, True, profile.backup, hybrid=hybrid),
                 stdout=log,
                 stderr=log,
             )
             try:
                 result = mixed(directory, profile, settings, process, True)
+                alive = process.poll() is None
+                if gate and hybrid and alive and result.get("stop") is None:
+                    try:
+                        result["recovery"] = measure_recovery(directory, process)
+                    except Exception as error:
+                        result["stop"] = f"kill/restore recovery failed: {error}"
             finally:
                 shutdown(process)
         result["host_start"] = host
@@ -1197,9 +1700,9 @@ def run(scratch, profile, template, gate):
         result["totals"] = totals(
             directory, profile, result["acknowledged"], result["work_accepted"], deleted
         )
-        # Every ADR-004 release-gate check rides on this stop: the passes above and
-        # the run's own totals, scorecard answers, answered requests, accepted-call
-        # rate, latency tails, memory and journal.
+        # Every release-gate check rides on this stop: the passes above and the run's
+        # own totals, scorecard answers, accepted calls, latency, combined RSS,
+        # disk writes, parts, and kill/restore recovery.
         if gate and result["stop"] is None:
             result["stop"] = gate_stop(result["closing"], result["backup"]) or run_gate(result)
         backup_path = (result["backup"] or {}).get("path")
@@ -1228,7 +1731,11 @@ def run_series(scratch, profiles, mode):
             "--bulk-seed",
             str(directory),
         ]
-        if mode != "adr":
+        if mode == "adr":
+            # Keep the directory last: tests treat the final argument as the seed path.
+            # --hybrid must not sit between --bulk-seed and that path.
+            command.insert(-2, "--hybrid")
+        else:
             command.append("--" + mode)
         completed = subprocess.run(command, stdout=subprocess.PIPE, text=True)
         if completed.stdout:
@@ -1249,7 +1756,7 @@ def run_series(scratch, profiles, mode):
         (directory / "hub.db").rename(template)
         for index, profile in enumerate(profiles):
             print(f"starting run {index + 1}", file=sys.stderr, flush=True)
-            result = run(directory, profile, template, mode == "adr")
+            result = run(directory, profile, template, mode == "adr", hybrid=(mode == "adr"))
             print(
                 json.dumps(
                     dict(run=index + 1, mode=mode, rate=profile.rate, **result),
@@ -1276,9 +1783,18 @@ def main():
     parser.add_argument("--seconds", type=float, help=argparse.SUPPRESS)
     parser.add_argument("--shared", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--backup", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--hybrid", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--recover", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.serve:
-        serve(args.serve, args.seconds, args.shared, args.backup)
+        serve(
+            args.serve,
+            args.seconds,
+            args.shared,
+            args.backup,
+            hybrid=args.hybrid,
+            recover=args.recover,
+        )
         return
     args.scratch = args.scratch.resolve()
     if any(path == args.scratch or path in args.scratch.parents for path in (ROOT, Path("/tmp"))):
@@ -1294,7 +1810,10 @@ def main():
     try:
         if args.bulk_seed:
             print(
-                json.dumps(dict(mode="seed", **seed_bulk(args.bulk_seed, profiles[0]))), flush=True
+                json.dumps(
+                    dict(mode="seed", **seed_bulk(args.bulk_seed, profiles[0], hybrid=args.hybrid))
+                ),
+                flush=True,
             )
             return
         run_series(args.scratch, profiles, mode)

@@ -85,7 +85,7 @@ Runs entirely on one development computer with invented data. Do the parts in or
 | 1d. Store and scorecard | `erg/hub_store.py`, `erg/hub_scorecard.py`, `tests/test_hub_store.py`, `tests/test_hub_scorecard.py` | Fixture checks 1 to 4 pass; the store tests below pass | Scorecard: yes. Store: no |
 | 1e. Connect | `erg/hub_http.py`, `erg/hub_send.py`, `erg/delivery_client.py`, `erg/cli.py`, `tests/test_hub_end_to_end.py` | Over real loopback HTTPS, one fixture ledger sends, work is posted, and the scorecard returns the expected row; the wire tests below pass | No |
 | 1g. Narrow layout | `erg/hub_calls.py`, `erg/hub_prices.py`, `erg/hub_store.py`, `erg/hub_scorecard.py`, `erg/hub_http.py`, `tests/hub_reference.py`, `tests/test_hub_comparison.py` | TD-002 section 9 without closing: random histories give the same output as the first version; fixture checks 1 to 4 pass | No |
-| 1f. Mixed load | `scripts/measure-hub-load.py`, result recorded in ADR-004 | Every limit of ADR-004's release gate holds, or the ADR reopens. Runs after closing is built | Script: yes. Judging it: no |
+| 1f. Mixed load | `scripts/measure-hub-load.py`, `tests/test_measure_hub_load.py` | ADR-005's hybrid gate: 9M FixedString(32) calls, 20k jobs, 0.5 CPU, 1.5 GB combined, on a quiet host. The 30-minute forseti run is not judged yet | Script and unit tests: yes. The gate run: no |
 
 Part 1e creates its token and certificate in the test and runs only on numeric loopback
 addresses. It reports `resync_required` and preserves pending bytes when the

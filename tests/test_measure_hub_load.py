@@ -1,4 +1,4 @@
-"""The hub load harness must pace ADR-004's gate and explain its own monitor failures."""
+"""The hub load harness must pace the hybrid gate and explain its own monitor failures."""
 
 import http.client
 import importlib.util
@@ -91,6 +91,16 @@ class GateProfile(unittest.TestCase):
             self.assertEqual(profile.small_senders, 0)
             self.assertEqual(harness.sender_batches(profile), [50] * 8)
             self.assertGreater(profile.rate, 0)
+
+    def test_hybrid_caps_replace_the_sqlite_memory_and_journal_bars(self):
+        self.assertEqual(harness.MEMORY_LIMIT, 1536 * 1024 * 1024)
+        self.assertEqual(harness.HUB_MEMORY_MAX, 186 * 1024 * 1024)
+        self.assertEqual(harness.SQLITE_MEMORY_MAX, 512_000_000)
+        self.assertEqual(harness.GATE_WRITE_BYTES_PER_CALL, 5 * 1024)
+        self.assertEqual(harness.GATE_MAX_ACTIVE_PARTS, 3000)
+        self.assertTrue(harness.host_is_quiet(3.9, 14.9))
+        self.assertFalse(harness.host_is_quiet(harness.QUIET_LOAD, 0))
+        self.assertFalse(harness.host_is_quiet(0, harness.QUIET_IOWAIT_PERCENT))
 
 
 class ResourceMonitor(unittest.TestCase):
@@ -591,10 +601,10 @@ class GateVerdict(unittest.TestCase):
 
 
 class RunVerdict(unittest.TestCase):
-    """The run-level ADR-004 checks: exact totals, matched scorecards, answered requests,
-    every offered call accepted, the latency tails, memory and the journal."""
+    """Run-level gate: exact totals, scorecards, acceptance, latency, and ADR-005 resources."""
 
     def result(self, **overrides):
+        recovery = {name: {"matched": True, "mismatches": []} for name in harness.RECOVERY_CHECKS}
         base = dict(
             totals={"exact": True},
             exact_scorecards=True,
@@ -607,6 +617,11 @@ class RunVerdict(unittest.TestCase):
             hwm=200_000_000,
             memory=400_000_000,
             wal=500_000_000,
+            combined_rss=200_000_000,
+            pre_backup_bytes_per_call=100,
+            active_parts=12,
+            parts_errors=0,
+            recovery=recovery,
         )
         base.update(overrides)
         return base
@@ -686,30 +701,63 @@ class RunVerdict(unittest.TestCase):
             self.assertIn(field, verdict)
             self.assertIn("did not record", verdict)
 
-    def test_memory_at_or_over_the_limit_fails_the_run(self):
-        # The cap is on program memory, so the gate reads the peak resident set (VmHWM),
-        # which cannot miss a spike the way sampled VmRSS can.
-        for memory in (harness.MEMORY_LIMIT, harness.MEMORY_LIMIT + 1):
-            verdict = harness.run_gate(self.result(hwm=memory))
-            self.assertIn("memory", verdict)
+    def test_combined_rss_at_or_over_the_limit_fails_the_run(self):
+        for rss in (harness.MEMORY_LIMIT, harness.MEMORY_LIMIT + 1):
+            verdict = harness.run_gate(self.result(combined_rss=rss))
+            self.assertIn("combined", verdict)
             self.assertIn("not under", verdict)
+        self.assertIsNone(harness.run_gate(self.result(combined_rss=harness.MEMORY_LIMIT - 1)))
 
     def test_the_cgroup_peak_is_recorded_but_never_gated(self):
-        # Page cache fills to MemoryMax in every run, so a run at the cap on the cgroup
-        # peak with a modest peak resident set still passes; the peak is evidence only.
-        passed = harness.run_gate(self.result(hwm=195_000_000, memory=harness.MEMORY_LIMIT + 1))
+        # Page cache fills the cgroup in every run. Combined RSS under the cap still
+        # passes when that peak is over the limit; the peak stays evidence only.
+        passed = harness.run_gate(
+            self.result(
+                hwm=195_000_000, memory=harness.MEMORY_LIMIT + 1, wal=harness.GATE_WAL_BYTES
+            )
+        )
         self.assertIsNone(passed)
 
-    def test_journal_at_or_over_the_limit_fails_the_run(self):
-        for wal in (harness.GATE_WAL_BYTES, harness.GATE_WAL_BYTES + 1):
-            verdict = harness.run_gate(self.result(wal=wal))
-            self.assertIn("journal", verdict)
+    def test_disk_writes_at_or_over_five_kib_per_call_fail_the_run(self):
+        limit = harness.GATE_WRITE_BYTES_PER_CALL
+        for per_call in (limit, limit + 1):
+            verdict = harness.run_gate(self.result(pre_backup_bytes_per_call=per_call))
+            self.assertIn("disk", verdict)
             self.assertIn("not under", verdict)
+        self.assertIsNone(harness.run_gate(self.result(pre_backup_bytes_per_call=limit - 1)))
 
-    def test_missing_resource_figures_fail_the_run(self):
-        for missing in ({"hwm": None}, {"wal": None}):
+    def test_too_many_parts_and_an_unbounded_part_count_fail_the_run(self):
+        errors = harness.run_gate(self.result(parts_errors=2))
+        self.assertIn("too-many-parts", errors)
+        bound = harness.GATE_MAX_ACTIVE_PARTS
+        for parts in (bound, bound + 1):
+            verdict = harness.run_gate(self.result(active_parts=parts))
+            self.assertIn("active parts", verdict)
+            self.assertIn("not under", verdict)
+        self.assertIsNone(harness.run_gate(self.result(active_parts=bound - 1, parts_errors=0)))
+
+    def test_missing_hybrid_figures_fail_the_run(self):
+        for missing in (
+            {"combined_rss": None},
+            {"pre_backup_bytes_per_call": None},
+            {"active_parts": None},
+            {"parts_errors": None},
+        ):
             verdict = harness.run_gate(self.result(**missing))
             self.assertIn("did not record", verdict)
+
+    def test_missing_recovery_fails_the_run(self):
+        verdict = harness.run_gate(self.result(recovery=None))
+        self.assertIn("mid_batch", verdict)
+        self.assertIn("not recorded", verdict)
+
+    def test_a_drifted_restore_fails_the_run(self):
+        recovery = {name: {"matched": True, "mismatches": []} for name in harness.RECOVERY_CHECKS}
+        recovery["backup_restore"] = {"matched": False, "mismatches": ["calls"]}
+        verdict = harness.run_gate(self.result(recovery=recovery))
+        self.assertIn("backup_restore", verdict)
+        self.assertIn("calls", verdict)
+        self.assertIn("did not match", verdict)
 
 
 class KilledHubExitStatus(unittest.TestCase):
@@ -765,6 +813,13 @@ class KilledHubExitStatus(unittest.TestCase):
                 hwm=200_000_000,
                 memory=harness.MEMORY_LIMIT + 1,
                 wal=500_000_000,
+                combined_rss=200_000_000,
+                pre_backup_bytes_per_call=100,
+                active_parts=12,
+                parts_errors=0,
+                recovery={
+                    name: {"matched": True, "mismatches": []} for name in harness.RECOVERY_CHECKS
+                },
                 stop=None,
             )
 
@@ -814,7 +869,7 @@ class SeriesExitStatus(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, stdout="")
 
         harness.subprocess.run = fake_seed
-        harness.run = lambda directory, profile, template, gate: dict(
+        harness.run = lambda directory, profile, template, gate, hybrid=False: dict(
             stop=stop, acknowledged=0, work_accepted=0
         )
         try:
@@ -847,6 +902,70 @@ class SeriesExitStatus(unittest.TestCase):
     def test_a_clean_series_exits_zero(self):
         with tempfile.TemporaryDirectory() as temp:
             self.series(Path(temp), None)
+
+
+class HybridGate(unittest.TestCase):
+    def test_a_seed_row_is_a_32_byte_call(self):
+        row = harness.hybrid_call_row(1, 7, 1, 1, harness.START, 1)
+        self.assertEqual(len(row.call_key), 32)
+        self.assertEqual(len(row.content_hash), 32)
+        self.assertEqual(row.session, 7)
+        self.assertEqual(row.is_deleted, 0)
+        self.assertEqual(row.apart, 0)
+
+    def test_matching_snapshots_pass_and_a_drift_names_the_check(self):
+        snap = dict(calls=10, jobs=4, reviews=4, positions=3, late_calls=1)
+        checks = {
+            name: {"expected": dict(snap), "actual": dict(snap)} for name in harness.RECOVERY_CHECKS
+        }
+        self.assertIsNone(harness.recovery_stop(harness.recovery_report(checks)))
+        checks["backup_restore"] = {"expected": dict(snap), "actual": dict(snap, calls=9)}
+        verdict = harness.recovery_stop(harness.recovery_report(checks))
+        self.assertIn("backup_restore", verdict)
+        self.assertIn("calls", verdict)
+        self.assertIn("did not match", verdict)
+        self.assertIn("mid_batch", harness.recovery_stop(None))
+
+    def test_restore_is_compared_to_the_backup_snapshot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            end = dict(calls=9, jobs=2, reviews=2, positions=4, late_calls=0)
+            backed = dict(calls=3, jobs=1, reviews=1, positions=0, late_calls=0)
+            (directory / "backup.json").write_text(
+                json.dumps({"ok": True, "path": "/tmp/bundle", "snapshot": backed})
+            )
+            seen = {"n": 0, "killed": [], "restored": []}
+
+            def snapshot(_directory):
+                seen["n"] += 1
+                return dict(backed if seen["n"] == 4 else end)
+
+            def cycle(_process, name):
+                seen["killed"].append(name)
+
+            def restore(path):
+                seen["restored"].append(path)
+
+            report = harness.measure_recovery(
+                directory, FakeProcess(True), cycle=cycle, restore=restore, snapshot=snapshot
+            )
+            self.assertEqual(seen["killed"], ["mid_batch", "closing"])
+            self.assertEqual(seen["restored"], ["/tmp/bundle"])
+            self.assertIsNone(harness.recovery_stop(report))
+
+    def test_hybrid_scope_caps_the_hub_and_keeps_half_a_core(self):
+        command = harness.scope_command(
+            Path("/var/tmp/erg-hub-load"), 1800, True, True, hybrid=True
+        )
+        text = " ".join(command)
+        self.assertIn("CPUQuota=50%", text)
+        self.assertIn(f"MemoryMax={harness.HUB_MEMORY_MAX}", text)
+        self.assertIn("--hybrid", command)
+        self.assertNotIn("--recover", command)
+        plain = " ".join(harness.scope_command(Path("/var/tmp/erg-hub-load"), 30, False, False))
+        self.assertIn(f"MemoryMax={harness.SQLITE_MEMORY_MAX}", plain)
+        self.assertNotIn("--hybrid", plain)
+        self.assertNotIn(f"MemoryMax={harness.MEMORY_LIMIT}", plain)
 
 
 if __name__ == "__main__":
