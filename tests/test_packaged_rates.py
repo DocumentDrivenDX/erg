@@ -60,3 +60,18 @@ class PackagedRates(unittest.TestCase):
                 bad = dict(prices[0], **{field: -1})
                 with self.assertRaisesRegex(ValueError, "invalid rate"):
                     rate_catalog.validate(dict(entries=[bad]))
+
+    def test_deepseek_flash_aliases_resolve_to_the_current_api_model(self):
+        root = Path(__file__).resolve().parents[1]
+        card = rates.compile_ledger(root / "catalog/prices.yaml")
+        for model in (
+            "deepseek-flash",
+            "deepseek-v4-flash",
+            "deepseek-v4-flash-vision-exp",
+            "deepseek-v4.1-flash",
+            "deepseek-v4-1-flash",
+        ):
+            with self.subTest(model=model):
+                _, _, entry = rates.compiled(model, card)
+                self.assertEqual(entry["model"], "deepseek-flash")
+                self.assertEqual((entry["input"], entry["output"]), (0.3, 1.2))

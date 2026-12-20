@@ -1,6 +1,10 @@
 {
   "aliases": {
     "claude-haiku-4-5-20251001": "claude-haiku-4-5",
+    "deepseek-v4-1-flash": "deepseek-flash",
+    "deepseek-v4-flash": "deepseek-flash",
+    "deepseek-v4-flash-vision-exp": "deepseek-flash",
+    "deepseek-v4.1-flash": "deepseek-flash",
     "gemini-3-1-flash-lite": "gemini-3.1-flash-lite",
     "gemini-3-1-pro": "gemini-3.1-pro",
     "gemini-3-5-flash": "gemini-3.5-flash",
@@ -51,7 +55,7 @@
       "tiers": []
     },
     {
-      "as_of": "2026-12-20",
+      "as_of": "2026-10-16",
       "cache_read": 0.2,
       "cache_write_1h": 8.0,
       "cache_write_5m": 5.0,
@@ -612,7 +616,7 @@
       "cache_read": 0.006,
       "channel": "deepseek-api",
       "input": 0.3,
-      "model": "deepseek-v4.1-flash",
+      "model": "deepseek-flash",
       "output": 1.2,
       "price_kind": "published",
       "source": "https://api-docs.deepseek.com/quick_start/pricing",
@@ -844,6 +848,6 @@
   ],
   "reviewer_valuation": "observed_parent_model_range.v1",
   "source_file": "catalog/prices.yaml",
-  "source_sha256": "5978c7d74b0435c7dcba1dd5bcdf5a87579184e0f0b7acdbbe11b9197ee50b51",
+  "source_sha256": "467981d0f1e72d3e20b80c2f2f91f4b106cfd111c68613c3efd2658465065f17",
   "version": 1
 }

@@ -10,6 +10,7 @@ unit: per_mtok
 
 aliases:
   # canonical id -> surface spellings seen in local data / gateway (dash for dot). Mapping inferred from naming, confirm per release.
+  deepseek-flash: [deepseek-v4-flash, deepseek-v4-flash-vision-exp, deepseek-v4.1-flash, deepseek-v4-1-flash]
   gemini-3.1-flash-lite: [gemini-3-1-flash-lite]
   gemini-3.1-pro: [gemini-3-1-pro]
   gemini-3.5-flash: [gemini-3-5-flash]
@@ -68,7 +69,7 @@ entries:
     billing_kind: payg
     provenance: reported
     source: https://platform.claude.com/docs/en/about-claude/pricing
-    as_of: "2026-12-20"
+    as_of: '2026-10-16'
     input: 4
     output: 20
     cache_read: 0.2
@@ -629,7 +630,7 @@ entries:
     output: 3.96
     cache_read: 0.044
     note: "double rate during peak hours 01:00-04:00 and 06:00-10:00 UTC, Monday to Friday, excluding Chinese public holidays; every other hour is off-peak. Priced here as if all traffic is peak (conservative)"
-  - model: deepseek-v4.1-flash
+  - model: deepseek-flash
     channel: deepseek-api
     price_kind: published
     billing_kind: payg
