@@ -291,8 +291,15 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "hub":
         return _hub_cli(argv[1:])
+    if argv and argv[0] == "placement":
+        from . import placement
+
+        parser = argparse.ArgumentParser(prog="erg placement")
+        placement.add_arguments(parser)
+        return placement.print_report(parser.parse_args(argv[1:]), parser)
     ap = argparse.ArgumentParser(prog="erg")
     sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("placement", help="read local allowance pace and Dispatcher outcomes")
     s = sub.add_parser("sync", help="scrape this machine + configured hosts into the DB")
     s.add_argument("--full", action="store_true")
     s.add_argument("--no-local", action="store_true")
