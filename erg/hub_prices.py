@@ -38,22 +38,20 @@ def tier(call, card):
 def amounts(model, level, tokens, card):
     """Price one call, or the sum of calls that share a model, a tier and the same token kinds.
 
-    Cache writes outside `cache_write_5m` and `cache_write_1h` have no known duration, so they
-    cost the lower to the higher of the two prices.
+    Cache writes with unknown durations use the range between the published rates.
     """
     selected = None if model == "other" else rates.compiled(model, card)
     if selected is None:
         return None
     price = selected[1][level]
     write = tokens["cache_write"]
-    if (tokens["cache_read"] and "cache_read" not in price) or (
-        write and "cache_write_5m" not in price
-    ):
+    short_field, long_field, use_split = rates.cache_write_fields(price)
+    if (tokens["cache_read"] and "cache_read" not in price) or (write and short_field not in price):
         return None
-    five, hour = tokens["cache_write_5m"], tokens["cache_write_1h"]
+    five, hour = (tokens["cache_write_5m"], tokens["cache_write_1h"]) if use_split else (0, 0)
     with localcontext(EXACT):
-        short = _decimal(price, "cache_write_5m")
-        long = _decimal(price, "cache_write_1h") if "cache_write_1h" in price else short
+        short = _decimal(price, short_field)
+        long = _decimal(price, long_field) if long_field in price else short
         known = (
             tokens["fresh_in"] * _decimal(price, "input")
             + tokens["cache_read"] * _decimal(price, "cache_read")

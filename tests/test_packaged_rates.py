@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from erg import collect, rates
+from erg import collect, rate_catalog, rates
 
 
 class PackagedRates(unittest.TestCase):
@@ -46,3 +46,17 @@ class PackagedRates(unittest.TestCase):
         if "reviewer_valuation" in extra:
             card["reviewer_valuation"] = extra["reviewer_valuation"]
         self.assertEqual(card, json.loads((root / "erg/rate_card.json").read_text()))
+
+    def test_public_rates_include_new_channels_and_cache_durations(self):
+        root = Path(__file__).resolve().parents[1]
+        card = rate_catalog.validate(rates.compile_ledger(root / "catalog/prices.yaml"))
+        _, prices, _ = rates.compiled("gpt-6.1-terra", card)
+        self.assertEqual([p["cache_write_30m"] for p in prices], [1.25, 2.5])
+        self.assertEqual([p["cache_write_12h"] for p in prices], [2.5, 5])
+        _, _, entry = rates.compiled("gemini-4-hydrogen", card)
+        self.assertEqual((entry["channel"], entry["cache_read"]), ("google-api", 0.075))
+        for field in ("cache_write_30m", "cache_write_12h"):
+            with self.subTest(field=field):
+                bad = dict(prices[0], **{field: -1})
+                with self.assertRaisesRegex(ValueError, "invalid rate"):
+                    rate_catalog.validate(dict(entries=[bad]))
