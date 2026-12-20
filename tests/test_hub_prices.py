@@ -1,7 +1,7 @@
 import unittest
 from decimal import Decimal
 
-from erg import hub_prices
+from erg import hub_prices, rates
 
 
 def card(**changes):
@@ -44,6 +44,21 @@ class HubPricesTest(unittest.TestCase):
         for wrong in (dict(cache_write_5m=4, cache_write_1h=5), dict(cache_write_5m=10), {}):
             with self.subTest(wrong=wrong):
                 self.assertEqual(hub_prices.value(call(write=10, **wrong), card()), (10, 30))
+
+    def test_openai_cache_writes_use_the_range_at_each_prompt_tier(self):
+        prices = card(
+            cache_write_30m=2,
+            cache_write_12h=4,
+            tiers=[dict(min_prompt_tokens=100, cache_write_30m=3, cache_write_12h=6)],
+        )
+        for tokens, expected in ((100, (200, 400)), (101, (303, 606))):
+            with self.subTest(tokens=tokens):
+                usage = call(write=tokens, cache_write_5m=tokens, cache_write_1h=0)
+                self.assertEqual(hub_prices.value(usage, prices), expected)
+                estimate = rates.value(usage, prices)
+                self.assertEqual(estimate["low_usd"], expected[0] / 1e6)
+                self.assertEqual(estimate["high_usd"], expected[1] / 1e6)
+                self.assertIsNone(estimate["usd"])
 
     def test_unknown_tokens_models_and_prices_stay_unpriced(self):
         missing = card()
