@@ -564,6 +564,50 @@ Optional `discovery.json.route_metadata` accepts endpoint/region entries from ro
 inventory. These enrich configuration observations; profile names are not parsed
 as regions and current configuration is never used as historical session proof.
 
+### Local placement
+
+`erg placement` prints one JSON report from the local SQLite ledger. It does
+no collection or network calls. Use `--database PATH` to select a ledger,
+`--max-quota-age SECONDS` to change the 30-minute quota freshness limit, and
+`--days N` to change the 30-day usage and outcome lookback.
+
+Each quota entry represents one observed allowance window. The default pool
+identifier is an opaque source ID. Use `--pool-map FILE` with a JSON object
+mapping IDs from `source_ids` to short labels such as `codex-weekly`. Map sources
+to the same label only when they read the same shared window. The report uses
+the newest reading for each pool and flags conflicting readings at the same
+time. Pace is used percent minus elapsed window percent at the observation,
+in percentage points. Positive values mean the allowance was being used faster
+than an even pace. Missing fields, expired resets, and inconsistent clocks
+yield no pace. Stale windows stay visible with `status: stale` and null current
+usage and pace. The report includes the observed window and limit ID. It uses
+opaque identifiers for unrecognized labels that may contain private text.
+
+`token_totals` groups canonical calls and summary-only session totals by agent
+and model. Whole-session summaries count by last activity when there is no
+corresponding observed call. Each token counter stays null if any contributing
+record lacks it. `published_prices` lists the active rate catalog's published
+rows, in USD per million tokens, with channel, source, date and tier details
+where available.
+
+Dispatcher can record an explicit verdict after a job ends. Supply a stable
+UUID and model name from the bundled catalog. This example uses invented data.
+
+```sh
+erg placement record --job-id 00000000-0000-4000-8000-000000000101 \
+  --model gpt-5.4 --outcome accepted --finished-at 1790812800 --duration-seconds 90
+```
+
+The command also accepts `failed`. The hub's `finished` status describes
+execution and supplies no acceptance verdict by itself. Its `cancelled` and
+`open` statuses are outside the local success denominator. Identical retries
+are idempotent, and conflicting records for a job are rejected. The report shows accepted and failed
+counts, the accepted fraction, and mean duration across recorded durations for
+each model. `timed_jobs` gives the duration sample size. Omit duration when
+unknown. Until Dispatcher supplies verdicts, the report shows
+`no_recent_dispatcher_outcomes`. The outcome store contains only the job UUID,
+model, verdict, finish time, and optional duration.
+
 ## Forward session corpus and direct local inference
 
 Enable private session bodies with `erg history enroll`, then `erg service install`.
