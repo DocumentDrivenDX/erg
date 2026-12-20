@@ -118,7 +118,7 @@ class Placement(unittest.TestCase):
         self.assertEqual(merged[0]["pool"], "fixture-pool")
         self.assertEqual(merged[0]["used_percent"], 75)
 
-    def test_ignores_stale_and_suppresses_pace_for_missing_expired_and_conflicting_values(self):
+    def test_marks_stale_and_suppresses_pace_for_unavailable_values(self):
         self.import_snapshots(
             self.snapshot(machine="stale", ts=NOW - 3600),
             self.snapshot(machine="missing", used=None),
@@ -134,8 +134,138 @@ class Placement(unittest.TestCase):
         self.assertEqual(report["quota_status"], "no_current_pace")
         self.assertEqual(
             sorted(row["status"] for row in report["pools"]),
-            ["conflicting_observations", "expired", "incomplete"],
+            ["conflicting_observations", "expired", "incomplete", "stale"],
         )
+        stale = next(row for row in report["pools"] if row["status"] == "stale")
+        self.assertEqual(stale["observed_at"], NOW - 3600)
+        self.assertIsNone(stale["used_percent"])
+        self.assertIsNone(stale["pace_percentage_points"])
+
+    def test_fizeau_windows_and_limit_ids_are_visible(self):
+        for tool, names in (("claude", ("5h", "7d")), ("gemini", ("spark", "pro"))):
+            limits = ("five_hour", "weekly") if tool == "claude" else ("gemini_spark", "gemini_pro")
+            self.import_snapshots(
+                dict(
+                    tool=tool,
+                    ts=NOW,
+                    windows=[dict(name=name, limit_id=limit) for name, limit in zip(names, limits)],
+                )
+            )
+        self.assertEqual(
+            {(row["agent"], row["window"], row["limit_id"]) for row in self.placement()["pools"]},
+            {
+                ("claude", "5h", "five_hour"),
+                ("claude", "7d", "weekly"),
+                ("gemini", "spark", "gemini_spark"),
+                ("gemini", "pro", "gemini_pro"),
+            },
+        )
+
+    def test_rejected_verdicts_never_echo_or_store_the_value(self):
+        for verdict in ("fixture@example.invalid", "finished", "cancelled", "open"):
+            with self.subTest(verdict=verdict), redirect_stderr(io.StringIO()) as error:
+                with self.assertRaises(SystemExit):
+                    self.record(1, verdict)
+                diagnostic = error.getvalue().splitlines()[-1]
+                self.assertIn("expected accepted or failed", diagnostic)
+                self.assertNotIn(verdict, diagnostic)
+        self.assertFalse(self.database.exists())
+
+    def test_database_after_record_selects_the_ledger(self):
+        target = self.database.with_name("target.db")
+        self.assertEqual(self.record(1, "accepted", "--database", str(target)), {"stored": True})
+        self.assertFalse(self.database.exists())
+        self.assertEqual(self.placement("--database", str(target))["models"][0]["accepted"], 1)
+
+    def test_recent_token_totals_use_canonical_calls_and_summary_only_sessions(self):
+        call = dict(
+            t="llm",
+            uid="fixture-call",
+            tool="codex",
+            session="fixture",
+            model=MODEL,
+            ts=NOW,
+            fresh_in=10,
+            cache_read=2,
+            cache_write=3,
+            out=4,
+            usage_kind="observed",
+        )
+        summary = dict(
+            t="session",
+            uid="fixture-summary",
+            tool="fizeau",
+            session="fixture-summary",
+            model="gemini-3.5-flash",
+            ts=NOW,
+            usage_status="summary_only",
+            summary_in=5,
+            summary_out=6,
+            summary_cache_read=0,
+        )
+        with closing(store.connect(self.database)) as db:
+            store.ingest(
+                db,
+                map(
+                    json.dumps,
+                    (
+                        call,
+                        dict(call, uid="old", ts=NOW - 86401),
+                        dict(call, uid="second", model="gpt-5.2", fresh_in=20),
+                        dict(summary, tool="codex", session="fixture", model=MODEL, summary_in=99),
+                        summary,
+                    ),
+                ),
+                machine="fixture-host",
+            )
+            store.ingest(db, [json.dumps(call), json.dumps(summary)], machine="fixture-peer")
+        self.assertEqual(
+            self.placement("--days", "1")["token_totals"],
+            [
+                dict(
+                    agent="codex",
+                    model="gpt-5.2",
+                    calls=1,
+                    summary_sessions=0,
+                    fresh_in=20,
+                    cache_read=2,
+                    cache_write=3,
+                    out=4,
+                ),
+                dict(
+                    agent="codex",
+                    model=MODEL,
+                    calls=1,
+                    summary_sessions=0,
+                    fresh_in=10,
+                    cache_read=2,
+                    cache_write=3,
+                    out=4,
+                ),
+                dict(
+                    agent="fizeau",
+                    model="gemini-3.5-flash",
+                    calls=0,
+                    summary_sessions=1,
+                    fresh_in=5,
+                    cache_read=0,
+                    cache_write=None,
+                    out=6,
+                ),
+            ],
+        )
+
+    def test_prices_include_published_gemini_and_exclude_unpublished_rows(self):
+        prices = self.placement()["published_prices"]
+        gemini = next(row for row in prices if row["model"] == "gemini-3.5-flash")
+        self.assertEqual(gemini["price_kind"], "published")
+        self.assertEqual(gemini["channel"], "openrouter")
+        self.assertGreater(gemini["input"], 0)
+        with patch(
+            "erg.placement.rates.load",
+            return_value={"entries": [gemini, dict(gemini, price_kind="estimated")]},
+        ):
+            self.assertEqual(self.placement()["published_prices"], [gemini])
 
     def test_reads_legacy_quota_columns_without_migrating(self):
         with closing(sqlite3.connect(self.database)) as db, db:

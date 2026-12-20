@@ -1,5 +1,6 @@
 """Read local allowance and Dispatcher outcome evidence without running collection."""
 
+import argparse
 import json
 import re
 import sqlite3
@@ -7,13 +8,42 @@ import time
 from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
-from typing import Dict, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple, cast
 
-from . import accounting, fizeau_quota, hub_fields, orca_limits, store
+from . import accounting, fizeau_quota, hub_fields, orca_limits, rates, report_sqlite, store
 
 AGENTS = frozenset(fizeau_quota.TOOLS) | frozenset(orca_limits.PROVIDERS)
 WINDOWS = frozenset(
-    ("primary", "secondary", "session", "five_hour", "weekly", "fable_weekly", "monthly", "daily")
+    (
+        "primary",
+        "secondary",
+        "session",
+        "five_hour",
+        "weekly",
+        "fable_weekly",
+        "monthly",
+        "daily",
+        "5h",
+        "7d",
+        "spark",
+        "pro",
+    )
+)
+LIMITS = WINDOWS | AGENTS | {"codex_primary", "codex_secondary", "gemini_spark", "gemini_pro"}
+USAGE_AGENTS = AGENTS | {"agy", "fizeau", "pi", "opencode", "omnigent", "local", "gateway"}
+COUNTERS = ("fresh_in", "cache_read", "cache_write", "out")
+PRICE_FIELDS = (
+    "model",
+    "channel",
+    "as_of",
+    "source",
+    "price_kind",
+    "input",
+    "output",
+    "cache_read",
+    "cache_write_5m",
+    "cache_write_1h",
+    "tiers",
 )
 OUTCOMES = ("accepted", "failed")
 MAX_INTEGER = 2**63 - 1
@@ -29,15 +59,22 @@ CREATE INDEX IF NOT EXISTS placement_outcomes_finished ON placement_outcomes(fin
 """
 
 
+def _outcome(value):
+    if value not in OUTCOMES:
+        raise argparse.ArgumentTypeError("expected accepted or failed")
+    return value
+
+
 def add_arguments(parser):
     parser.add_argument("--database", default=store.DB_PATH)
-    parser.add_argument("--days", type=int, default=30, help="outcome lookback in days")
+    parser.add_argument("--days", type=int, default=30, help="usage and outcome lookback in days")
     parser.add_argument("--max-quota-age", type=int, default=1800, help="reading age in seconds")
     parser.add_argument("--pool-map", type=Path, help="JSON object from source IDs to pool labels")
     record = parser.add_subparsers(dest="placement_action").add_parser("record")
+    record.add_argument("--database", default=argparse.SUPPRESS)
     record.add_argument("--job-id", required=True, help="stable Dispatcher job UUID")
     record.add_argument("--model", required=True)
-    record.add_argument("--outcome", choices=OUTCOMES, required=True)
+    record.add_argument("--outcome", type=_outcome, metavar="{accepted,failed}", required=True)
     record.add_argument("--finished-at", type=int, required=True, help="Unix seconds")
     record.add_argument("--duration-seconds", type=int)
 
@@ -83,12 +120,19 @@ def _record(args, database):
     return {"stored": bool(inserted)}
 
 
-def _allowance(now, ts, facts):
-    agent, window, raw_used, raw_minutes, raw_reset = facts
+def _label(value, allowed):
+    if not value:
+        return None
+    return value if value in allowed else "other:" + accounting.digest(value)
+
+
+def _allowance(now, age, ts, facts):
+    agent, window, limit_id, raw_used, raw_minutes, raw_reset = facts
     used, minutes, reset = map(accounting.number, (raw_used, raw_minutes, raw_reset))
     reading = dict(
         agent=agent if agent in AGENTS else None,
-        window=window if window in WINDOWS else None,
+        window=_label(window, WINDOWS),
+        limit_id=_label(limit_id, LIMITS),
         observed_at=ts,
         used_percent=used if used is not None and used >= 0 else None,
         window_minutes=minutes if minutes is not None and minutes > 0 else None,
@@ -96,6 +140,8 @@ def _allowance(now, ts, facts):
         elapsed_percent=None,
         pace_percentage_points=None,
     )
+    if now - ts > age:
+        return dict(reading, status="stale", used_percent=None)
     if reset is not None and 0 < reset <= now:
         return dict(reading, status="expired")
     if used is None or used < 0 or minutes is None or minutes <= 0 or reset is None or reset <= 0:
@@ -135,7 +181,7 @@ def _pools(db, tables, now, age, mapping):
     for source, pool in mapping.items():
         sources[pool].add(source)
     if "quota_events" in tables:
-        for row in _quota_rows(db, max(1, now - age), now):
+        for row in _quota_rows(db, 1, now):
             ts, machine, tool, provider, provenance, account, subscription, install, session = row[
                 :9
             ]
@@ -158,16 +204,21 @@ def _pools(db, tables, now, age, mapping):
             if pool not in latest or ts > latest[pool][0]:
                 latest[pool] = (ts, set())
             if ts == latest[pool][0]:
-                latest[pool][1].add((tool, window, used, minutes, reset))
+                latest[pool][1].add((tool, window, limit_id, used, minutes, reset))
     result = []
     for pool, ids in sorted(sources.items()):
         ts, facts = latest.get(pool, (None, ()))
         if not facts:
             reading = {"status": "no_recent_observation"}
         elif len(facts) > 1:
-            reading = {"status": "conflicting_observations", "observed_at": ts}
+            reading = {
+                "status": "stale" if now - ts > age else "conflicting_observations",
+                "observed_at": ts,
+                "used_percent": None,
+                "pace_percentage_points": None,
+            }
         else:
-            reading = _allowance(now, ts, next(iter(facts)))
+            reading = _allowance(now, age, ts, next(iter(facts)))
         result.append(dict(reading, pool=pool, source_ids=sorted(ids)))
     return result
 
@@ -194,6 +245,56 @@ def _models(db, tables, start, now):
     ]
 
 
+def _token_totals(db, tables, start, now):
+    if "llm" not in tables:
+        return []
+    columns = ["tool", "model", "ts", *COUNTERS]
+    calls = report_sqlite.calls_select(columns, db=db)
+    evidence = f"SELECT {', '.join(columns)}, 0 AS summary FROM ({calls})"
+    if "sessions" in tables:
+        evidence += f""" UNION ALL
+            SELECT tool, model, last_ts, summary_in, summary_cache_read, summary_cache_write,
+                   summary_out, 1
+            FROM (
+                SELECT s.*, ROW_NUMBER() OVER (
+                    PARTITION BY tool, session ORDER BY last_ts DESC, machine, uid
+                ) AS rank
+                FROM report_sessions s
+                WHERE usage_status='summary_only' AND NOT EXISTS (
+                    SELECT 1 FROM llm l WHERE l.tool=s.tool AND l.session=s.session
+                    AND {report_sqlite.eligible("l")}
+                )
+            ) WHERE rank=1"""
+    totals = ", ".join(
+        f"CASE WHEN COUNT({name})=COUNT(*) THEN SUM({name}) END" for name in COUNTERS
+    )
+    return [
+        dict(
+            agent=_label(tool, USAGE_AGENTS),
+            model=_label(model, hub_fields.public_models()),
+            calls=calls_count,
+            summary_sessions=summaries,
+            **dict(zip(COUNTERS, counters)),
+        )
+        for tool, model, calls_count, summaries, *counters in db.execute(
+            f"""WITH usage AS ({evidence})
+                SELECT tool, model, COUNT(*)-SUM(summary), SUM(summary), {totals}
+                FROM usage WHERE ts BETWEEN ? AND ?
+                GROUP BY tool, model ORDER BY tool, model""",
+            (start, now),
+        )
+    ]
+
+
+def _published_prices():
+    entries = cast(List[Dict[str, Any]], rates.load()["entries"])
+    return [
+        {field: entry[field] for field in PRICE_FIELDS if field in entry}
+        for entry in entries
+        if entry.get("price_kind") == "published"
+    ]
+
+
 def run(args):
     database = Path(args.database).expanduser().resolve()
     if args.placement_action == "record":
@@ -214,9 +315,11 @@ def run(args):
             }
             pools = _pools(db, tables, now, args.max_quota_age, mapping)
             models = _models(db, tables, start, now)
+            tokens = _token_totals(db, tables, start, now)
     else:
         pools = _pools(None, set(), now, args.max_quota_age, mapping)
         models = []
+        tokens = []
     return dict(
         as_of=now,
         quota_max_age_seconds=args.max_quota_age,
@@ -227,6 +330,10 @@ def run(args):
         outcomes_since=start,
         outcome_status="observed" if models else "no_recent_dispatcher_outcomes",
         models=models,
+        usage_since=start,
+        usage_status="observed" if tokens else "no_recent_token_usage",
+        token_totals=tokens,
+        published_prices=_published_prices(),
     )
 
 
