@@ -65,7 +65,7 @@ one benchmark. Runtime measurements belong in iteration evidence.
 - LLM-application observability (prompt management, evals).
 - Implicit content collection or credential-file capture. Full conversation/tool content requires explicit managed enrollment; transport credentials are excluded.
 - Keystroke logging, a managed erg SaaS, or custom multi-user authentication.
-- Defining the work-unit research or price research inside the tool: those are separate versioned data artifacts that erg consumes.
+- Conducting the work-unit research or price research inside the tool: erg consumes versioned prices as data and keeps its work-unit definition as a versioned constant in code.
 - Deployment orchestration to specific machines; erg must install and run on a variety of hosts, but rollout is outside this product.
 
 Deferred items tracked in `docs/helix/parking-lot.md`.
@@ -220,7 +220,7 @@ Current decisions, recorded without making them (rationale belongs in ADRs).
 
 - Agents keep writing local session records in the formats observed on 2026-10-15 (to be re-verified by the telemetry research).
 - The gateway usage table stays readable to the operator.
-- Work-unit definitions and prices can be treated as external data with their own versioning.
+- Prices can be treated as external data with their own versioning; the work-unit definition is versioned in code.
 
 ### Dependencies
 
