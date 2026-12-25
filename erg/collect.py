@@ -2090,6 +2090,10 @@ def main(argv=None):
         return False if flag else default
 
     cmd = args[0] if args else "collect"
+    known = cmd in ("collect", "sample", "sampler-install", "native-usage") or cmd[:1] == "-"
+    if "-h" in args or "--help" in args or not known:  # never collect on help or a typo
+        (sys.stdout if known else sys.stderr).write(__doc__ or "usage: collect.py COMMAND\n")
+        sys.exit(0 if known else 2)
     offline = "--offline" in args
     if cmd == "sample":
         loop = arg("--loop")
