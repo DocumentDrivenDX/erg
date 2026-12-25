@@ -181,12 +181,12 @@ Deferred items tracked in `docs/helix/parking-lot.md`.
 - **FR-25** — The same reporting UI and report semantics work against local SQLite and governed Unity Catalog data. The reporter may run locally in either mode; central UI hosting is optional.
 - **FR-26** — Central reports combine agent-session evidence, gateway usage, work evidence and host metrics without counting observations of the same call or commit as separate work or usage. Capture and export retries do not change totals; late evidence can update reconciliation.
 - **FR-27** — The first central deployment captures full forward session content from every Intune-managed Mac receiving as-agent, with an explicitly designated operator as the only ordinary human reader/administrator. Collectors authenticate to the central sink; Databricks query authorization remains governed by Unity Catalog. Prompt and response bodies are excluded by default, and transport credential fields are excluded from telemetry; secrets typed into explicitly enrolled content may remain in that content. Central session data must use a new private erg catalog/schema in the production workspace, with effective access checked for inherited grants. Central export and deployment remain paused until the required permissions are available; a developer-readable catalog is not an acceptable fallback. Processing identities have narrowly scoped service privileges; platform administrators retain privileged recovery capabilities. Content retention and any upload of already-retained local events require explicit rollout policy.
-- **FR-28** — One owner can opt in to sending usage figures to a self-hosted erg server that reports a job and review scorecard. The server excludes session content, deletes eligible raw calls after 90 days, and keeps scorecard totals indefinitely.
+- **FR-46** — One owner can opt in to sending usage figures to a self-hosted erg server that reports a job and review scorecard. The server excludes session content, deletes eligible raw calls after 90 days, and keeps scorecard totals indefinitely.
 
 ### Subsystem: Centralization
 
-- **FR-21** — Captured sessions can be exported as standard OpenTelemetry traces compatible with the Fizeau telemetry contract.
-- **FR-22** — A research-backed path exists for sending session traces and host metrics to the organization's Databricks tables; this follows local capture.
+- **FR-21** — *Deferred: the operator deferred OTel work (see concerns.md, Observability Applicability).* Captured sessions can be exported as standard OpenTelemetry traces compatible with the Fizeau telemetry contract.
+- **FR-22** — A research-backed path exists for sending session traces and host metrics to the organization's Databricks tables; this follows local capture. The non-OTel path is designed but not implemented: FR-24 delivery with draft CONTRACT-006 `host_metric` records, which no producer emits yet (`erg/report_delivery.py` excludes metric observations from delivery). An OTel trace path is deferred with FR-21.
 
 ## Acceptance Test Sketches
 
@@ -242,8 +242,8 @@ Current decisions, recorded without making them (rationale belongs in ADRs).
 ## Open Questions
 
 - [ ] Which additional agents expose capturable sessions? — blocks FR-1 scope beyond P0, answered by `docs/research/agent-telemetry.md`
-- [ ] What write path carries host metrics into Databricks (Unity Catalog table)? — blocks FR-22, needs research after capture ships
-- [ ] Do session logs need OpenTelemetry on top for centralization, or is backfilled export enough? — blocks FR-21 design, answered by `docs/research/agent-telemetry.md`
+- [ ] What write path carries host metrics into Databricks (Unity Catalog table)? — blocks FR-22; write path designated (FR-24 delivery with draft CONTRACT-006 `host_metric` records), but no producer exists yet: `erg/report_delivery.py` excludes metric observations
+- [ ] Do session logs need OpenTelemetry on top for centralization, or is backfilled export enough? — blocks FR-21 design, answered by `docs/research/agent-telemetry.md`; deferred with FR-21
 - [ ] Which work-unit definitions earn evidence? — blocks FR-12, answered by `docs/research/work-units.md`
 - [ ] Which price sources can the gateway provide live? — blocks FR-16, answered by `docs/research/pricing-sources.md`
 - [ ] Should `estimated` become a cost source in the Fizeau contract? — blocks FR-14 interop, agree with Fizeau
