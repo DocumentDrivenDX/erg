@@ -32,9 +32,14 @@ and repository enrichment when the relevant tools/logins are available:
   and exports use configured destinations and existing authentication. A local
   ledger is not automatically enrolled in central delivery.
 
-These enrichment requests are network activity, even though they do not upload the
-session corpus. An offline machine may show unavailable enrichment. For an isolated
-trial use a separate OS account/home with no agent credentials or cloud configuration.
+Run `erg collect --offline` to collect local evidence without starting
+subprocesses or making network connections. It skips account and billing probes,
+installed agent and profile commands, Git and GitHub enrichment, and archives
+that need an external decoder. Enrolled capture queues retained work for a later
+online projection. Host sampling in this mode is available on Linux.
+The switch applies to the entire collection loop when used with `--interval`
+and is incompatible with `--push`. Use a separate `ERG_HOME` and
+`ERG_STATE_DIR` for an isolated local trial.
 
 ## Optional body retention and export
 
@@ -54,6 +59,14 @@ Central export requires explicit configuration and enrollment. It may transmit
 eligible retained content and metadata to the configured destination. Treat it as
 experimental in this candidate. Review destination access, retention and boundaries
 before enabling it; local expiration does not delete remote copies.
+
+### Optional self-hosted destination
+
+The self-hosted usage profile uses a random, persistent enrollment ID in place
+of the local machine ID, which can include a hostname. The operator can choose
+a separate display label. Call and job IDs that are outside the opaque ID forms
+are hashed on the sending side, and only recognized public model names are kept. Hub records contain
+reduced usage fields and exclude conversation bodies.
 
 ## Reporter access
 

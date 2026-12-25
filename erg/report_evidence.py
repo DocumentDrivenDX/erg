@@ -4,7 +4,6 @@ import copy
 import json
 import math
 import os
-import uuid
 
 from . import account_reports, accounting, projects, rates, report_views, titles, work
 
@@ -38,7 +37,7 @@ def initialize(db, trigger):
         )
     db.execute(
         "INSERT INTO project_rollup_state VALUES('preparation_generation',?) ON CONFLICT(key) DO NOTHING",
-        (uuid.uuid4().hex,),
+        (os.urandom(16).hex(),),
     )
     # Metadata changes reproject affected session hours, including work performed
     # before the PR/commit was created. No-op native upserts generate no work.

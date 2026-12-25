@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from erg import collect
@@ -23,14 +24,18 @@ class HostCounters(unittest.TestCase):
         self.assertLessEqual(after[0], after[1])
 
     def test_darwin_sampler_uses_ticks_and_keeps_unavailable_cpu_unknown(self):
-        with patch.object(collect.platform, "system", return_value="Darwin"), patch.object(
-            collect, "sh", return_value=""
-        ) as shell, patch.object(collect, "darwin_cpu_ticks", return_value=(20, 100)):
+        with patch.object(
+            collect.os, "uname", return_value=SimpleNamespace(sysname="Darwin")
+        ), patch.object(collect, "sh", return_value="") as shell, patch.object(
+            collect, "darwin_cpu_ticks", return_value=(20, 100)
+        ):
             self.assertEqual(collect.raw_counters()["cpu_raw"], (20, 100))
             self.assertFalse(any("top " in call.args[0] for call in shell.call_args_list))
-        with patch.object(collect.platform, "system", return_value="Darwin"), patch.object(
-            collect, "sh", return_value=""
-        ), patch.object(collect, "darwin_cpu_ticks", side_effect=OSError):
+        with patch.object(
+            collect.os, "uname", return_value=SimpleNamespace(sysname="Darwin")
+        ), patch.object(collect, "sh", return_value=""), patch.object(
+            collect, "darwin_cpu_ticks", side_effect=OSError
+        ):
             self.assertNotIn("cpu_raw", collect.raw_counters())
 
     def test_sample_uses_interval_ticks_and_rejects_reset(self):
@@ -59,9 +64,11 @@ class HostCounters(unittest.TestCase):
             commands.append(cmd)
             return output if cmd == "netstat -ibn" else ""
 
-        with patch.object(collect.platform, "system", return_value="Darwin"), patch.object(
-            collect, "sh", side_effect=shell
-        ), patch.object(collect, "darwin_cpu_ticks", return_value=(20, 100)):
+        with patch.object(
+            collect.os, "uname", return_value=SimpleNamespace(sysname="Darwin")
+        ), patch.object(collect, "sh", side_effect=shell), patch.object(
+            collect, "darwin_cpu_ticks", return_value=(20, 100)
+        ):
             result = collect.raw_counters()
         self.assertEqual((result["net_rx_b"], result["net_tx_b"]), (100, 200))
         self.assertIn("netstat -ibn", commands)

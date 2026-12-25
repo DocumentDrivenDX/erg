@@ -4,7 +4,6 @@ import json
 import posixpath
 import re
 import time
-import uuid
 from urllib.parse import urlsplit
 
 UNITS = 1000000
@@ -274,6 +273,8 @@ def apply(db, value):
 
 
 def create(db, name):
+    import uuid
+
     value = snapshot(db)
     key = "local:" + uuid.uuid4().hex
     value["projects"].append(

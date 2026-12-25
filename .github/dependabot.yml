@@ -6,3 +6,12 @@ updates:
   - package-ecosystem: npm
     directory: /
     schedule: {interval: weekly}
+    labels:
+      - dependencies
+      - javascript
+      - "ci:full"
+    groups:
+      browser-tools:
+        patterns:
+          - "@axe-core/playwright"
+          - "@playwright/test"

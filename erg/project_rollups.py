@@ -9,10 +9,10 @@ import contextlib
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
 import time
-import uuid
 from typing import Callable, Union
 
 from . import (
@@ -584,7 +584,7 @@ def rebuild(database, tick=None, progress=None, max_hours=None, preparation_cach
                         building=0,
                     )
             return dict(state="idle", hours=0)
-        job = uuid.uuid4().hex
+        job = os.urandom(16).hex()
         with writer:
             put(writer, building=1, completed_hours=0, batch_hours=len(dirty), error="")
         all_heads = []

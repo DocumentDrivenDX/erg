@@ -1,0 +1,46 @@
+{
+ "price_card": {"entries": [
+  {"model": "fixture-a", "as_of": "2026-01-01", "source": "fixture", "input": 1, "cache_read": 0.1, "cache_write_5m": 2, "cache_write_1h": 4, "output": 10, "tiers": []},
+  {"model": "fixture-b", "as_of": "2026-01-01", "source": "fixture", "input": 2, "cache_read": 0.2, "output": 20, "tiers": []}]},
+ "sessions": [
+  ["A", "claude", "00000000-0000-4000-8000-000000000001", "main", ""],
+  ["A", "claude", "a0000000000000001", "subagent", "00000000-0000-4000-8000-000000000001"],
+  ["A", "claude", "00000000-0000-4000-8000-000000000002", "main", ""],
+  ["B", "claude", "00000000-0000-4000-8000-000000000002", "main", ""],
+  ["A", "claude", "00000000-0000-4000-8000-000000000003", "main", ""],
+  ["B", "codex", "00000000-0000-4000-8000-000000000005", "main", ""],
+  ["B", "codex", "00000000-0000-4000-8000-000000000009", "main", ""]],
+ "calls": [
+  ["A", "claude", "c:msg_1", 1796086800, "00000000-0000-4000-8000-000000000001", "fixture-a", 1000000, 0, 0, 100000, null, null],
+  ["A", "claude", "c:msg_2", 1796086900, "00000000-0000-4000-8000-000000000001", "fixture-a", 0, 1000000, 100000, 0, null, null],
+  ["A", "claude", "c:msg_3", 1796087000, "a0000000000000001", "fixture-b", 500000, 0, 0, 50000, null, null],
+  ["A", "claude", "c:msg_4", 1796169000, "00000000-0000-4000-8000-000000000002", "fixture-a", 200000, 0, 100000, 20000, 100000, 0],
+  ["A", "claude", "c:msg_5", 1796169660, "00000000-0000-4000-8000-000000000002", "fixture-a", 300000, 0, 0, 30000, null, null],
+  ["B", "claude", "c:msg_5", 1796169660, "00000000-0000-4000-8000-000000000002", "fixture-a", 300000, 0, 0, 30000, null, null],
+  ["A", "claude", "c:msg_6", 1796170599, "00000000-0000-4000-8000-000000000003", "fixture-a", 10000, 0, 0, 1000, null, null],
+  ["A", "claude", "c:msg_7", 1796170600, "00000000-0000-4000-8000-000000000003", "fixture-a", 20000, 0, 0, 2000, null, null],
+  ["A", "claude", "c:msg_8", 1796171600, "00000000-0000-4000-8000-000000000003", "fixture-a", 40000, 0, 0, 4000, null, null],
+  ["B", "codex", "x:resp_1", 1796090000, "00000000-0000-4000-8000-000000000005", "fixture-b", 100000, 0, 0, 10000, null, null],
+  ["B", "codex", "x:resp_2", 1796090100, "00000000-0000-4000-8000-000000000005", "fixture-unpriced", 700000, 0, 0, 70000, null, null],
+  ["B", "codex", "x:resp_3", 1796090200, "00000000-0000-4000-8000-000000000009", "fixture-b", 900000, 0, 0, 90000, null, null]],
+ "work": [
+  {"type": "review", "job_id": "j1", "round": 1, "revision": 1, "verdict": "pass", "reviewed_at": 1796091000},
+  {"type": "job", "job_id": "j1", "revision": 1, "agent": "claude", "model": "fixture-a", "started_at": 1796086800, "finished_at": null, "outcome": "open", "sessions": []},
+  {"type": "job", "job_id": "j1", "revision": 2, "agent": "claude", "model": "fixture-a", "started_at": 1796086800, "finished_at": 1796090400, "outcome": "finished", "sessions": [{"tool": "claude", "session": "00000000-0000-4000-8000-000000000001"}]},
+  {"type": "job", "job_id": "j2", "revision": 1, "agent": "claude", "model": "fixture-a", "started_at": 1796169000, "finished_at": 1796170200, "outcome": "finished", "sessions": [{"tool": "claude", "session": "00000000-0000-4000-8000-000000000002"}]},
+  {"type": "review", "job_id": "j2", "round": 1, "revision": 1, "verdict": "changes", "reviewed_at": 1796170300},
+  {"type": "review", "job_id": "j2", "round": 2, "revision": 1, "verdict": "pass", "reviewed_at": 1796170400},
+  {"type": "job", "job_id": "j3", "revision": 1, "agent": "claude", "model": "fixture-a", "started_at": 1796169600, "finished_at": 1796170600, "outcome": "finished", "sessions": [{"tool": "claude", "session": "00000000-0000-4000-8000-000000000003"}]},
+  {"type": "job", "job_id": "j4", "revision": 1, "agent": "claude", "model": "fixture-a", "started_at": 1796170600, "finished_at": 1796171600, "outcome": "finished", "sessions": [{"tool": "claude", "session": "00000000-0000-4000-8000-000000000003"}]},
+  {"type": "job", "job_id": "j5", "revision": 1, "agent": "codex", "model": "fixture-b", "started_at": 1796090000, "finished_at": 1796090300, "outcome": "finished", "sessions": [{"tool": "codex", "session": "00000000-0000-4000-8000-000000000005"}]},
+  {"type": "job", "job_id": "j6", "revision": 1, "agent": "codex", "model": "fixture-b", "started_at": 1796083200, "finished_at": 1796083300, "outcome": "failed", "sessions": []},
+  {"type": "job", "job_id": "j7", "revision": 1, "agent": "codex", "model": "fixture-b", "started_at": 1796180000, "finished_at": null, "outcome": "open", "sessions": [{"tool": "codex", "session": "00000000-0000-4000-8000-000000000007"}]},
+  {"type": "review", "job_id": "j7", "round": 2, "revision": 1, "verdict": "changes", "reviewed_at": 1796181000}],
+ "expected": [
+  {"from": 1796083200, "to": 1796169600, "ambiguous_calls": 0, "rows": [
+   {"agent": "claude", "model": "fixture-a", "jobs": 2, "finished": 2, "first_reviewed": 2, "passed_first": 1, "rework_jobs": 1, "rework_rounds": 1, "seconds": 4800, "jobs_without_usage": 0, "calls": 5, "fresh_in": 2000000, "cache_read": 1000000, "cache_write": 200000, "out": 200000, "other_model_calls": 0, "other_model_jobs": 0, "unknown_token_calls": 0, "unpriced_calls": 0, "known_cost_low_usd": 5.5, "known_cost_high_usd": 5.7, "cost_low_usd": 5.5, "cost_high_usd": 5.7},
+   {"agent": "codex", "model": "fixture-b", "jobs": 2, "finished": 1, "first_reviewed": 0, "passed_first": 0, "rework_jobs": 0, "rework_rounds": 0, "seconds": 300, "jobs_without_usage": 1, "calls": 2, "fresh_in": 800000, "cache_read": 0, "cache_write": 0, "out": 80000, "other_model_calls": 0, "other_model_jobs": 0, "unknown_token_calls": 0, "unpriced_calls": 1, "known_cost_low_usd": 0.4, "known_cost_high_usd": 0.4, "cost_low_usd": null, "cost_high_usd": null}]},
+  {"from": 1796169600, "to": 1796256000, "ambiguous_calls": 1, "rows": [
+   {"agent": "claude", "model": "fixture-a", "jobs": 2, "finished": 2, "first_reviewed": 0, "passed_first": 0, "rework_jobs": 0, "rework_rounds": 0, "seconds": 2000, "jobs_without_usage": 0, "calls": 2, "fresh_in": 30000, "cache_read": 0, "cache_write": 0, "out": 3000, "other_model_calls": 0, "other_model_jobs": 0, "unknown_token_calls": 0, "unpriced_calls": 0, "known_cost_low_usd": 0.06, "known_cost_high_usd": 0.06, "cost_low_usd": 0.06, "cost_high_usd": 0.06},
+   {"agent": "codex", "model": "fixture-b", "jobs": 1, "finished": 0, "first_reviewed": 0, "passed_first": 0, "rework_jobs": 1, "rework_rounds": 1, "seconds": 0, "jobs_without_usage": 1, "calls": 0, "fresh_in": null, "cache_read": null, "cache_write": null, "out": null, "other_model_calls": 0, "other_model_jobs": 0, "unknown_token_calls": 0, "unpriced_calls": 0, "known_cost_low_usd": null, "known_cost_high_usd": null, "cost_low_usd": null, "cost_high_usd": null}]}]
+}

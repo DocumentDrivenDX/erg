@@ -95,7 +95,8 @@ PERF_COLS = [
 ]
 
 
-SESSION_COLS = "uid ts last_ts tool session project kind parent_session forked_from surface agent_version provenance provider usage_status orchestrator conversation_id external_session summary_in summary_out summary_cache_read summary_cache_write".split()
+SUMMARY_COUNTERS = ("summary_in", "summary_out", "summary_cache_read", "summary_cache_write")
+SESSION_COLS = "uid ts last_ts tool session project kind parent_session forked_from surface agent_version provenance provider usage_status orchestrator conversation_id external_session summary_in summary_out summary_cache_read summary_cache_write model".split()
 SOURCE_COLS = "uid ts tool files errors installed status linked missing detail".split()
 COLS.update(session=SESSION_COLS, source=SOURCE_COLS)
 TABLE.update(session="sessions", source="sources")
@@ -298,8 +299,12 @@ def ingest_gateway(db, rows, machine):
     ).fetchone()[0]
 
 
-def ingest(db, lines, machine=None, transaction=True):
-    """Upsert NDJSON events. Returns (machine, counts)."""
+def ingest(db, lines, machine=None, transaction=True, synced=True):
+    """Upsert NDJSON events. Returns (machine, counts).
+
+    last_sync sizes the next collection's lookback, so an ingest that did not
+    collect the machine passes synced=False and leaves it alone.
+    """
     counts, batch, info = {}, {}, {}
     for ln in lines:
         ln = ln.strip()
@@ -379,7 +384,7 @@ def ingest(db, lines, machine=None, transaction=True):
                             else "%s=excluded.%s" % (c, c)
                             for c in cols[1:]
                         )
-                        + " WHERE excluded.out>=llm.out"
+                        + " WHERE llm.out IS NULL OR excluded.out>=llm.out"
                     )
                 elif t == "prompt":
                     sql += " ON CONFLICT(machine,uid) DO UPDATE SET " + ",".join(
@@ -399,6 +404,8 @@ def ingest(db, lines, machine=None, transaction=True):
                         for c in cols[1:]
                     )
                 elif t == "session":
+                    # Bind the reader signal without persisting it in the ledger.
+                    checked = "?%d" % (len(cols) + 2)
                     assignments = []
                     for c in cols[1:]:
                         value = (
@@ -406,25 +413,35 @@ def ingest(db, lines, machine=None, transaction=True):
                             if c == "ts"
                             else "MAX(sessions.last_ts,excluded.last_ts)"
                             if c == "last_ts"
-                            else "CASE WHEN sessions.usage_status='observed' OR excluded.usage_status='observed' THEN 'observed' WHEN sessions.usage_status='summary_only' OR excluded.usage_status='summary_only' THEN 'summary_only' ELSE 'unknown' END"
+                            else f"CASE WHEN {checked} THEN excluded.usage_status WHEN sessions.usage_status='observed' OR excluded.usage_status='observed' THEN 'observed' WHEN sessions.usage_status='summary_only' OR excluded.usage_status='summary_only' THEN 'summary_only' ELSE 'unknown' END"
                             if c == "usage_status"
+                            else "CASE WHEN excluded.project IS NULL OR excluded.project IN ('','(unknown)') THEN sessions.project WHEN sessions.provenance<>'omnigent_metadata' AND excluded.provenance='omnigent_metadata' THEN sessions.project ELSE excluded.project END"
+                            if c == "project"
                             else "CASE WHEN sessions.provenance<>'omnigent_metadata' AND excluded.provenance='omnigent_metadata' THEN sessions."
                             + c
                             + " ELSE excluded."
                             + c
                             + " END"
-                            if c
-                            in ("project", "surface", "provenance", "provider", "agent_version")
+                            if c in ("surface", "provenance", "provider", "agent_version")
+                            else f"CASE WHEN {checked} THEN excluded."
+                            + c
+                            + " ELSE COALESCE(NULLIF(excluded."
+                            + c
+                            + ",''),sessions."
+                            + c
+                            + ") END"
+                            if c in SUMMARY_COUNTERS
+                            else f"CASE WHEN {checked} OR COALESCE("
+                            + ",".join("excluded." + field for field in SUMMARY_COUNTERS)
+                            + ") IS NOT NULL THEN excluded.model ELSE COALESCE(excluded.model,sessions.model) END"
+                            if c == "model"
                             else "COALESCE(NULLIF(excluded." + c + ",''),sessions." + c + ")"
                             if c
                             in (
                                 "orchestrator",
                                 "conversation_id",
                                 "external_session",
-                                "summary_in",
-                                "summary_out",
-                                "summary_cache_read",
-                                "summary_cache_write",
+                                "parent_session",
                             )
                             else "excluded." + c
                         )
@@ -432,7 +449,12 @@ def ingest(db, lines, machine=None, transaction=True):
                     sql += " ON CONFLICT(machine,uid) DO UPDATE SET " + ",".join(assignments)
                 else:
                     sql = sql.replace("INSERT INTO", "INSERT OR REPLACE INTO")
-                values = [(machine,) + tuple(r.get(c) for c in cols) for r in rows]
+                values = [
+                    (machine,)
+                    + tuple(r.get(c) for c in cols)
+                    + ((unified.grok_usage_checked(r),) if t == "session" else ())
+                    for r in rows
+                ]
                 if t == "llm":
                     from . import call_projection
 
@@ -442,8 +464,8 @@ def ingest(db, lines, machine=None, transaction=True):
             unified.record(db, machine, [dict(r, t=t) for r in rows])
             counts[t] = len(rows)
         db.execute(
-            "INSERT INTO machines(machine,os,ncpu,last_sync) VALUES(?,?,?,?) ON CONFLICT(machine) DO UPDATE SET os=COALESCE(excluded.os,machines.os),ncpu=COALESCE(excluded.ncpu,machines.ncpu),last_sync=excluded.last_sync",
-            (machine, info.get("os"), info.get("ncpu"), int(time.time())),
+            "INSERT INTO machines(machine,os,ncpu,last_sync) VALUES(?,?,?,?) ON CONFLICT(machine) DO UPDATE SET os=COALESCE(excluded.os,machines.os),ncpu=COALESCE(excluded.ncpu,machines.ncpu),last_sync=COALESCE(excluded.last_sync,machines.last_sync)",
+            (machine, info.get("os"), info.get("ncpu"), int(time.time()) if synced else None),
         )
     return machine, counts
 

@@ -221,6 +221,8 @@ def safe_event(tool, d):
         "creator_account_id",
     )
     out = {k: d[k] for k in allowed if k in d}
+    if tool == "pi" and d.get("type") == "compaction":
+        out.update({k: d[k] for k in ("model", "responseId") if isinstance(d.get(k), str)})
     if isinstance(out.get("message"), dict):
         m = out["message"]
         out["message"] = {
@@ -693,6 +695,7 @@ def scan(
     projection_budget=None,
     project_work=True,
     project_usage=True,
+    include_compressed=True,
 ):
     settings = config()
     if not settings.get("content"):
@@ -737,7 +740,7 @@ def scan(
                     ),
                 )
             )
-    paths = list(dict.fromkeys(paths))
+    paths = list(dict.fromkeys(p for p in paths if include_compressed or not p[1].endswith(".zst")))
     inventory_seconds = time.monotonic() - started
     query = (
         "SELECT path,inode,offset,context,size,mtime,events,errors,last_seen FROM history_sources"

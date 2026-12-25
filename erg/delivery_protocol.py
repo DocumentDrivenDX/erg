@@ -5,7 +5,6 @@ import hashlib
 import json
 import math
 import re
-import uuid
 
 VERSION = 1
 MAX_ITEMS = 500
@@ -32,6 +31,10 @@ HEX = re.compile(r"^[0-9a-f]{64}$")
 
 class ProtocolError(ValueError):
     """Safe diagnostic: never includes user content or credentials."""
+
+
+class BatchItemLimitError(ProtocolError):
+    """A batch has more items than the protocol permits."""
 
 
 def digest(raw):
@@ -77,7 +80,10 @@ def decode(raw):
             for child in v:
                 finite(child)
 
-    finite(value)
+    try:
+        finite(value)
+    except RecursionError:
+        raise ProtocolError("invalid JSON encoding") from None
     return value
 
 
@@ -174,6 +180,8 @@ def validate_item(item):
 
 
 def batch(enrollment, items, batch_id=None):
+    import uuid
+
     value = dict(
         enrollment, protocol_version=VERSION, batch_id=batch_id or str(uuid.uuid4()), items=items
     )
@@ -183,6 +191,8 @@ def batch(enrollment, items, batch_id=None):
 
 
 def validate_batch(raw, expected_digest):
+    import uuid
+
     if not isinstance(raw, bytes) or len(raw) > MAX_BATCH:
         raise ProtocolError("batch exceeds supported size")
     if digest(raw) != expected_digest:
@@ -204,8 +214,10 @@ def validate_batch(raw, expected_digest):
     except (ValueError, TypeError, AttributeError):
         raise ProtocolError("invalid batch ID") from None
     items = value["items"]
-    if not isinstance(items, list) or not 1 <= len(items) <= MAX_ITEMS:
+    if not isinstance(items, list) or not items:
         raise ProtocolError("invalid batch item count")
+    if len(items) > MAX_ITEMS:
+        raise BatchItemLimitError("invalid batch item count")
     last = 0
     for item in items:
         validate_item(item)
