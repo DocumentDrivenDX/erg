@@ -176,10 +176,12 @@ Deferred items tracked in `docs/helix/parking-lot.md`.
 ### Subsystem: Deployment and Reporting Backends
 
 - **FR-23** — The collector runs once under cron or continuously as a service through the same collection pipeline. The reporter runs independently and never schedules collection.
+- **FR-23a** — Local collection offers an explicit mode that reads local evidence without network connections or subprocesses.
 - **FR-24** — A collector persists full enrolled traces locally and delivers them through a versioned write-only ingestion interface to the private Databricks data plane. Central outages do not prevent local collection or reporting; export resumes from durable progress.
 - **FR-25** — The same reporting UI and report semantics work against local SQLite and governed Unity Catalog data. The reporter may run locally in either mode; central UI hosting is optional.
 - **FR-26** — Central reports combine agent-session evidence, gateway usage, work evidence and host metrics without counting observations of the same call or commit as separate work or usage. Capture and export retries do not change totals; late evidence can update reconciliation.
 - **FR-27** — The first central deployment captures full forward session content from every Intune-managed Mac receiving as-agent, with an explicitly designated operator as the only ordinary human reader/administrator. Collectors authenticate to the central sink; Databricks query authorization remains governed by Unity Catalog. Prompt and response bodies are excluded by default, and transport credential fields are excluded from telemetry; secrets typed into explicitly enrolled content may remain in that content. Central session data must use a new private erg catalog/schema in the production workspace, with effective access checked for inherited grants. Central export and deployment remain paused until the required permissions are available; a developer-readable catalog is not an acceptable fallback. Processing identities have narrowly scoped service privileges; platform administrators retain privileged recovery capabilities. Content retention and any upload of already-retained local events require explicit rollout policy.
+- **FR-28** — One owner can opt in to sending usage figures to a self-hosted erg server that reports a job and review scorecard. The server excludes session content, deletes eligible raw calls after 90 days, and keeps scorecard totals indefinitely.
 
 ### Subsystem: Centralization
 

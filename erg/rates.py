@@ -7,6 +7,34 @@ import os
 import re
 from pathlib import Path
 
+RATE_FIELDS = (
+    "input",
+    "output",
+    "cache_read",
+    "cache_write_5m",
+    "cache_write_1h",
+    "cache_write_30m",
+    "cache_write_12h",
+)
+PUBLISHED_CHANNELS = (
+    "alibaba-api",
+    "anthropic-api",
+    "deepseek-api",
+    "google-api",
+    "minimax-api",
+    "mistral-api",
+    "openai-api",
+    "openrouter",
+    "xai-api",
+    "zai-api",
+)
+_SCALAR = re.compile(
+    r"    (channel|as_of|source|price_kind|service_tier|" + "|".join(RATE_FIELDS) + r"): (.+)"
+)
+_TIER_RATE = re.compile(
+    r"\b(min_prompt_tokens|" + "|".join(RATE_FIELDS) + r"|cache_write)\s*:\s*([0-9.]+)"
+)
+
 
 def compile_ledger(path):
     """Read only the documented scalar/inline-tier subset of the draft ledger.
@@ -37,33 +65,24 @@ def compile_ledger(path):
             continue
         if entry is None:
             continue
-        m = re.match(
-            r"    (channel|as_of|source|input|output|cache_read|cache_write_5m|cache_write_1h|service_tier): (.+)",
-            line,
-        )
+        m = _SCALAR.match(line)
         if m:
             key, value = m.groups()
             value = value.split(" #", 1)[0].strip().strip("'\"")
-            if key in ("input", "output", "cache_read", "cache_write_5m", "cache_write_1h"):
+            if key in RATE_FIELDS:
                 try:
                     value = float(value)
                 except ValueError:
                     continue
             entry[key] = value
         if "kind: long_context" in line:
-            tier = {
-                key: float(value)
-                for key, value in re.findall(
-                    r"\b(min_prompt_tokens|input|output|cache_read|cache_write_5m|cache_write_1h|cache_write)\s*:\s*([0-9.]+)",
-                    line,
-                )
-            }
+            tier = {key: float(value) for key, value in _TIER_RATE.findall(line)}
             if "min_prompt_tokens" in tier:
                 entry["tiers"].append(tier)
     entries = [
         e
         for e in entries
-        if e.get("channel") in ("openai-api", "anthropic-api", "openrouter")
+        if e.get("channel") in PUBLISHED_CHANNELS
         and not e.get("service_tier")
         and isinstance(e.get("input"), float)
         and isinstance(e.get("output"), float)
@@ -116,6 +135,51 @@ def parent_models(call, card):
     return cache[key]
 
 
+def compiled(model, card):
+    """Return a model's tier thresholds, the price card for each tier, and its entry."""
+    model = card.get("aliases", {}).get(model, model)
+    if "_prices" not in card:
+        grouped = {}
+        for entry in card["entries"]:
+            grouped.setdefault(entry["model"], []).append(entry)
+        prepared = {}
+        for name, entries in grouped.items():
+            entry = max(entries, key=lambda e: e.get("as_of", ""))
+            tiers = entry.get("tiers", [])
+            thresholds = sorted({tier["min_prompt_tokens"] for tier in tiers})
+            prices = [dict(entry)]
+            for threshold in thresholds:
+                price = dict(entry)
+                # Preserve authored order, including overlapping partial tiers.
+                for tier in tiers:
+                    if tier["min_prompt_tokens"] <= threshold:
+                        price.update(tier)
+                        if "cache_write" in tier:
+                            price["cache_write_5m"] = tier["cache_write"]
+                            price["cache_write_1h"] = tier["cache_write"]
+                prices.append(price)
+            prepared[name] = (thresholds, prices, entry)
+        card["_prices"] = prepared
+    selected = card["_prices"].get(model)
+    if selected is None and isinstance(model, str) and model.startswith("system.ai."):
+        suffix = model[len("system.ai.") :]
+
+        def normalize(v):
+            return re.sub("[^a-z0-9]", "", v.lower())
+
+        candidates = [name for name in card["_prices"] if normalize(name) == normalize(suffix)]
+        if len(candidates) == 1:
+            selected = card["_prices"][candidates[0]]
+    return selected
+
+
+def cache_write_fields(price):
+    """Return the rate fields and whether the recorded 5m/1h split applies."""
+    if "cache_write_30m" in price and "cache_write_12h" in price:
+        return "cache_write_30m", "cache_write_12h", False
+    return "cache_write_5m", "cache_write_1h", True
+
+
 def value(call, card):
     if (
         call.get("model") == "codex-auto-review"
@@ -159,39 +223,7 @@ def value(call, card):
             comparison_scope=scope,
         )
 
-    model = card.get("aliases", {}).get(call.get("model"), call.get("model"))
-    if "_prices" not in card:
-        grouped = {}
-        for entry in card["entries"]:
-            grouped.setdefault(entry["model"], []).append(entry)
-        compiled = {}
-        for name, entries in grouped.items():
-            entry = max(entries, key=lambda e: e.get("as_of", ""))
-            tiers = entry.get("tiers", [])
-            thresholds = sorted({tier["min_prompt_tokens"] for tier in tiers})
-            prices = [dict(entry)]
-            for threshold in thresholds:
-                price = dict(entry)
-                # Preserve authored order, including overlapping partial tiers.
-                for tier in tiers:
-                    if tier["min_prompt_tokens"] <= threshold:
-                        price.update(tier)
-                        if "cache_write" in tier:
-                            price["cache_write_5m"] = tier["cache_write"]
-                            price["cache_write_1h"] = tier["cache_write"]
-                prices.append(price)
-            compiled[name] = (thresholds, prices, entry)
-        card["_prices"] = compiled
-    selected = card["_prices"].get(model)
-    if selected is None and isinstance(model, str) and model.startswith("system.ai."):
-        suffix = model[len("system.ai.") :]
-
-        def normalize(v):
-            return re.sub("[^a-z0-9]", "", v.lower())
-
-        candidates = [name for name in card["_prices"] if normalize(name) == normalize(suffix)]
-        if len(candidates) == 1:
-            selected = card["_prices"][candidates[0]]
+    selected = compiled(call.get("model"), card)
     if selected is None:
         return None
     thresholds, prices, e = selected
@@ -201,20 +233,21 @@ def value(call, card):
     fresh, read, write, out = [
         call.get(k) or 0 for k in ("fresh_in", "cache_read", "cache_write", "out")
     ]
+    short_field, long_field, use_split = cache_write_fields(price)
     if (
         any(x < 0 for x in (fresh, read, write, out))
         or read
         and "cache_read" not in price
         or write
-        and "cache_write_5m" not in price
+        and short_field not in price
     ):
         return None
     fixed = fresh * price["input"] + read * price.get("cache_read", 0) + out * price["output"]
-    low = price.get("cache_write_5m", 0)
-    high = price.get("cache_write_1h", low)
+    low = price.get(short_field, 0)
+    high = price.get(long_field, low)
     five = call.get("cache_write_5m")
     hour = call.get("cache_write_1h")
-    if five is not None and hour is not None and five + hour == write:
+    if use_split and five is not None and hour is not None and five + hour == write:
         amount = (fixed + five * low + hour * high) / 1e6
         lower = upper = amount
     else:

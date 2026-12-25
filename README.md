@@ -56,6 +56,7 @@ expiration and removal. Contributor rules follow the same policy.
 ```sh
 erg sources                         # distinguish installed agents from capture history
 erg collect                         # capture one local cycle; enroll for forward bodies
+erg collect --offline               # capture local sessions without networking or subprocesses
 erg serve                           # independent UI at http://127.0.0.1:8787
 erg collect --interval 900           # polling loop; host sampling every 30 seconds
 ```
@@ -105,6 +106,24 @@ The separate account/billing probe can read an existing Codex file-backed login;
 see [privacy](PRIVACY.md). It does not start inference or import Omnigent/Pi
 runtime packages. Native transcript parsing, not provider registration, establishes
 capture coverage.
+
+Pi reads persisted assistant and compaction usage, including local-model routes.
+Grok reads session summaries and legacy prompt timestamps from `~/.grok/sessions`
+(or `GROK_HOME/sessions`). Where Grok saves a usage total, erg shows it as
+`summary_only` after validating the total against its recorded turns. For a
+fork, erg deducts the contiguous leading turns that match the parent's recorded
+turns exactly. Counter mismatches and fork turns dated before the fork invalidate
+the total. When the session or its parent is temporarily unavailable, erg keeps
+any usage already verified. Missing
+cache counters stay unknown, so fresh input stays unknown when the full cache
+breakdown is missing. Antigravity (`agy`) reads the local conversation index in
+`~/.gemini/antigravity-cli` and honors `ANTIGRAVITY_GEMINI_DIR` and
+`ANTIGRAVITY_APP_DATA_DIR`. The index supplies activity times and parent IDs.
+Its earliest recorded timestamp is an activity timestamp, and token counts stay
+unknown. These two readers run in the packaged local collector. The standalone
+single-file collector, including collection over SSH, omits Grok and Antigravity.
+The local readers scan available history on each pass and report how many unsafe
+or oversized inputs they skip.
 
 OpenCode SQLite history has fixture and real isolated-session verification, including
 source pruning. Legacy OpenCode JSON currently supplies usage only. Copilot persisted
@@ -501,7 +520,24 @@ are not backdated. IDs/emails are pseudonymized before storage (not anonymized).
 ```sh
 erg accounts status                 # observed accounts, quotas and billing periods
 erg accounts import --file metadata.json
+erg accounts import-quota --file snapshots.jsonl
 ```
+
+Quota imports read one UTF-8 JSON object per line with an explicit observation
+`ts` in Unix seconds. Use the same persisted `machine` ID as session collection
+when known. Omit it for the unknown host bucket. Include `project` and `model`
+only when the snapshot explicitly applies to them.
+Reset grants are account-wide, so they take neither label.
+
+```jsonl
+{"ts":1790812800,"machine":"fixture-host","tool":"codex","windows":[{"name":"weekly","used_percent":28,"window_minutes":10080}]}
+{"ts":1790812860,"machine":"fixture-host","rateLimits":{"codex":{"weekly":{"usedPercent":30,"windowMinutes":10080}}}}
+```
+
+The first form uses Fizeau cache fields for Claude, Codex, Gemini or Grok.
+The second also accepts an Orca `result` object containing `rateLimits`.
+Import processes saved readings offline and retains each observation timestamp.
+Identical replays keep the same records. A malformed line rolls back the file.
 
 The version-1 metadata object accepts `identities`, bounded `bindings` and `charges`
 arrays as billing/association evidence becomes available. A charge needs a stable
@@ -527,6 +563,50 @@ extension; already-running processes need to load the updated extension on resta
 Optional `discovery.json.route_metadata` accepts endpoint/region entries from routing
 inventory. These enrich configuration observations; profile names are not parsed
 as regions and current configuration is never used as historical session proof.
+
+### Local placement
+
+`erg placement` prints one JSON report from the local SQLite ledger. It does
+no collection or network calls. Use `--database PATH` to select a ledger,
+`--max-quota-age SECONDS` to change the 30-minute quota freshness limit, and
+`--days N` to change the 30-day usage and outcome lookback.
+
+Each quota entry represents one observed allowance window. The default pool
+identifier is an opaque source ID. Use `--pool-map FILE` with a JSON object
+mapping IDs from `source_ids` to short labels such as `codex-weekly`. Map sources
+to the same label only when they read the same shared window. The report uses
+the newest reading for each pool and flags conflicting readings at the same
+time. Pace is used percent minus elapsed window percent at the observation,
+in percentage points. Positive values mean the allowance was being used faster
+than an even pace. Missing fields, expired resets, and inconsistent clocks
+yield no pace. Stale windows stay visible with `status: stale` and null current
+usage and pace. The report includes the observed window and limit ID. It uses
+opaque identifiers for unrecognized labels that may contain private text.
+
+`token_totals` groups canonical calls and summary-only session totals by agent
+and model. Whole-session summaries count by last activity when there is no
+corresponding observed call. Each token counter stays null if any contributing
+record lacks it. `published_prices` lists the active rate catalog's published
+rows, in USD per million tokens, with channel, source, date and tier details
+where available.
+
+Dispatcher can record an explicit verdict after a job ends. Supply a stable
+UUID and model name from the bundled catalog. This example uses invented data.
+
+```sh
+erg placement record --job-id 00000000-0000-4000-8000-000000000101 \
+  --model gpt-5.4 --outcome accepted --finished-at 1790812800 --duration-seconds 90
+```
+
+The command also accepts `failed`. The hub's `finished` status describes
+execution and supplies no acceptance verdict by itself. Its `cancelled` and
+`open` statuses are outside the local success denominator. Identical retries
+are idempotent, and conflicting records for a job are rejected. The report shows accepted and failed
+counts, the accepted fraction, and mean duration across recorded durations for
+each model. `timed_jobs` gives the duration sample size. Omit duration when
+unknown. Until Dispatcher supplies verdicts, the report shows
+`no_recent_dispatcher_outcomes`. The outcome store contains only the job UUID,
+model, verdict, finish time, and optional duration.
 
 ## Forward session corpus and direct local inference
 

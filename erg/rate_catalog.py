@@ -57,14 +57,7 @@ def validate(card):
                 or price["min_prompt_tokens"] < 0
             ):
                 raise ValueError("invalid context threshold")
-            for k in (
-                "input",
-                "output",
-                "cache_read",
-                "cache_write_5m",
-                "cache_write_1h",
-                "cache_write",
-            ):
+            for k in (*rates.RATE_FIELDS, "cache_write"):
                 if k in price and (accounting.number(price[k]) is None or price[k] < 0):
                     raise ValueError("invalid rate")
         if any(k not in entry for k in ("input", "output")):

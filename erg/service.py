@@ -121,6 +121,8 @@ def status():
 
 def fast_capture(db, since, state=None, include_pi=True):
     """Never block on a broad repository scan; native IDs make replays harmless."""
+    from . import session_sources
+
     state = {} if state is None else state
     full = not state or time.monotonic() - state.get("full_at", 0) > 300
     native = state.setdefault("native", {})
@@ -150,6 +152,9 @@ def fast_capture(db, since, state=None, include_pi=True):
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
         collect.collect_omnigent(0, native, state=state.setdefault("omnigent", {}))
+        if full:
+            session_sources.collect_grok()
+            session_sources.collect_agy()
     rows += [json.loads(line) for line in output.getvalue().splitlines()]
     # No recently modified Pi file is different from no history at all.
     rows = [
@@ -162,7 +167,7 @@ def fast_capture(db, since, state=None, include_pi=True):
         dict(
             t="hello",
             machine=collect.machine_name(),
-            os=collect.platform.system(),
+            os=os.uname().sysname,
             ncpu=os.cpu_count(),
         ),
     )

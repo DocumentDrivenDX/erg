@@ -1,7 +1,6 @@
 """Atomic forward-only capture journal; transport never runs inside capture."""
 
 import time
-import uuid
 import zlib
 
 from . import delivery_protocol as wire
@@ -253,6 +252,8 @@ def prepare_one(db):
 
 def next_batch(db, now=None):
     """Persist exact bytes before network IO. Lost responses retry identical bytes."""
+    import uuid
+
     now = time.time() if now is None else now
     existing = db.execute(
         "SELECT batch_id,body,sha256 FROM delivery_batches WHERE accepted=0 AND blocked=0 AND retry_at<=? ORDER BY created_at,batch_id LIMIT 1",
