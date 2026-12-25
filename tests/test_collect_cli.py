@@ -41,11 +41,34 @@ class CollectorCommandLine(unittest.TestCase):
             for command in ("collect", "sample", "sampler-install"):
                 self.assertIn("collect.py " + command, out.getvalue())
 
-    def test_unknown_command_exits_with_usage_and_collects_nothing(self):
-        with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as stop:
-            collect.main(["colect"])
-        self.assertEqual(stop.exception.code, 2)
-        self.assertIn("collect.py collect [--days N]", err.getvalue())
+    def test_unknown_command_or_flag_exits_with_usage_and_collects_nothing(self):
+        for argv in (
+            ["colect"],
+            [""],
+            ["--version"],
+            ["-v"],
+            ["--hlep"],
+            ["--days", "1", "--verbose"],
+            ["collect", "--hlep"],
+            ["collect", "--roots", "~/Projects", "-x"],
+            ["sample", "--forever"],
+            ["native-usage", "--since", "0", "--all"],
+        ):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as stop:
+                    collect.main(argv)
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn("collect.py collect [--days N]", err.getvalue())
+
+    def test_known_flags_and_flag_values_pass_to_collection(self):
+        for argv in (
+            ["collect", "--days", "1", "--no-git", "--no-metrics", "--offline"],
+            ["collect", "--roots", "-odd-root", "--emails", "a@example.test"],
+            ["--days", "1", "--perf-since", "0", "--retained", "--retained-database", "x.db"],
+            ["native-usage", "--since", "-5", "--offline"],
+        ):
+            with self.subTest(argv=argv), self.assertRaisesRegex(AssertionError, "machine_name"):
+                collect.main(argv)
 
 
 class LoneCollectorFile(unittest.TestCase):
@@ -68,17 +91,18 @@ class LoneCollectorFile(unittest.TestCase):
             self.assertNotIn('"t":', done.stdout)
             self.assertFalse((root / "state").exists())
 
-            bad = subprocess.run(
-                [sys.executable, "-I", "-B", str(script), "help"],
-                cwd=temp,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(bad.returncode, 2)
-            self.assertEqual(bad.stdout, "")
-            self.assertFalse((root / "state").exists())
+            for word in ("help", "--version", "-v", "--hlep"):
+                bad = subprocess.run(
+                    [sys.executable, "-I", "-B", str(script), word],
+                    cwd=temp,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(bad.returncode, 2, word)
+                self.assertEqual(bad.stdout, "", word)
+                self.assertFalse((root / "state").exists(), word)
 
 
 if __name__ == "__main__":

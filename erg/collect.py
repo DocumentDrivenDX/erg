@@ -2090,10 +2090,15 @@ def main(argv=None):
         return False if flag else default
 
     cmd = args[0] if args else "collect"
-    known = cmd in ("collect", "sample", "sampler-install", "native-usage") or cmd[:1] == "-"
-    if "-h" in args or "--help" in args or not known:  # never collect on help or a typo
-        (sys.stdout if known else sys.stderr).write(__doc__ or "usage: collect.py COMMAND\n")
-        sys.exit(0 if known else 2)
+    # Never collect on help, an unknown command or an unknown flag.
+    takes = "--days --emails --loop --perf-since --retained-database --roots --since".split()
+    flags = takes + "-h --help --no-git --no-metrics --offline --retained".split()
+    words = [a for i, a in enumerate(args) if not i or args[i - 1] not in takes]
+    ok = cmd in ("collect", "sample", "sampler-install", "native-usage") or cmd[:1] == "-"
+    ok = ok and all(w in flags for w in words if w[:1] == "-")
+    if "-h" in words or "--help" in words or not ok:
+        (sys.stdout if ok else sys.stderr).write(__doc__ or "usage: collect.py COMMAND\n")
+        sys.exit(0 if ok else 2)
     offline = "--offline" in args
     if cmd == "sample":
         loop = arg("--loop")
@@ -2105,24 +2110,16 @@ def main(argv=None):
             time.sleep(float(loop))
     if cmd == "sampler-install":
         return sampler_install()
+    hello = dict(t="hello", machine=machine_name(), os=os.uname().sysname, ncpu=os.cpu_count())
     if cmd == "native-usage":
-        emit(dict(t="hello", machine=machine_name(), os=os.uname().sysname, ncpu=os.cpu_count()))
+        emit(hello)
         since = float(arg("--since", time.time() - 60))
         collect_claude(since, offline=offline)
         collect_codex(since, offline=offline)
         return
     days = float(arg("--days", 400))
     now = time.time()
-    emit(
-        {
-            "t": "hello",
-            "machine": machine_name(),
-            "os": os.uname().sysname,
-            "ncpu": os.cpu_count(),
-            "version": VERSION,
-            "now": int(now),
-        }
-    )
+    emit(dict(hello, version=VERSION, now=int(now)))
     cutoff = now - days * 86400
     cwds = set()
 
