@@ -35,9 +35,13 @@ from zero usage or zero expense. This story changes presentation, not accounting
 ## Acceptance Criteria
 
 - [ ] **US-002-AC1** — Given observed account windows, when I open Accounts, then each account shows its plan, remaining window capacity, reset time and observation time independently of session-date filters.
+  - Evidence (2026-12-25, `npx playwright test e2e/unified.spec.js`: 30 passed): `e2e/unified.spec.js` "accounts prioritize observed capacity and distinguish quota resets from charges" asserts remaining capacity, reset and observation time. Not yet asserted: plan, and independence from session-date filters.
 - [ ] **US-002-AC2** — Given a recorded charge or paid reset, when I inspect account expenses, then billing periods and charge provenance are distinct from scheduled quota resets; absent receipts are explained.
+  - Evidence (2026-12-25, `npx playwright test e2e/unified.spec.js`: 30 passed): `e2e/unified.spec.js` "accounts prioritize observed capacity and distinguish quota resets from charges" asserts that absent charges are explained. Not yet asserted: a recorded charge or paid reset shown distinct from scheduled resets.
 - [ ] **US-002-AC3** — Given sessions with route and owner evidence but no verified payer, when I inspect account-linked usage, then unassigned usage remains visible and the UI explains why owner or route alone cannot prove billing.
+  - Evidence (2026-12-25, `npx playwright test e2e/unified.spec.js`: 30 passed): Not yet asserted: no test covers unassigned account-linked usage or the owner/route explanation.
 - [ ] **US-002-AC4** — Given expired or unavailable account observations, when I inspect capacity, then stale evidence is labeled and no current availability is invented.
+  - Evidence (2026-12-25, `npx playwright test e2e/unified.spec.js`: 30 passed): Not yet asserted: no test uses expired or unavailable account observations.
 
 ## Edge Cases
 

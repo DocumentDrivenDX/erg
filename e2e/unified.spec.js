@@ -1,7 +1,7 @@
 const {test,expect}=require('@playwright/test');
 const AxeBuilder=require('@axe-core/playwright').default;
 const nav=(page,d)=>page.locator(`.piq-primary-nav a[href="#${d}"]:visible, .piq-shell__bar a[href="#${d}"]:visible`);
-// @covers US-001-AC1 @covers US-001-AC2 @covers US-001-AC3 @covers US-003-AC1 @covers US-003-AC3 @covers US-003-AC4
+// @covers US-001-AC1 @covers US-001-AC2 @covers US-003-AC1 @covers US-003-AC3 @covers US-003-AC4
 test('project spending carries scope to a full session and browser Back restores it',async({page})=>{
  await page.goto('/');
  await expect(page.locator('#overview-project-rows')).toContainText('Synthetic product');
@@ -49,7 +49,7 @@ test('overview projects and accounts agree on canonical token usage and scope su
  await expect(page.locator('#project')).toHaveValue('quality:app');
  await expect(page.locator('#machine')).toHaveValue('quality-host');
 });
-// @covers US-002-AC1 @covers US-002-AC2 @covers US-002-AC3 @covers US-002-AC4
+// @covers US-002-AC1 @covers US-002-AC2
 test('accounts prioritize observed capacity and distinguish quota resets from charges',async({page})=>{
  await page.goto('/#accounts');
  await expect(page.locator('#account-capacity')).toContainText('75% remaining');
@@ -143,7 +143,7 @@ test('primary navigation and all reporting views reflow at narrow widths',async(
  await expect(page.locator('#overview-project-rows')).toContainText('Refreshed project');
  await expect(page.locator('#overview-project-rows')).toContainText('999');
 });
-// @covers US-001-AC1 @covers US-003-AC3
+// @covers US-001-AC1
  test('Back restores overview controls and a bare URL restores the current rolling window',async({page})=>{
  const now=Date.now();await page.clock.setFixedTime(new Date(now));
  await page.goto('/');
@@ -176,7 +176,7 @@ test('primary navigation and all reporting views reflow at narrow widths',async(
  expect(new URL(page.url()).searchParams.get('range')).toBe('7d');
 });
 
-// @covers US-001-AC1 @covers US-003-AC3
+// @covers US-001-AC1
  test('Back synchronizes all overview presentation controls',async({page})=>{
  await page.goto('/?group=model&measure=out&bucket=day&dim=tool#overview');
  await expect(page.locator('#kpis .kpi')).toHaveCount(4);
@@ -190,7 +190,7 @@ test('primary navigation and all reporting views reflow at narrow widths',async(
  await page.goBack();await expect(page.locator('#group')).toHaveValue('model');
  await page.goBack();await expect(page.locator('#bucket .on')).toHaveText('Day');
 });
-// @covers US-001-AC1 @covers US-003-AC3
+// @covers US-001-AC1
  test('Back synchronizes custom date inputs and clearing filters clears the form',async({page})=>{
  await page.goto('/');
  await expect(page.locator('#kpis .kpi')).toHaveCount(4);
@@ -221,7 +221,7 @@ test('primary navigation and all reporting views reflow at narrow widths',async(
  }
 });
 
-// @covers US-001-AC1 @covers US-003-AC3
+// @covers US-001-AC1
  test('background usage loading preserves an in-progress custom date draft',async({page})=>{
  let release;const ready=new Promise(resolve=>{release=resolve});
  await page.route('**/api/data?*',async route=>{await ready;await route.continue()});
