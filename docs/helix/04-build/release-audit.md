@@ -11,10 +11,10 @@ and the [PRD](../01-frame/prd.md).
 
 | Area | Implemented and open |
 | --- | --- |
-| Local capture and reports | Native Claude, Codex, Pi, Grok and Antigravity sessions, plus selected OpenCode and Copilot formats. SQLite, replay-safe usage, opt-in forward history, offline rates, explicit project splits and independent loopback reporting. Linux supports foreground collection/reporting and cron. Managed service installation is macOS-only. |
+| Local capture and reports | Native Claude, Codex and Pi sessions; Grok (usage as validated `summary_only` totals) and Antigravity (activity times only, token counts unknown) in the packaged collector, not the standalone or SSH collector; plus selected OpenCode and Copilot formats. SQLite, replay-safe usage, opt-in forward history, offline rates, explicit project splits and independent loopback reporting. Linux supports foreground collection/reporting and cron. Managed service installation is macOS-only. |
 | Work and host | Verified commit/PR links, explicit task tags, prompt sizes, host counters, lagged correlation and unexplained-load views. Fizeau sessions and quota are read. General GPU/thermal coverage, Fizeau measurement capture and versioned work-unit/energy efficiency remain incomplete. |
-| Gateway and central | Gateway reads retain requester and usage, and the Coverage table flags gateway-only days. Reconciliation requires exact shared identity; the legacy gateway fetch puts its ID in the synthetic UID and omits canonical `request_id`. The PRD's token-similarity sketch is obsolete. The self-hosted hub store (raw-call closing, backup and restore) is on main. A ClickHouse hybrid hub store is an open pull request, not shipped. Private rollout, project master sync and fleet qualification remain open. OTel stays deferred. |
-| Release proof | The implementation plan still describes a candidate awaiting publication. Refresh the docs for the current split CI gates, bump the static version and installed-smoke expectation, and qualify the exact stable revision. The scheduled Heavy workflow has failed weekly on macOS since 2026-12-14 because of a test temp-path bug with symlinked temporary directories; the fix is in draft pull request #34 and is not merged. PRD targets of 2% reconciliation, 90% price coverage, first report under five minutes and 10× representative catch-up capacity lack current release evidence. |
+| Gateway and central | Gateway reads retain requester and usage, and the Coverage table flags gateway-only days. Reconciliation requires exact shared identity; the legacy gateway fetch puts its ID in the synthetic UID and omits canonical `request_id`. The PRD's token-similarity sketch is obsolete. The self-hosted hub store (raw-call closing, backup and restore) is on main. A ClickHouse hybrid hub store is open pull request #30, not shipped. Private rollout, project master sync and fleet qualification remain open. OTel stays deferred. |
+| Release proof | The implementation plan still describes a candidate awaiting publication. Refresh the docs for the current split CI gates, bump the static version and installed-smoke expectation, and qualify the exact stable revision. The scheduled Heavy workflow failed weekly on macOS from 2026-12-14 because of a test temp-path bug with symlinked temporary directories (fixed by #34); #31 was red on macOS for the same bug. Heavy must show green on main before qualification. The ADR-004 hub release gate is open: kill-at-commit and restore tests are missing, and no 100 calls/s load run is recorded. PRD targets of 2% reconciliation, 90% price coverage, first report under five minutes and 10× representative catch-up capacity lack current release evidence. |
 
 ## Dependencies
 
@@ -23,8 +23,9 @@ dependency updates. It refreshed the `filelock` development pin and groups the
 browser tools under npm Dependabot updates with the existing labels plus
 `ci:full`; the workflow uses that label to require a successful heavy run. The
 earlier axe and Playwright pull requests #15 and #18 were closed unmerged.
-Still open: the workflow-only updates #16 (`setup-uv`) and #17 (`setup-node`),
-and the Playwright bump #31 in the browser-tools group.
+Still open: the workflow-only updates #16 (`setup-uv` 10.3.3 → 10.4.2, green) and
+#17 (`setup-node` 7.1.0 → 7.2.0, green), and the Playwright bump #31 (1.65.2 →
+1.66.1) in the browser-tools group, red on macOS until #34.
 
 ## Scorecard inputs
 
