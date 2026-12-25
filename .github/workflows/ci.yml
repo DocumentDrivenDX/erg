@@ -12,13 +12,18 @@ name: CI
 # Branch protection: old checks "quality", "runtime (os, py)" and "ldp-compiler"
 # no longer exist; new required checks: "quality-fast" and "evidence-gate".
 # Required checks must run on every PR, including documentation-only changes.
+#
+# Draft PRs: quality-fast, full and evidence-gate are skipped (a skipped job
+# reports as passing for merge purposes). Marking the PR ready for review
+# triggers `ready_for_review`, which runs everything; the concurrency group
+# cancels any older run of the same PR. Pushes to main and tags are unchanged.
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
 
 permissions:
   contents: read
@@ -30,6 +35,7 @@ concurrency:
 jobs:
   quality-fast:
     name: quality-fast
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -65,7 +71,7 @@ jobs:
 
   full:
     name: Heavy suite (ci:full)
-    if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft != true && contains(github.event.pull_request.labels.*.name, 'ci:full')
     uses: ./.github/workflows/heavy.yml
 
   # Cheap gate (seconds): proves the heavy suite was run for this exact tree.
@@ -74,7 +80,7 @@ jobs:
   # heavy job passed, OR (c) the diff touches no path the heavy suite covers.
   evidence-gate:
     name: evidence-gate
-    if: always() && github.event_name == 'pull_request'
+    if: always() && github.event_name == 'pull_request' && github.event.pull_request.draft != true
     needs: [full]
     runs-on: ubuntu-latest
     timeout-minutes: 5
