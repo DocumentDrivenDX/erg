@@ -23,9 +23,9 @@ dependency updates. It refreshed the `filelock` development pin and groups the
 browser tools under npm Dependabot updates with the existing labels plus
 `ci:full`; the workflow uses that label to require a successful heavy run. The
 earlier axe and Playwright pull requests #15 and #18 were closed unmerged.
-Still open: the workflow-only updates #16 (`setup-uv` 10.3.3 → 10.4.2, green) and
-#17 (`setup-node` 7.1.0 → 7.2.0, green), and the Playwright bump #31 (1.65.2 →
-1.66.1) in the browser-tools group, red on macOS until #34.
+The workflow-only updates #16 (`setup-uv` 10.3.3 → 10.4.2) and #17
+(`setup-node` 7.1.0 → 7.2.0) merged on 2026-12-25. Still open: the Playwright
+bump #31 (1.65.2 → 1.66.1) in the browser-tools group, red on macOS until #34.
 
 ## Scorecard inputs
 
