@@ -35,9 +35,13 @@ from zero usage or zero expense. This story changes presentation, not accounting
 ## Acceptance Criteria
 
 - [ ] **US-001-AC1** — Given a populated report, when I select a period and project and open its details, then the same backend, scope, allocation revision, token total and cost bases remain visible through folder, session and work drill-down.
+  - Evidence (2026-12-25, `npx playwright test e2e/unified.spec.js`: 30 passed): `e2e/unified.spec.js` "project spending carries scope to a full session and browser Back restores it" asserts project scope, token total and Back/reload through project → session. Not yet asserted: allocation revision, cost bases, folder and work drill-down.
 - [ ] **US-001-AC2** — Given subscription and metered usage, when I compare expense and rack-rate value, then separate values identify period, allocation basis, coverage and estimate ranges without summing rack value into expense.
+  - Evidence (2026-12-25, `npx playwright test e2e/unified.spec.js`: 30 passed): `e2e/unified.spec.js` "project spending carries scope to a full session and browser Back restores it" asserts the Rack-rate value label; `e2e/unified.spec.js` "overview projects and accounts agree on canonical token usage and scope survives switching" asserts money is available. Not yet asserted: separate period, allocation basis, coverage and ranges, and that rack value is not summed into expense.
 - [ ] **US-001-AC3** — Given missing rates, charges or project links, when I expand the gap summary, then affected counts, reasons and available corrective actions are shown; excluded amounts never become zero.
-- [ ] **US-001-AC4** — Given a stale, warming or unavailable report, when I open or refresh the investigation, then the last completed results and reporting-through time stay labeled, or a recoverable unavailable state preserves scope.
+  - Evidence (2026-12-25, `npx playwright test e2e/unified.spec.js`: 30 passed): Not yet asserted: no test expands the gap summary or checks counts, reasons, actions or non-zero excluded amounts; the e2e tests only check that `#money-gaps` is visible.
+- [x] **US-001-AC4** — Given a stale, warming or unavailable report, when I open or refresh the investigation, then the last completed results and reporting-through time stay labeled, or a recoverable unavailable state preserves scope.
+  - Evidence (2026-12-25, `npx playwright test e2e/unified.spec.js`: 30 passed): `e2e/unified.spec.js` "a failed refresh retains the last complete project results and offers recovery" asserts retained results and their label after a failed refresh; the Databricks denial test in the same file asserts an explicit unavailable state that keeps the backend.
 
 ## Edge Cases
 
