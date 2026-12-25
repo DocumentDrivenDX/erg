@@ -24,7 +24,7 @@ Implementation is `erg/`, `central/`, `tests/`, `e2e/`, CI workflows, the tag
    2026-12-14 because of a test temp-path bug. The fix is a test-only, one-line
    change.
 3. The design and build documents lag the code:
-   - the architecture module map covers about 25 of 79 modules;
+   - the architecture module map names 20 of 75 modules;
    - the implementation plan and release audit predate PRs #20 to #33;
    - CHANGELOG stops at rc1;
    - the README has no `erg hub` section.
@@ -69,7 +69,7 @@ ASSERTED_UNBACKED.
 
 | ID | Class | Finding | Evidence |
 |---|---|---|---|
-| S1 | STALE | The architecture module map omits 54 of 79 `erg/*.py` modules, including all `hub_*`, `work*`, `history_*`, `project_*` and `report_*` modules. | `docs/helix/02-design/architecture.md` |
+| S1 | STALE | The architecture module map omits 55 of 75 `erg/*.py` modules, including all `hub_*`, `work*`, `history_*`, `project_*` and `report_*` modules. | `docs/helix/02-design/architecture.md` |
 | S2 | STALE_PLAN | The implementation plan's self-hosted slices 1 and 3 show as future work, but they shipped in #21, #23, #26 and #27. | `docs/helix/04-build/implementation-plan.md` |
 | S3 | STALE | The release audit's head SHA, dependency PR status, merged features and Grok row are all out of date. | `docs/helix/04-build/release-audit.md` |
 | S4 | STALE | CHANGELOG has no entry since 2026-10-29, although 134 commits have landed since `v0.1.0rc1`. | `CHANGELOG.md` |
