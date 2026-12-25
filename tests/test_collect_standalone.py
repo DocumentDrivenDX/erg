@@ -11,11 +11,16 @@ from pathlib import Path
 
 COLLECT = Path(__file__).resolve().parent.parent / "erg" / "collect.py"
 STAMP = "2026-01-02T03:04:05.000Z"
+# Every variable collect.py reads that could point outside the temporary home.
 FOREIGN_ENV = (
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
+    "ERG_DISCOVERY_FILE",
+    "HARNESS_CLAUDE_NATIVE_BRIDGE_DIR",
+    "OMNIGENT_DATA_DIR",
     "PI_CODING_AGENT_DIR",
     "PI_CODING_AGENT_SESSION_DIR",
+    "XDG_DATA_HOME",
 )
 
 
