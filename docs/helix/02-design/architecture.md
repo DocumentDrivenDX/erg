@@ -225,6 +225,90 @@ active duration from observed intervals rather than assuming complete hours.
 | `erg/server.py`, reporting modules and static UI | Bounded reports and presentation | Reports and HTTP endpoints | Local/report backend adapters | Collection scheduling, browser-held cloud credentials |
 | `erg/cli.py`, `erg/service.py` | Component construction and lifecycle | main, service entrypoints | Component public APIs | Embedded accounting rules or SDKs on Macs |
 
+## Module map
+
+Every `erg/*.py` module, by area. `erg/collect.py` is the independently runnable single-file collector (standard library only) and must stay so. The delivery boundary is checked mechanically; other boundaries are by convention. A dash means no governing artifact is named yet.
+
+| Module | Area | Responsibility | Governing artifact |
+|---|---|---|---|
+| `erg/__init__.py` | support | Package marker | - |
+| `erg/collect.py` | capture | Single-file stdlib collector: discovery, parsing and NDJSON emission of sessions, usage and host metrics | FR-1, FR-3, FR-23, CONTRACT-001 |
+| `erg/history.py` | capture | Forward-only native history store, source checkpoints, scans and capture evidence | FR-35, CONTRACT-001 |
+| `erg/history_opencode.py` | capture | Bounded read-only snapshots of OpenCode's mutable SQLite transcript rows | FR-35 |
+| `erg/history_repair.py` | capture | Repair metadata on retained records with exact native UUIDs | FR-35 |
+| `erg/history_projection.py` | history & projection | Durable bounded projection from retained events, independent of upstream logs | FR-35 |
+| `erg/history_browse.py` | history & projection | Invalidation and background tiles for session browsing | FR-38 |
+| `erg/edit_projection.py` | history & projection | Edit-only replay of retained bodies captured before projector v2 | FR-35 |
+| `erg/call_projection.py` | history & projection | Derived canonical call winners; raw llm rows stay authoritative | CONTRACT-005 |
+| `erg/titles.py` | history & projection | Private display titles; never identity or attribution | FR-38 |
+| `erg/session_sources.py` | capture | Metadata-only readers for locally installed Grok and Antigravity CLIs | FR-3 |
+| `erg/session_usage.py` | history & projection | Shared full-session usage metrics, independent of PR attribution | FR-31 |
+| `erg/source_audit.py` | capture | Bounded metadata-only discovery and checkpoint evidence | FR-36 |
+| `erg/file_events.py` | capture | Filesystem hints that accelerate capture; checkpoints remain the proof | FR-35 |
+| `erg/routes.py` | capture | Allowlisted session-time routing evidence from agent and wrapper configuration | FR-34 |
+| `erg/local_proxy.py` | capture | Opt-in loopback inference capture; request bodies durable before forwarding | FR-37 |
+| `erg/local_backend.py` | capture | Explicit macOS enrollment of an existing ds4 server behind local capture | FR-37 |
+| `erg/unified.py` | capture | Versioned content-free observation contract and durable export journal | FR-39, UF-002 |
+| `erg/store.py` | capture | SQLite schema, ingest of collector NDJSON, rollup metrics | FR-2, CONTRACT-001 |
+| `erg/metric_rollups.py` | history & projection | Derived hourly host metrics; raw rows remain the oracle | FR-8, FR-10 |
+| `erg/overhead.py` | support | Cumulative CPU accounting of the monitor's own workers | - |
+| `erg/accounting.py` | accounting & rates | Observed identity, entitlement and quota history | FR-28, FR-33, CONTRACT-003 |
+| `erg/account_probe.py` | accounting & rates | Bounded read-only Codex account RPC; no inference or login | FR-29, CONTRACT-003 |
+| `erg/account_probe_context.py` | accounting & rates | Nonsecret evidence for sharing one account probe within a poll | FR-29 |
+| `erg/account_reports.py` | accounting & rates | Account valuation and subscription rules, independent of work attribution | FR-17, FR-30 |
+| `erg/codex_billing.py` | accounting & rates | Read-only Codex billing capture; secrets stay in memory | FR-30 |
+| `erg/costs_bridge.py` | accounting & rates | Cached aggregate cost evidence; no billable refresh on status polls | FR-14, FR-30 |
+| `erg/quota_import.py` | accounting & rates | Import explicitly timestamped quota snapshots | FR-29 |
+| `erg/quota_projection.py` | accounting & rates | Incremental quota summaries; source history stays authoritative | FR-29 |
+| `erg/fizeau_caches.py` | accounting & rates | Local readers for fizeau quota caches | FR-29 |
+| `erg/fizeau_quota.py` | accounting & rates | Quota rows from fizeau subscription quota caches | FR-29 |
+| `erg/fizeau_sessions.py` | capture | Project one fizeau session log into one session row | FR-3 |
+| `erg/orca_limits.py` | accounting & rates | Cross-subscription quota rows from Orca managed-account readings | FR-29 |
+| `erg/rates.py` | accounting & rates | Dated API-equivalent value, distinct from historical charges | FR-15, FR-16, FR-17 |
+| `erg/rate_catalog.py` | accounting & rates | Immutable Unity Catalog rate catalogs with an offline local snapshot | FR-16 |
+| `erg/monetary.py` | accounting & rates | One allocation of recorded period expense for all dashboard views | FR-44 |
+| `erg/projects.py` | projects & reporting | Local project catalog and deterministic allocation policy | FR-41, FR-42, CONTRACT-004 |
+| `erg/project_admin.py` | projects & reporting | Revision-checked project metadata changes; never edits captured data | FR-41 |
+| `erg/project_scope.py` | projects & reporting | Shared temporal project hierarchy | FR-43, CONTRACT-004 |
+| `erg/project_dataset.py` | projects & reporting | Shared project/folder allocation for usage, work and valuation | FR-43, CONTRACT-004 |
+| `erg/project_reports.py` | projects & reporting | Read-only project cost reporting over canonical calls | FR-44, CONTRACT-005 |
+| `erg/project_rollups.py` | projects & reporting | Durable hourly reporting rebuilt off the request path | CONTRACT-005 |
+| `erg/rollup_dependencies.py` | projects & reporting | Couple hours whose canonical winner can move | CONTRACT-005 |
+| `erg/report_scope.py` | projects & reporting | Validated reporting filters shared by usage, projects and work | FR-18 |
+| `erg/report_sqlite.py` | projects & reporting | SQLite read optimizations; unified SQL stays the parity oracle | FR-25 |
+| `erg/report_views.py` | projects & reporting | View-specific wire shapes over the read model | FR-18 |
+| `erg/report_evidence.py` | projects & reporting | Work and account facts published with Usage/Costs, never on HTTP reads | FR-26 |
+| `erg/report_delivery.py` | delivery | Approved content-free reporting evidence in the delivery journal | CONTRACT-006 |
+| `erg/work.py` | work & effectiveness | Content-free input/context capture and evidence-based PR effectiveness | FR-11, FR-32, CONTRACT-002 |
+| `erg/work_intervals.py` | work & effectiveness | Reuse attribution only where governing facts are stable | CONTRACT-002 |
+| `erg/work_projection.py` | work & effectiveness | Forward checkpointed work evidence from retained bodies | CONTRACT-002 |
+| `erg/work_retained.py` | work & effectiveness | Bounded repair of work evidence from the retained corpus | CONTRACT-002 |
+| `erg/work_tools.py` | work & effectiveness | Allowlisted work evidence from paired native tools; never executes log text | CONTRACT-002 |
+| `erg/placement.py` | work & effectiveness | Local allowance and Dispatcher outcome evidence from SQLite, without collecting | - |
+| `erg/delivery_protocol.py` | delivery | Pure bounded wire encoding, digests and chunks | CONTRACT-006, ADR-002 |
+| `erg/delivery_journal.py` | delivery | Atomic forward-only capture journal, batches and receipt cursors | CONTRACT-006 |
+| `erg/delivery_client.py` | delivery | Independent HTTPS retry worker; no cloud SDK | CONTRACT-006 |
+| `erg/delivery_service.py` | delivery | Independent forward delivery service lifecycle | CONTRACT-006 |
+| `erg/delivery_inventory.py` | delivery | Read-only cost planning inventory | CONTRACT-006 |
+| `erg/databricks.py` | delivery | Databricks SQL transport, snapshot sync and report backend | FR-24, FR-25 |
+| `erg/gateway.py` | delivery | Databricks AI Gateway usage ingest | FR-5, FR-6 |
+| `erg/cloud_dashboard.py` | delivery | Incremental private cache of verified Delta items | FR-25, UF-002 |
+| `erg/cloud_history.py` | delivery | Read-only parameterized Unity Catalog session browser | FR-25 |
+| `erg/hub_fields.py` | self-hosted hub | Reduction and validation of the usage-only profile | ADR-004, TD-002-self-hosted-server |
+| `erg/hub_send.py` | self-hosted hub | Send reduced observations from one ledger over HTTPS | ADR-004, TD-002-self-hosted-server |
+| `erg/hub_http.py` | self-hosted hub | Loopback HTTPS handler and server for the hub | ADR-004, TD-002-self-hosted-server |
+| `erg/hub_store.py` | self-hosted hub | Transactional usage delivery, Dispatcher work storage and daily closing | ADR-004, TD-002-self-hosted-server |
+| `erg/hub_calls.py` | self-hosted hub | One narrow row per call copy; per-session totals follow changes | ADR-004, TD-002-self-hosted-server |
+| `erg/hub_prices.py` | self-hosted hub | Exact list prices in whole tokens times dollars per million | ADR-004, TD-002-self-hosted-server |
+| `erg/hub_scorecard.py` | self-hosted hub | Scorecard over a consistent snapshot of work, totals and calls | ADR-004, TD-002-scorecard-fixture |
+| `erg/hub_service.py` | self-hosted hub | Online backup, safe restore and closing toggle | ADR-004, TD-002-self-hosted-server |
+| `erg/server.py` | server & CLI | Independent reporting service; loopback project administration | FR-23, FR-25 |
+| `erg/reporter_service.py` | server & CLI | Independent local reporter lifecycle; never collects or exports | FR-23, FR-39 |
+| `erg/service.py` | server & CLI | User service, Pi hook setup and independent fast/full capture | FR-23, FR-39 |
+| `erg/cli.py` | server & CLI | `sync`, `serve` and sampler entrypoints | FR-23 |
+| `erg/static/` | server & CLI | Dashboard HTML, CSS and JS served by the reporter | FR-18 |
+| `erg/hooks/` | capture | Pi hook script (`pi.mjs`) installed by `erg/service.py` | FR-3 |
+
 ## Quality Attributes
 
 | Attribute | Required behavior | Verification |
