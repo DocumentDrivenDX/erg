@@ -227,7 +227,13 @@ active duration from observed intervals rather than assuming complete hours.
 
 ## Module map
 
-Every `erg/*.py` module, by area. `erg/collect.py` is the independently runnable single-file collector (standard library only) and must stay so. The delivery boundary is checked mechanically; other boundaries are by convention. A dash means no governing artifact is named yet.
+Every `erg/*.py` module, by area. A dash means no governing artifact is named yet.
+
+`erg/collect.py` is the independently runnable single-file collector. Its default collection path is stdlib-only and runs standalone. Route enrichment (`from erg import routes`, guarded by `except ImportError`, so route rows are dropped silently) and `--retained` (`from erg import history, store`, unguarded) need the `erg` package. Nothing yet tests the standalone collection case.
+
+Mechanically checked boundaries:
+- `scripts/quality.py` `architecture()`: every `erg/*.py` module imports only the standard library or `erg`; the allowed `erg` imports of `projects`, `report_scope`, `project_scope`, `project_reports` and `project_admin`; and no import cycle outside the baseline in `quality/baseline.json`.
+- `scripts/check-delivery-boundaries.py`: covers `delivery_protocol`, `delivery_journal`, `delivery_client` and `delivery_inventory` only. The other delivery-area modules (`delivery_service`, `report_delivery`, `databricks`, `gateway`, `cloud_*`) and the `hub_*` modules have no module-specific check.
 
 | Module | Area | Responsibility | Governing artifact |
 |---|---|---|---|
@@ -308,6 +314,8 @@ Every `erg/*.py` module, by area. `erg/collect.py` is the independently runnable
 | `erg/cli.py` | server & CLI | `sync`, `serve` and sampler entrypoints | FR-23 |
 | `erg/static/` | server & CLI | Dashboard HTML, CSS and JS served by the reporter | FR-18 |
 | `erg/hooks/` | capture | Pi hook script (`pi.mjs`) installed by `erg/service.py` | FR-3 |
+
+The `hub_*` rows describe the SQLite store as accepted in ADR-004. Open pull request #30 (ADR-005) would add `hub_backend`, `hub_clickhouse`, `hub_hybrid`, `hub_install` and `hub_meta` and rewrite `hub_store`, `hub_service` and `hub_http`. It does not edit this document, so the map needs updating if #30 lands. FR-29 (quota windows, resets and limit events) covers the quota data that `orca_limits`, `fizeau_*` quota readers and `quota_import` record; it does not specify their import commands.
 
 ## Quality Attributes
 
