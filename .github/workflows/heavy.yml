@@ -56,6 +56,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
+      # Report every platform; one failure must not cancel the others.
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
         python: ['3.8', '3.12']
