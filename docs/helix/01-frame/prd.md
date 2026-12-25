@@ -186,7 +186,7 @@ Deferred items tracked in `docs/helix/parking-lot.md`.
 ### Subsystem: Centralization
 
 - **FR-21** — *Deferred: the operator deferred OTel work (see concerns.md, Observability Applicability).* Captured sessions can be exported as standard OpenTelemetry traces compatible with the Fizeau telemetry contract.
-- **FR-22** — A research-backed path exists for sending session traces and host metrics to the organization's Databricks tables; this follows local capture. The non-OTel path is FR-24 with CONTRACT-006 (`host_metric` record kind); an OTel trace path is deferred with FR-21.
+- **FR-22** — A research-backed path exists for sending session traces and host metrics to the organization's Databricks tables; this follows local capture. The non-OTel path is designed but not implemented: FR-24 delivery with draft CONTRACT-006 `host_metric` records, which no producer emits yet (`erg/report_delivery.py` excludes metric observations from delivery). An OTel trace path is deferred with FR-21.
 
 ## Acceptance Test Sketches
 
@@ -242,7 +242,7 @@ Current decisions, recorded without making them (rationale belongs in ADRs).
 ## Open Questions
 
 - [ ] Which additional agents expose capturable sessions? — blocks FR-1 scope beyond P0, answered by `docs/research/agent-telemetry.md`
-- [x] What write path carries host metrics into Databricks (Unity Catalog table)? — blocks FR-22; answered by FR-24 and CONTRACT-006, whose `host_metric` record kind is implemented in `erg/delivery_protocol.py`
+- [ ] What write path carries host metrics into Databricks (Unity Catalog table)? — blocks FR-22; write path designated (FR-24 delivery with draft CONTRACT-006 `host_metric` records), but no producer exists yet: `erg/report_delivery.py` excludes metric observations
 - [ ] Do session logs need OpenTelemetry on top for centralization, or is backfilled export enough? — blocks FR-21 design, answered by `docs/research/agent-telemetry.md`; deferred with FR-21
 - [ ] Which work-unit definitions earn evidence? — blocks FR-12, answered by `docs/research/work-units.md`
 - [ ] Which price sources can the gateway provide live? — blocks FR-16, answered by `docs/research/pricing-sources.md`
