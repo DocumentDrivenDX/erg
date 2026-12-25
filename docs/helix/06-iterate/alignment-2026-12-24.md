@@ -123,10 +123,10 @@ work.
 | # | Slice | Closes | Proof | Size | Model | Depends on | Files | State |
 |---|---|---|---|---|---|---|---|---|
 | 1 | Resolve the hub test scratch dir | A1 | Fails on main and passes with the fix under `TMPDIR=/tmp/`. Heavy macOS jobs green via `ci:full`. | S | Opus | none | `tests/test_hub_store.py` | PR #34 |
-| 2 | This alignment and queue | all | Review | S | Opus | none | `docs/helix/06-iterate/alignment-2026-12-24.md` | PR open |
-| 3 | CHANGELOG Unreleased section for #19..#33 | S4 | Review against `git log v0.1.0rc1..main` | S | Sonnet | none | `CHANGELOG.md` | PR open |
-| 4 | Refresh the release audit | S3 | Review against `gh pr list` and `git rev-parse` | S | Sonnet | none | `docs/helix/04-build/release-audit.md` | PR open |
-| 5 | Map every module in architecture.md | S1 | A loop over `erg/*.py` finds every name in the doc | M | Sonnet | none | `docs/helix/02-design/architecture.md` | PR open |
+| 2 | This alignment and queue | all | Review | S | Opus | none | `docs/helix/06-iterate/alignment-2026-12-24.md` | PR #35 |
+| 3 | CHANGELOG Unreleased section for #19..#33 | S4 | Review against `git log v0.1.0rc1..main` | S | Sonnet | none | `CHANGELOG.md` | PR #36 |
+| 4 | Refresh the release audit | S3 | Review against `gh pr list` and `git rev-parse` | S | Sonnet | none | `docs/helix/04-build/release-audit.md` | PR #37 |
+| 5 | Map every module in architecture.md | S1 | A loop over `erg/*.py` finds every name in the doc | M | Sonnet | none | `docs/helix/02-design/architecture.md` | PR #38 |
 | 6 | PRD ID hygiene: give the hub requirement its own ID, mark FR-21/22 deferred, close the answered FR-22 question | S6, S7 | Grep for dangling `FR-28` references; review | S | Opus | none | `prd.md`, any doc citing FR-28 | Ready |
 | 7 | e2e tests for FR-10 unexplained load and FR-19 lag/TRUST-02 | T1, T2 | New Playwright tests pass in `npm test`; evidence gate | M | Sonnet | #1 (Heavy green) | `e2e/local.spec.js` or a new spec, test fixtures | Ready after #1 |
 | 8 | Host-metric tests for GPU, thermal, disk, memory and the istat ring buffer | T3 | New unit tests pass | M | Sonnet | #1 | new `tests/test_host_metrics.py` | Ready after #1 |
