@@ -134,7 +134,7 @@ Deferred items tracked in `docs/helix/parking-lot.md`.
 
 - **FR-11** — Version-control output (commits, code and document lines) is captured per project and attributed to agents where the commit says so.
 - **FR-12** — Work units are computed from a versioned definitions artifact, not from rules embedded in the tool.
-- **FR-13** — A session has an intent label and a value signal when evidence exists (for example a linked commit or merged change), and shows unknown otherwise.
+- **FR-13** — A session has an intent label only from an explicit task tag: a `Task-ID`, `Bead-ID`, `Feature-ID` or `Work-Item` line in its input, an `execute bead` or `ddx try` command, or an `erg work link --task` binding. erg never infers intent from prompt content; without a tag the intent is unknown. A session has a value signal when evidence exists (for example a linked commit or merged change), and shows unknown otherwise.
 
 ### Subsystem: Cost Accounting
 
