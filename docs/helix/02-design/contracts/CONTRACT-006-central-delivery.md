@@ -235,11 +235,10 @@ holds these fields and no others:
 
 | Unit | Metric names (`src`) |
 |---|---|
-| percent 0-100 | `cpu`, `cpu_user`, `cpu_sys`, `mem_pct`, `mem_pressure` (istat, endpointcsv; `cpu` and `mem_pct` also sampler); `gpu`, `gpu_mem`, `battery_pct` (istat); `therm`, `disk_used_pct`, `container_cpu_match`, `container_cpu_other` (endpointcsv) |
-| MB | `mem_mb` (all sources); `mem_compressed_mb`, `swap_mb` (istat, endpointcsv); `mem_demand_mb`, `container_vm_mb` (endpointcsv) |
-| KB/s | `disk_r`, `disk_w`, `net_up`, `net_down` (istat, sampler) |
-| degrees C | `temp_max` (istat; the hottest sensor, chosen by a heuristic value range) |
-| RPM | `fan_rpm` (istat) |
+| percent 0-100 | `mem_pct` (istat, endpointcsv, sampler; the istat value is computed as 100 times used over total); `cpu` (endpointcsv, sampler); `cpu_user`, `cpu_sys`, `mem_pressure`, `therm`, `disk_used_pct`, `container_cpu_match`, `container_cpu_other` (endpointcsv; `mem_pressure` comes from `am_pressure_pct`); `battery_pct` (istat; from the iStat `percentage` column) |
+| MB | `mem_mb` (endpointcsv, sampler); `mem_compressed_mb`, `swap_mb` (endpointcsv); `mem_demand_mb`, `container_vm_mb` (endpointcsv) |
+| KB/s | `disk_r`, `disk_w`, `net_up`, `net_down` (sampler) |
+| passed through as reported by iStat; unit not verified | `cpu`, `cpu_user`, `cpu_sys`, `mem_pressure`, `mem_mb`, `mem_compressed_mb`, `swap_mb`, `gpu`, `gpu_mem`, `disk_r`, `disk_w`, `net_up`, `net_down`, `temp_max` (the hottest sensor, chosen by a heuristic value range), `fan_rpm` (all `istat`); the collector applies no unit conversion to these values |
 | events per second | `decompress_per_s`, `swapout_per_s`, `swapin_per_s` (endpointcsv; from cumulative counters) |
 | unitless | `load1` (all sources); `load_norm`, `comp_ratio`, `pressure_level`, `containers` (endpointcsv); `active` (sampler; 1 when idle under 120 seconds, else 0) |
 
@@ -268,9 +267,8 @@ means the peak is unknown. A sender MUST NOT substitute zero or `v` for an
 unknown value. Consumers MAY use `pk`, or `v` when `pk` is null, to compute a
 maximum, but MUST NOT store that result as `pk`.
 
-Size: `host_metric` records MUST be unchunked. `payload_json` MUST NOT exceed
-1 KiB of UTF-8. A larger record is a schema error, not an oversize record to
-chunk. Batch limits are unchanged.
+Size: `host_metric` size follows this contract's existing size bounds and
+the 413 row, like every other record kind.
 
 ### Administration and reporting
 
