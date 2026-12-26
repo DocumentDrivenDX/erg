@@ -207,6 +207,71 @@ Similar timestamps, models or token totals are insufficient. Keep ambiguous
 source overlap and payer/charge uncertainty visible. Allocate each canonical call
 once using the same temporal project policy as local reporting.
 
+### Host metric records
+
+This record shape is accepted. The rest of this contract keeps its current
+status. No sender produces `host_metric` today. Local delivery still excludes
+`kind='metric'` observations, and building the sender is a later slice. The
+shape is the local `metric` observation, unchanged and with nothing added.
+
+A `host_metric` record carries one canonical host sample. Its `payload_json`
+holds these fields and no others:
+
+| Field | Type | Required | Rule |
+|---|---|---|---|
+| `record_id` | 64 lowercase hex | yes | Local observation `event_id`: SHA-256 of `[1, machine, "metric", uid]` compact JSON. |
+| `record_revision` | positive int64 | yes | Local observation sequence of this snapshot. |
+| `record_kind` | enum string | yes | Exactly `host_metric`. |
+| `schema_version` | integer | yes | Exactly 1. |
+| `machine` | opaque string | yes | The existing persisted machine identity that other record kinds already carry. |
+| `uid` | string | yes | `src:m:ts:iv`, with each part exactly as in this record. |
+| `src` | enum string | yes | `istat`, `endpointcsv` or `sampler`. |
+| `m` | enum string | yes | A metric name from the table below. |
+| `ts` | positive int64 | yes | Sample time in Unix seconds, UTC, as the source reports it. |
+| `iv` | positive integer | yes | Sample interval in seconds: 30 for `sampler`, 300 for `endpointcsv`, and the iStat tier interval for `istat`. |
+| `v` | finite number | yes | Sample value, an average over `iv`, in the metric's unit. |
+| `pk` | finite number or null | yes, nullable | Peak over `iv` in the same unit. It is null when the source reports no peak. |
+| `content_hash` | 64 lowercase hex | yes | SHA-256 of `{uid, ts, src, m, iv, v, pk}` as compact JSON with sorted keys. This is the local observation `content_hash`. |
+
+| Unit | Metric names (`src`) |
+|---|---|
+| percent 0-100 | `cpu`, `cpu_user`, `cpu_sys`, `mem_pct`, `mem_pressure` (istat, endpointcsv; `cpu` and `mem_pct` also sampler); `gpu`, `gpu_mem`, `battery_pct` (istat); `therm`, `disk_used_pct`, `container_cpu_match`, `container_cpu_other` (endpointcsv) |
+| MB | `mem_mb` (all sources); `mem_compressed_mb`, `swap_mb` (istat, endpointcsv); `mem_demand_mb`, `container_vm_mb` (endpointcsv) |
+| KB/s | `disk_r`, `disk_w`, `net_up`, `net_down` (istat, sampler) |
+| degrees C | `temp_max` (istat; the hottest sensor, chosen by a heuristic value range) |
+| RPM | `fan_rpm` (istat) |
+| events per second | `decompress_per_s`, `swapout_per_s`, `swapin_per_s` (endpointcsv; from cumulative counters) |
+| unitless | `load1` (all sources); `load_norm`, `comp_ratio`, `pressure_level`, `containers` (endpointcsv); `active` (sampler; 1 when idle under 120 seconds, else 0) |
+
+Any other `src` or `m` value is a schema error (400). Adding a name needs a
+contract change.
+
+Identity and replay follow the envelope rules. The receiver normalizes the
+payload and recomputes `record_id` and `content_hash`. A mismatch is a schema
+error. An identical local snapshot never gets a new revision. A changed `v` or
+`pk` for the same `src`/`m`/`ts`/`iv` gets a new revision that replaces the
+older one. Overlapping iStat tiers are distinct records because `iv` is part
+of the identity. Samples of one metric from different sources are also
+distinct records. Choosing a source is a reporting rule, not deduplication.
+Until a canonical host-metric projection is specified, a materialized
+`host_metric` record MAY receive a policy-versioned `not_applicable` disposition.
+
+Privacy: only the fields above leave the device. Records MUST NOT carry process
+or application names, paths, hostnames, interface or sensor keys, serials, or
+the raw sampler counters. The `machine` value is the only machine identity.
+Local `note` observations, including the top-apps text, are not host metrics
+and are not delivered under this kind.
+
+Unknown values stay absent. When the source has no value, or reports the `-1`
+sentinel, or a cumulative counter resets, no record is produced. A null `pk`
+means the peak is unknown. A sender MUST NOT substitute zero or `v` for an
+unknown value. Consumers MAY use `pk`, or `v` when `pk` is null, to compute a
+maximum, but MUST NOT store that result as `pk`.
+
+Size: `host_metric` records MUST be unchunked. `payload_json` MUST NOT exceed
+1 KiB of UTF-8. A larger record is a schema error, not an oversize record to
+chunk. Batch limits are unchanged.
+
 ### Administration and reporting
 
 `GET /v1/config` returns an enrollment-authorized snapshot with `config_revision`,
@@ -265,6 +330,13 @@ Operational errors MUST NOT include bodies, credentials or arbitrary SQL payload
 
 ```json
 {"protocol_version":1,"batch_id":"123e4567-e89b-42d3-a456-426614174000","enrollment_id":"enrollment-a","installation_id":"install-a","destination_generation":"pilot-1","items":[{"delivery_seq":1,"record_id":"event-a","record_revision":1,"record_kind":"session_event","record_sha256":"<sha256-of-payload-json-utf8>","payload_json":"{\"record_id\":\"event-a\",\"record_revision\":1,\"record_kind\":\"session_event\",\"tool\":\"pi\",\"session\":\"native-session\",\"source_seq\":1,\"body\":{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Hello\"}}}"}]}
+```
+
+A valid `host_metric` item; an otherwise identical item with `"pk":0`, or with
+`v` omitted for an unknown sample, is invalid:
+
+```json
+{"delivery_seq":2,"record_id":"<sha256-of-observation-key>","record_revision":7,"record_kind":"host_metric","record_sha256":"<sha256-of-payload-json-utf8>","payload_json":"{\"record_id\":\"<sha256-of-observation-key>\",\"record_revision\":7,\"record_kind\":\"host_metric\",\"schema_version\":1,\"machine\":\"machine-a\",\"uid\":\"istat:cpu:1767225600:60\",\"src\":\"istat\",\"m\":\"cpu\",\"ts\":1767225600,\"iv\":60,\"v\":12.5,\"pk\":null,\"content_hash\":\"<sha256-of-observation-payload>\"}"}
 ```
 
 The example uses digest placeholders; an executable fixture MUST compute actual
