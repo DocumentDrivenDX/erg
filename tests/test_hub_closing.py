@@ -247,6 +247,63 @@ class HubClosingTest(unittest.TestCase):
                 self.assertEqual(closed, 0 if kept else 1)
                 self.assertEqual(hub_scorecard.scorecard(self.db, started, started + 1), before)
 
+    def test_pruning_deletes_only_expired_calls_and_keeps_recent_rows_and_totals(self):
+        """One pass drops raw calls older than 90 days, keeps newer rows untouched,
+        and leaves every stored total exactly as it was."""
+        cutoff = NOW - hub_store.RETENTION_SECONDS
+        old_ts = cutoff - 120  # strictly older than 90 days
+        recent_ts = cutoff + 3600  # comfortably inside the retention window
+        accept(
+            self.db,
+            batch(
+                [
+                    dict(call("x:old-session", out=7), ts=old_ts),
+                    dict(call("x:old-other", out=11), session=OTHER, ts=old_ts + 1),
+                    dict(call("x:recent", out=5), session=ALONE, ts=recent_ts),
+                ]
+            ),
+        )
+        hub_store.accept_work(
+            self.db,
+            [
+                job(
+                    "old-a",
+                    started_at=old_ts,
+                    finished_at=old_ts + 10,
+                    sessions=[dict(tool="codex", session=SESSION)],
+                ),
+                job(
+                    "old-b",
+                    started_at=old_ts + 1,
+                    finished_at=old_ts + 11,
+                    sessions=[dict(tool="codex", session=OTHER)],
+                ),
+                job(
+                    "recent",
+                    started_at=recent_ts,
+                    finished_at=recent_ts + 10,
+                    sessions=[dict(tool="codex", session=ALONE)],
+                ),
+            ],
+        )
+        windows = (
+            (old_ts - 60, recent_ts + 60),
+            (old_ts - 1, old_ts + 2),
+            (recent_ts - 1, recent_ts + 60),
+        )
+        before = [hub_scorecard.scorecard(self.db, *window) for window in windows]
+        self.assertEqual(count(self.db), 3)
+
+        self.assertEqual(hub_store.close_expired(self.db, NOW), 2)
+
+        remaining = self.db.execute(
+            "SELECT s.session, c.ts, c.out FROM calls c JOIN sessions s ON s.id=c.session"
+        ).fetchall()
+        self.assertEqual(remaining, [(ALONE, recent_ts, 5)])
+        self.assertEqual(count(self.db, "closed_jobs"), 2)
+        for window, snapshot in zip(windows, before):
+            self.assertEqual(hub_scorecard.scorecard(self.db, *window), snapshot)
+
     def test_closed_price_stays_when_the_card_changes(self):
         def prices(output):
             return dict(
