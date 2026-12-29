@@ -226,7 +226,7 @@ Current decisions, recorded without making them (rationale belongs in ADRs).
 
 - Fizeau telemetry contract (CONTRACT-001, CONTRACT-003) for trace shape and cost provenance.
 - Databricks AI gateway tables and the Unity Gateway trace collector (Beta).
-- Research artifacts in `docs/research/` (work units, agent telemetry, pricing sources) and the definitions and ledger they feed.
+- Research artifacts in `docs/research/` (work units, agent telemetry, pricing sources) and the price ledger they feed.
 
 ## Risks
 
