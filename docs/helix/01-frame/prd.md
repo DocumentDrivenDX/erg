@@ -14,7 +14,7 @@ kind: product
 erg captures coding-agent sessions from as many agents as it can, joins them with host utilization and work-completion evidence, and keeps them in one local ledger that can be centralized.
 Its model is gateway-first: traffic through the AI gateway is already measured, so erg extends the same measurement to the local host to cover traffic the gateway never sees (subscription plans, local models) and to add what a gateway cannot know (host load, intent, value).
 Users are engineers and platform teams who run Claude Code, Codex and Fizeau across machines. The approach is capture first, report second, centralize third.
-Top measures: token totals reconcile within 2% of any source that reports its own, 90% of tokens carry a priced or reported cost, and a new machine reaches a first report in under 5 minutes.
+Top measures: token totals reconcile within 2% of any source that reports its own, 90% of tokens carry a priced or reported cost, and both are computed reports.
 
 ## Problem and Goals
 
@@ -34,10 +34,9 @@ Answering "what did last week's agent work cost per unit of delivered work, and 
 
 | Metric | Target | Measurement Method |
 |--------|--------|--------------------|
-| Token reconciliation against sources that report totals | Within 2% | Reconciliation report against `system.ai_gateway.usage` and provider exports |
-| Tokens costed as reported, configured or estimated | 90% or more | Price coverage report |
+| Token reconciliation against sources that report totals | Within 2% | Computed reconciliation report against `system.ai_gateway.usage` and provider exports |
+| Tokens costed as reported, configured or estimated | 90% or more | Computed price coverage report |
 | Agents captured with a normalized session record | 3 at P0 (Claude Code, Codex, Fizeau); more as research confirms | Adapter count and fixture tests |
-| Time to first report on a new machine | Under 5 minutes | Timed install in CI |
 | Resource use and recovery | Demand-proportional idle/steady use; up to one core during catch-up; at least 10x representative input capacity | Process-tree CPU, records/bytes per second, backlog and recovery tests |
 
 ### Demand-driven processing and catch-up
@@ -66,7 +65,7 @@ one benchmark. Runtime measurements belong in iteration evidence.
 - LLM-application observability (prompt management, evals).
 - Implicit content collection or credential-file capture. Full conversation/tool content requires explicit managed enrollment; transport credentials are excluded.
 - Keystroke logging, a managed erg SaaS, or custom multi-user authentication.
-- Defining the work-unit research or price research inside the tool: those are separate versioned data artifacts that erg consumes.
+- Conducting the work-unit research or price research inside the tool: erg consumes versioned prices as data and keeps its work-unit definition as a versioned constant in code.
 - Deployment orchestration to specific machines; erg must install and run on a variety of hosts, but rollout is outside this product.
 
 Deferred items tracked in `docs/helix/parking-lot.md`.
@@ -98,7 +97,7 @@ Deferred items tracked in `docs/helix/parking-lot.md`.
 ### Should Have (P1)
 
 1. A dated price ledger with offline fallbacks, update scripts, and live gateway prices where available.
-2. Work-unit definitions consumed from a separate definitions artifact.
+2. A versioned work-unit definition kept in code.
 3. Intent and value proxies per session (what the session was for; whether the work was accepted or retained).
 4. Capture for additional agents confirmed by research.
 
@@ -120,7 +119,7 @@ Deferred items tracked in `docs/helix/parking-lot.md`.
 ### Subsystem: Gateway Accounting
 
 - **FR-5** — Gateway usage is ingested with requester identity, and the user can view their own, everyone's, or one requester's usage.
-- **FR-6** — A call visible both in a local source and the gateway is counted once.
+- **FR-6** — A call visible both in a local source and the gateway is counted once, matched only by shared request identity. Similar token counts or timestamps never establish a match; unmatched rows stay as separate evidence.
 - **FR-7** — The report shows which days or machines have gateway usage but no local capture.
 
 ### Subsystem: Host Telemetry
@@ -134,7 +133,7 @@ Deferred items tracked in `docs/helix/parking-lot.md`.
 ### Subsystem: Work and Value
 
 - **FR-11** — Version-control output (commits, code and document lines) is captured per project and attributed to agents where the commit says so.
-- **FR-12** — Work units are computed from a versioned definitions artifact, not from rules embedded in the tool.
+- **FR-12** — Work units are computed from a versioned definition kept as a constant in code. Reports name the definition version and raw counts stay available.
 - **FR-13** — A session has an intent label and a value signal when evidence exists (for example a linked commit or merged change), and shows unknown otherwise.
 
 ### Subsystem: Cost Accounting
@@ -186,19 +185,19 @@ Deferred items tracked in `docs/helix/parking-lot.md`.
 - **FR-25** — The same reporting UI and report semantics work against local SQLite and governed Unity Catalog data. The reporter may run locally in either mode; central UI hosting is optional.
 - **FR-26** — Central reports combine agent-session evidence, gateway usage, work evidence and host metrics without counting observations of the same call or commit as separate work or usage. Capture and export retries do not change totals; late evidence can update reconciliation.
 - **FR-27** — The first central deployment captures full forward session content from every Intune-managed Mac receiving as-agent, with an explicitly designated operator as the only ordinary human reader/administrator. Collectors authenticate to the central sink; Databricks query authorization remains governed by Unity Catalog. Prompt and response bodies are excluded by default, and transport credential fields are excluded from telemetry; secrets typed into explicitly enrolled content may remain in that content. Central session data must use a new private erg catalog/schema in the production workspace, with effective access checked for inherited grants. Central export and deployment remain paused until the required permissions are available; a developer-readable catalog is not an acceptable fallback. Processing identities have narrowly scoped service privileges; platform administrators retain privileged recovery capabilities. Content retention and any upload of already-retained local events require explicit rollout policy.
-- **FR-28** — One owner can opt in to sending usage figures to a self-hosted erg server that reports a job and review scorecard. The server excludes session content, deletes eligible raw calls after 90 days, and keeps scorecard totals indefinitely.
+- **FR-46** — One owner can opt in to sending usage figures to a self-hosted erg server that reports a job and review scorecard. The server excludes session content, deletes eligible raw calls after 90 days, and keeps scorecard totals indefinitely.
 
 ### Subsystem: Centralization
 
-- **FR-21** — Captured sessions can be exported as standard OpenTelemetry traces compatible with the Fizeau telemetry contract.
-- **FR-22** — A research-backed path exists for sending session traces and host metrics to the organization's Databricks tables; this follows local capture.
+- **FR-21** — *Deferred: the operator deferred OTel work (see concerns.md, Observability Applicability).* Captured sessions can be exported as standard OpenTelemetry traces compatible with the Fizeau telemetry contract.
+- **FR-22** — A research-backed path exists for sending session traces and host metrics to the organization's Databricks tables; this follows local capture. The non-OTel path is designed but not implemented: FR-24 delivery with draft CONTRACT-006 `host_metric` records, which no producer emits yet (`erg/report_delivery.py` excludes metric observations from delivery). An OTel trace path is deferred with FR-21.
 
 ## Acceptance Test Sketches
 
 | Requirement | Scenario | Input | Expected Output |
 |-------------|----------|-------|-----------------|
 | FR-2 | Capture the same session log twice | A fixture log with 3 streamed duplicate messages | Totals equal a single pass |
-| FR-6 | A gateway row matches a local call | Local call and gateway row with equal output and cache-read tokens within 2 minutes | One call counted; the gateway row marked duplicate |
+| FR-6 | A gateway row matches a local call | A local call and a gateway row that share a request identity, plus a gateway row with equal tokens and a nearby time but no shared identity | The row with shared identity counted once; the row without it counted as a separate call |
 | FR-14 | Cost of a model with no price | Calls for a model missing from the ledger | Cost shown unknown, excluded from dollar totals, unknown-call count shown |
 | FR-15 | Price change mid-week | Ledger with two dated prices for one model | Calls before and after the date use different prices |
 | FR-10 | Heavy load without agents | Hour with 80% CPU and no sessions or prompts | Hour appears in the unexplained-load list |
@@ -226,13 +225,13 @@ Current decisions, recorded without making them (rationale belongs in ADRs).
 
 - Agents keep writing local session records in the formats observed on 2026-10-15 (to be re-verified by the telemetry research).
 - The gateway usage table stays readable to the operator.
-- Work-unit definitions and prices can be treated as external data with their own versioning.
+- Prices can be treated as external data with their own versioning; the work-unit definition is versioned in code.
 
 ### Dependencies
 
 - Fizeau telemetry contract (CONTRACT-001, CONTRACT-003) for trace shape and cost provenance.
 - Databricks AI gateway tables and the Unity Gateway trace collector (Beta).
-- Research artifacts in `docs/research/` (work units, agent telemetry, pricing sources) and the definitions and ledger they feed.
+- Research artifacts in `docs/research/` (work units, agent telemetry, pricing sources) and the price ledger they feed.
 
 ## Risks
 
@@ -240,15 +239,15 @@ Current decisions, recorded without making them (rationale belongs in ADRs).
 |------|-------------|--------|------------|
 | Agent log formats change without notice | High | High | Fixture-based adapter tests; version field per adapter; contract test against real logs in CI |
 | Beta collector semantics change | Medium | Medium | Probe test for accepted spans; export path isolated behind one adapter |
-| Work-unit definitions are contested | High | Medium | Separate versioned definitions; report shows the definition version; raw counts always available |
+| Work-unit definitions are contested | High | Medium | Versioned definition kept in code; report shows the definition version; raw counts always available |
 | Prices missing for new models | High | Medium | Unknown stays visible; update script and gateway live prices; no guessed values |
 | Subscription usage cannot be measured exactly | Medium | Medium | Report effective cost as an estimate with provenance |
 
 ## Open Questions
 
 - [ ] Which additional agents expose capturable sessions? — blocks FR-1 scope beyond P0, answered by `docs/research/agent-telemetry.md`
-- [ ] What write path carries host metrics into Databricks (Unity Catalog table)? — blocks FR-22, needs research after capture ships
-- [ ] Do session logs need OpenTelemetry on top for centralization, or is backfilled export enough? — blocks FR-21 design, answered by `docs/research/agent-telemetry.md`
+- [ ] What write path carries host metrics into Databricks (Unity Catalog table)? — blocks FR-22; write path designated (FR-24 delivery with draft CONTRACT-006 `host_metric` records), but no producer exists yet: `erg/report_delivery.py` excludes metric observations
+- [ ] Do session logs need OpenTelemetry on top for centralization, or is backfilled export enough? — blocks FR-21 design, answered by `docs/research/agent-telemetry.md`; deferred with FR-21
 - [ ] Which work-unit definitions earn evidence? — blocks FR-12, answered by `docs/research/work-units.md`
 - [ ] Which price sources can the gateway provide live? — blocks FR-16, answered by `docs/research/pricing-sources.md`
 - [ ] Should `estimated` become a cost source in the Fizeau contract? — blocks FR-14 interop, agree with Fizeau
