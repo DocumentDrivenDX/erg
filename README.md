@@ -422,6 +422,7 @@ copied call identities count once across machines. Agent edit activity remains
 separate from committed work. Costs remain explicitly unknown until a dated price
 ledger is applied; token counts and line volume are not claims of delivered value.
 
+Pi session efficiency scoring (`erg efficiency`) is described in `docs/efficiency.md`.
 Telemetry adapters are described in `docs/adapters.md`. `erg sync` remains
 available for configured SSH hosts and gateway reads. `erg add-host`,
 `erg add-gateway` and `erg sampler` retain their explicit setup roles.
