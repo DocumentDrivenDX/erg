@@ -59,7 +59,6 @@ At the end of the week `erg sync` also forwards the session traces to the worksp
 |--------|--------|
 | Reconciliation: token totals against provider or gateway-reported totals, where a source reports them | Within 2% for every such source (erg reconciliation report) |
 | Price coverage: tokens costed with `configured` or `reported` provenance | 90% or more (`erg prices check`) |
-| Time to first dashboard on a new machine | Under 5 minutes (install script timing in CI) |
 | Sources unified on one ledger | At least 4 kinds: agent logs, gateway tables, machine telemetry, git (adapter count) |
 | Decisions supported | One published cost-per-work-unit comparison across agents per quarter (docs/reports) |
 
