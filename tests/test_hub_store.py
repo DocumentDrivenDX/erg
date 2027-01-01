@@ -135,7 +135,7 @@ def setup_hub(test):
     test.addCleanup(disk.stop)
     scratch = tempfile.TemporaryDirectory()
     test.addCleanup(scratch.cleanup)
-    test.path = Path(scratch.name) / "hub.db"
+    test.path = Path(scratch.name).resolve() / "hub.db"
     card = test.path.with_name("empty-prices.json")
     card.write_text('{"entries":[]}')
     override = patch.dict("os.environ", ERG_PRICE_LEDGER=str(card))
