@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -18,6 +19,14 @@ class Placement(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.database = Path(temp.name) / "ledger.db"
+        # Price from the bundled card, never this machine's shared rate catalog.
+        state = patch("erg.collect.STATE_DIR", str(Path(temp.name) / "state"))
+        state.start()
+        self.addCleanup(state.stop)
+        env = patch.dict("os.environ")
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("ERG_PRICE_LEDGER", None)
 
     def placement(self, *args):
         with patch("erg.placement.time.time", return_value=NOW), redirect_stdout(
