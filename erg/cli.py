@@ -287,6 +287,24 @@ def _hub_cli(argv):
     print(json.dumps(result))
 
 
+def add_efficiency_parser(sub):
+    ef = sub.add_parser(
+        "efficiency", help="score Pi session efficiency (tail, replay, outcomes, calibrate)"
+    )
+    ef.add_argument("tool", choices=["tail", "replay", "outcomes", "calibrate"])
+    ef.add_argument("rest", nargs=argparse.REMAINDER, help="arguments for the chosen tool")
+
+
+def run_efficiency(a):
+    from . import efficiency, efficiency_calibrate, efficiency_outcomes
+
+    if a.tool == "outcomes":
+        return efficiency_outcomes.main(a.rest)
+    if a.tool == "calibrate":
+        return efficiency_calibrate.main(a.rest)
+    return efficiency.main([a.tool] + a.rest)
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "hub":
@@ -446,6 +464,7 @@ def main(argv=None):
     ag.add_argument("--profile", required=True)
     ag.add_argument("--warehouse", help="SQL warehouse id (auto-discovered if omitted)")
     ag.add_argument("--table", default="system.ai_gateway.usage")
+    add_efficiency_parser(sub)
     sa = sub.add_parser("sampler", help="install the perf sampler locally or on a host")
     sa.add_argument("--host", help="configured host name (default: local)")
     a = ap.parse_args(argv)
@@ -768,6 +787,8 @@ def main(argv=None):
         os.makedirs(os.path.dirname(gateway.CONF), exist_ok=True)
         json.dump(conf, open(gateway.CONF, "w"), indent=2)
         print("saved", gateway.CONF, conf)
+    elif a.cmd == "efficiency":
+        return run_efficiency(a)
     elif a.cmd == "sampler":
         if a.host:
             h = next(h for h in load_hosts() if h["name"] == a.host)
