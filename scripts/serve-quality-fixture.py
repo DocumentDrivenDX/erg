@@ -31,7 +31,7 @@ def main():
         with store.connect() as db:
             if not empty:
                 stamp = int(time.time())
-                rows = [
+                rows: list[dict[str, object]] = [
                     dict(
                         t="llm",
                         uid="browser-call",
@@ -58,6 +58,23 @@ def main():
                         provenance="quality_fixture",
                     ),
                 ]
+
+                # Hourly host CPU for the previous day. Hours -12..-8 are busy with no agent
+                # activity (unexplained load); the current hour is busy and carries the call above.
+                this_hour = stamp // 3600
+                busy_hours = {this_hour, *range(this_hour - 12, this_hour - 7)}
+                rows.extend(
+                    dict(
+                        t="metric",
+                        src="sampler",
+                        m="cpu",
+                        ts=hour * 3600,
+                        iv=3600,
+                        v=95.0 if hour in busy_hours else 10.0,
+                        pk=None,
+                    )
+                    for hour in range(this_hour - 23, this_hour + 1)
+                )
 
                 rows.extend(
                     [
