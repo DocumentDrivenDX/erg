@@ -1418,10 +1418,17 @@ def _reconciliation(db, limit=200):
             state = "archived"
         item["history_state"] = state
     reasons = collections.Counter(r["history_state"] for r in found.values())
-    from . import source_audit
+    from . import source_audit, token_reconcile
 
     return dict(
         source_inventory=source_audit.status(db),
+        token_reconciliation=token_reconcile.token_reconciliation(
+            db,
+            report_sqlite.calls_select(
+                ["tool", "session", "fresh_in", "cache_read", "cache_write", "out"], db=db
+            ),
+            limit,
+        ),
         enrolled_at=since,
         sessions=sorted(found.values(), key=lambda r: r["last_ts"], reverse=True)[:limit],
         total=len(found),
