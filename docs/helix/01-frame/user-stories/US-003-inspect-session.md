@@ -35,9 +35,13 @@ from zero usage or zero expense. This story changes presentation, not accounting
 ## Acceptance Criteria
 
 - [ ] **US-003-AC1** — Given captured sessions, when I search by ID, title, folder, project or date and open a result, then the session shows its title and full ID, time bounds, token totals and peak context with preserved scope.
+  - Evidence (2026-12-25, `npx playwright test e2e/unified.spec.js`: 30 passed): `e2e/unified.spec.js` "project spending carries scope to a full session and browser Back restores it" asserts token totals and peak context on the opened session. Not yet asserted: search by ID, title, folder, project or date; title, full ID and time bounds.
 - [ ] **US-003-AC2** — Given a session with multiple models, routes or projects, when I inspect usage and costs, then each allocated portion and its evidence remains distinguishable; mirrored observations do not increase canonical totals.
+  - Evidence (2026-12-25, `npx playwright test e2e/unified.spec.js`: 30 passed): `e2e/unified.spec.js` "overview projects and accounts agree on canonical token usage and scope survives switching" asserts that canonical token totals agree across views. Not yet asserted: distinguishable allocated portions for multi-model, multi-route or multi-project sessions.
 - [ ] **US-003-AC3** — Given retained trace content, when I open the session timeline, then ordered human inputs, responses and tool activity can be inspected with lazy pagination; unavailable or expired content has a specific explanation.
+  - Evidence (2026-12-25, `npx playwright test e2e/unified.spec.js`: 30 passed): `e2e/unified.spec.js` "project spending carries scope to a full session and browser Back restores it" asserts that retained trace content appears. Not yet asserted: ordering of inputs, responses and tool activity; lazy pagination; the expired-content explanation.
 - [ ] **US-003-AC4** — Given verified work evidence, when I inspect linked work, then commit IDs and PR titles/state appear with evidence; uncertain matches remain unassigned and browser Back restores the prior investigation.
+  - Evidence (2026-12-25, `npx playwright test e2e/unified.spec.js`: 30 passed): `e2e/unified.spec.js` "project spending carries scope to a full session and browser Back restores it" asserts that browser Back restores the investigation. Not yet asserted: commit IDs, PR titles and state, and unassigned uncertain matches.
 
 ## Edge Cases
 
