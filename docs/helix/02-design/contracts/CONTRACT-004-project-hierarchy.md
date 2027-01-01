@@ -1,7 +1,7 @@
 ---
 ddx:
   id: erg.project-hierarchy
-  status: draft
+  status: accepted
   links: [prd, erg.architecture]
 ---
 # Universal project hierarchy and reporting

@@ -1,7 +1,7 @@
 ---
 ddx:
   id: erg.incremental-project-rollups
-  status: draft
+  status: accepted
   authoring:
     home: repo
   links: [prd, erg.architecture, erg.project-hierarchy]
