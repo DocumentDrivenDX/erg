@@ -1,7 +1,7 @@
 ---
 ddx:
   id: TD-002.fixture
-  status: proposed
+  status: accepted
   authoring:
     home: repo
   links: [TD-002]
