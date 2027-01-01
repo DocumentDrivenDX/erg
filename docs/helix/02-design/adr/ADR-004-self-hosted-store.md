@@ -203,7 +203,7 @@ These thresholds extrapolate from the measurement; they are not tested limits.
   job can still claim them. TD-002 section 9 says when they go. Scorecard totals stay
   indefinitely.
 - Only the server process writes. The file stays on a local disk, never a network share.
-- PRD FR-28 governs the optional self-hosted destination.
+- PRD FR-46 governs the optional self-hosted destination.
   FR-27 continues to govern the Databricks one.
 
 ## Sources
